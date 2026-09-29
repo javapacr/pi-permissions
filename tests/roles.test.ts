@@ -244,19 +244,47 @@ test("ROLES: mode carrier from a team-lead newSession wins over flags; exit carr
   }
 });
 
-test("ROLES: /team-lead with no conversation yet switches in place (D7)", async () => {
+test("ROLES: /team-lead with no conversation yet still opens a newSession, without a summary", async () => {
+  // No in-place switch: it let other extensions' per-turn loader re-activation
+  // settle the tool set, which recorded a mid-conversation delta on turn 2.
   const h = boot({ flags: { "permission-mode": "default" }, tools: ALL_TOOLS, sessionEntries: [] });
   try {
     await h.sessionStart();
     await h.command("team-lead");
-    assert.ok(!h.activeTools().includes("subagent"));
-    const first = await h.beforeAgentStart({});
-    assert.match(first?.message?.content ?? "", /TEAM-LEAD MODE/);
-    // leaving restores the snapshot taken on entry
-    await h.command("team-lead");
+    // This session is untouched; the switch happened via newSession.
     assert.ok(h.activeTools().includes("subagent"));
+    assert.equal(h.newSessions.length, 1);
+    const carrier = h.newSessions[0].customEntries.find((e) => e.customType === MODE_CARRIER_TYPE)?.data;
+    assert.equal(carrier?.mode, "team-lead");
+    assert.equal(carrier?.previousMode, "default");
+    assert.deepEqual(carrier?.restoreTools, ALL_TOOLS);
+    assert.equal(carrier?.handoff, undefined, "no conversation \u2192 no summary call, no handoff");
+    assert.ok(!h.notifications.some((n) => /Summarizing/.test(n.message)));
   } finally {
     h.dispose();
+  }
+
+  // The replacement session: the carrier narrows tools and the plain framing
+  // is delivered once on the first turn.
+  const next = boot({
+    tools: ALL_TOOLS,
+    sessionEntries: [{ type: "custom", customType: MODE_CARRIER_TYPE, data: { mode: "team-lead", previousMode: "default", restoreTools: ALL_TOOLS } }],
+  });
+  try {
+    await next.sessionStart();
+    assert.ok(!next.activeTools().includes("subagent"));
+    const first = await next.beforeAgentStart({});
+    assert.equal(first?.message?.customType, "team-lead-context");
+    assert.match(first?.message?.content ?? "", /TEAM-LEAD MODE/);
+    assert.equal(await next.beforeAgentStart({}), undefined);
+    // Leaving before any model turn is a newSession too, restoring the snapshot.
+    await next.command("team-lead");
+    const exit = next.newSessions[0]?.customEntries[0]?.data;
+    assert.equal(exit?.mode, "default");
+    assert.deepEqual(exit?.restoreTools, ALL_TOOLS);
+    assert.equal(exit?.handoff, undefined);
+  } finally {
+    next.dispose();
   }
 });
 

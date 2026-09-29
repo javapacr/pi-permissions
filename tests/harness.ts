@@ -141,7 +141,18 @@ export function boot(opts: HarnessOptions = {}) {
     getEntries: () => opts.sessionEntries ?? [],
     getBranch: () => opts.sessionEntries ?? [],
   };
+  /** ctx.newSession() recordings: options + custom entries appended in `setup`. */
+  const newSessions: Array<{ options: Record<string, unknown>; customEntries: Array<{ customType: string; data: any }> }> = [];
+  const newSession = async (options: Record<string, any> = {}) => {
+    const customEntries: Array<{ customType: string; data: any }> = [];
+    await options.setup?.({ appendCustomEntry: (customType: string, data: unknown) => customEntries.push({ customType, data }) });
+    newSessions.push({ options, customEntries });
+    await options.withSession?.({ ui });
+    return { cancelled: false };
+  };
   const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager });
+  /** Command contexts (ExtensionCommandContext) additionally carry newSession. */
+  const makeCommandCtx = () => ({ ...makeCtx(true), newSession });
 
   let booted: Promise<void> | undefined;
   const ensureBooted = () => (booted ??= extension(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));
@@ -157,6 +168,7 @@ export function boot(opts: HarnessOptions = {}) {
     choices,
     registrations,
     sentMessages,
+    newSessions,
 
     sessionStart: async () => {
       await ensureBooted();
@@ -174,7 +186,7 @@ export function boot(opts: HarnessOptions = {}) {
     /** Run a registered command by name. */
     command: async (name: string, args: string = "") => {
       await ensureBooted();
-      return commandHandlers.get(name)!(args, makeCtx(true));
+      return commandHandlers.get(name)!(args, makeCommandCtx());
     },
     activeTools: () => [...activeTools],
     setActiveToolsCalls,

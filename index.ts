@@ -441,9 +441,13 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   /**
    * In-session role switch (team-lead entry/exit, I11): a clean newSession
-   * seeded with a summary + mode carrier, so the new session's FIRST system
-   * message carries the target tool set (cache-clean, D14). With no model
-   * turn yet, apply in place instead (D7) — nothing is cached.
+   * seeded with a mode carrier (+ summary), so the new session's FIRST system
+   * message carries the target tool set (cache-clean, D14). Always a
+   * newSession, even before any model turn: switching in place left the tool
+   * set to other extensions' per-turn loader re-activation, which recorded a
+   * mid-conversation tool delta on turn 2 (docs/role-modes-tools-and-cache.md
+   * section 2.3). With no conversation yet the summary is skipped and the new
+   * session gets the plain role framing instead.
    */
   const switchSession = async (target: PermissionMode, ctx: any) => {
     let entries: unknown[] = [];
@@ -455,40 +459,20 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const leavingRole = isRoleMode(mode);
     const restoreTools = leavingRole ? roleRestoreTools : pi.getActiveTools?.();
 
-    if (!hasModelTurns(entries)) {
-      const previous = mode;
-      mode = target;
-      modeOrigin = "command";
-      cache.clear();
-      if (isRoleMode(target)) {
-        rolePreviousMode = leavingRole ? rolePreviousMode : previous;
-        roleRestoreTools = restoreTools;
-        applyRoleTools(target);
-        roleFramingPending = true;
-      } else {
-        if (restoreTools && typeof pi.setActiveTools === "function") pi.setActiveTools(restoreTools);
-        rolePreviousMode = undefined;
-        roleRestoreTools = undefined;
-        roleFramingPending = false;
-        psInjectionPending = target === "production-support";
-      }
-      ctx.ui.notify(`Permission mode: ${getModeMeta(mode).label} (applied in place — no conversation yet)`, "info");
-      updateStatus(ctx);
-      return;
-    }
-
     if (typeof ctx.newSession !== "function") {
       ctx.ui.notify("Switching into/out of a role needs a command context (run the command).", "warning");
       return;
     }
 
-    ctx.ui.notify(`Summarizing the conversation for a fresh ${getModeMeta(target).label} session…`, "info");
-    let summary: string;
-    try {
-      summary = await summarize(ctx, entries);
-    } catch (err) {
-      ctx.ui.notify(`Summary failed (${err instanceof Error ? err.message : String(err)}) — switch cancelled.`, "error");
-      return;
+    let summary: string | undefined;
+    if (hasModelTurns(entries)) {
+      ctx.ui.notify(`Summarizing the conversation for a fresh ${getModeMeta(target).label} session…`, "info");
+      try {
+        summary = await summarize(ctx, entries);
+      } catch (err) {
+        ctx.ui.notify(`Summary failed (${err instanceof Error ? err.message : String(err)}) — switch cancelled.`, "error");
+        return;
+      }
     }
 
     const framing = isRoleMode(target) ? `${presetFor(target).framing}\n\n` : "";
@@ -496,7 +480,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       mode: target,
       previousMode: leavingRole ? rolePreviousMode : mode,
       restoreTools,
-      handoff: `${framing}## Handoff summary (from the previous ${getModeMeta(mode).label} session)\n\n${summary}`,
+      // No conversation → no handoff: the new session's session_start queues
+      // the plain role framing (roleFramingPending) instead.
+      handoff:
+        summary === undefined
+          ? undefined
+          : `${framing}## Handoff summary (from the previous ${getModeMeta(mode).label} session)\n\n${summary}`,
     };
     const parentSession = ctx.sessionManager?.getSessionFile?.();
 
@@ -508,7 +497,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         sm.appendCustomEntry(MODE_CARRIER_TYPE, carrier);
       },
       withSession: async (next: any) => {
-        next.ui?.notify?.(`${getModeMeta(target).label} session started — the handoff summary is delivered with your first message.`, "info");
+        next.ui?.notify?.(
+          summary === undefined
+            ? `${getModeMeta(target).label} session started.`
+            : `${getModeMeta(target).label} session started — the handoff summary is delivered with your first message.`,
+          "info",
+        );
       },
     });
   };
