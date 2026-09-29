@@ -33,6 +33,12 @@ export type HarnessOptions = {
   env?: Record<string, string>;
   /** Fake fs.watch — FS5 hot-reload tests fire events deterministically. */
   fakeWatch?: boolean;
+  /** Registered tool names (pi.getAllTools); all start active. Role-engine tests. */
+  tools?: string[];
+  /** pi.getCommands() result (prompt templates: { name, source: "prompt", sourceInfo: { path } }). */
+  commands?: Array<{ name: string; source: string; sourceInfo?: { path: string } }>;
+  /** ctx.sessionManager.getEntries()/getBranch() result (mode-carrier / hasModelTurns tests). */
+  sessionEntries?: unknown[];
 };
 
 export function boot(opts: HarnessOptions = {}) {
@@ -100,7 +106,16 @@ export function boot(opts: HarnessOptions = {}) {
     },
   };
 
+  let activeTools: string[] = [...(opts.tools ?? [])];
+  const setActiveToolsCalls: string[][] = [];
   const stubPi = {
+    getAllTools: () => (opts.tools ?? []).map((name) => ({ name })),
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (names: string[]) => {
+      setActiveToolsCalls.push([...names]);
+      activeTools = [...names];
+    },
+    getCommands: () => opts.commands ?? [],
     registerFlag: (name: string, _def: unknown) => {
       registrations.flags.push(name);
     },
@@ -122,7 +137,11 @@ export function boot(opts: HarnessOptions = {}) {
     },
   };
 
-  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd });
+  const sessionManager = {
+    getEntries: () => opts.sessionEntries ?? [],
+    getBranch: () => opts.sessionEntries ?? [],
+  };
+  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager });
 
   let booted: Promise<void> | undefined;
   const ensureBooted = () => (booted ??= extension(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));
@@ -143,10 +162,22 @@ export function boot(opts: HarnessOptions = {}) {
       await ensureBooted();
       return handlers.get("session_start")!({}, makeCtx(true));
     },
-    beforeAgentStart: async () => {
+    beforeAgentStart: async (event: Record<string, unknown> = {}) => {
       await ensureBooted();
-      return handlers.get("before_agent_start")!({}, makeCtx(true));
+      return handlers.get("before_agent_start")!(event, makeCtx(true));
     },
+    /** Fire the input event (role-mode /skill: and prompt-template gate). */
+    input: async (text: string) => {
+      await ensureBooted();
+      return handlers.get("input")!({ type: "input", text, source: "interactive" }, makeCtx(true));
+    },
+    /** Run a registered command by name. */
+    command: async (name: string, args: string = "") => {
+      await ensureBooted();
+      return commandHandlers.get(name)!(args, makeCtx(true));
+    },
+    activeTools: () => [...activeTools],
+    setActiveToolsCalls,
     /** Fire the turn_start event as pi-core would (turnIndex 0 = first turn of a run). */
     turnStart: async (turnIndex = 0) => {
       await ensureBooted();

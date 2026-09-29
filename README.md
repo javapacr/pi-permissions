@@ -46,6 +46,41 @@ pi 0.84.3 binds `shift+tab` natively (`app.thinking.cycle`) and places it on the
 - On mode entry, a one-shot `before_agent_start` message injects investigation framing (production environment; reads free; no mutations without approval; prefer read-only; report findings before acting). Leaving the mode injects a corresponding "ended" message.
 - `productionSupport.readOnlyBash` (pi config key): safelist of read-only bash commands that run without prompting — entries are Claude bash-glob strings, optionally wrapped as `Bash(git status)`.
 
+### Role modes: `ideation` and `team-lead`
+
+Role modes use the `default` baseline (reads free, everything else asks) plus four allowlists: tools, skills, prompt templates and subagents. The allowlists land **only in a session's first system message**, never as mid-conversation deltas, so switching modes never invalidates the prompt cache on any model. See `roles.ts` for the built-in presets.
+
+| | ideation | team-lead |
+|---|---|---|
+| Entered by | launching a fresh pi (`/ideation [topic]`, the `/permissions` picker, `open_session`, or `pi --permission-mode ideation`) | in-session: `/team-lead`, the picker, or `--permission-mode team-lead`. Never launchable |
+| Switch mechanics | new herdr pane in the same cwd, with native launch flags (`--tools`, `--no-skills --skill`, `--no-prompt-templates --prompt-template`, `--permission-agents`); no context carried | a clean `newSession` seeded with a one-call model summary plus a mode carrier. Leaving (`/team-lead [mode]`) is symmetric and restores the tool set. With no conversation yet, the switch applies in place |
+| Tools | read-only code intel, web research, memory, planning docs, subagents | read/write/edit/bash, `intercom`, `open_session`, todo, memory, planning docs. **No subagent tools** |
+| Skills | grilling, council-mode, mempalace-recall, dispatch-patterns, pi-subagents, capture-intent, find-skills | pi-intercom, herdr, isolate, dispatch-patterns, grilling |
+| Prompt templates | none | none |
+| Subagents | advisory/research only (researcher, scout, oracle, devils-advocate, architect, pm, planner, context-builder, hyprspace, pi-models, pi-subagents, vision) | none: work goes to pane sessions via `open_session` |
+| No-edit discipline | enforced by the tool set | framing only (edits limited to the `.pi/docs/**` ledger) |
+
+**Fallback enforcement.** When a role session starts without native flags, the extension applies the allowlists itself:
+
+- `setActiveTools` at `session_start`, re-applied once in the first `before_agent_start`.
+- `systemPromptOptions.skills` filtering.
+- `input` blocks for `/skill:<hidden>` and non-allowlisted templates.
+- `tool_call` hard-denies hidden tools, disallowed subagent spawns and reads of hidden skills' `SKILL.md`.
+
+**`open_session` tool.** Takes `{ mode, prompt?, cwd? | repo+branch(+base), tools?, skills?, prompts?, agents? }`. With a `branch` it runs `wt -C <repo> switch -c <branch> --no-cd` and `herdr worktree open`; otherwise it splits a pane in `cwd`. It then runs the launch command from a script, because the pane input truncates long typed commands, and delivers `prompt` as `@file`. Explicit lists can only **narrow** a role preset. Launchable modes come from `roles.<role>.launchModes`; team-lead defaults to every mode except bypass and team-lead, and team-lead itself is never launchable. When this extension was loaded with `-e`, the launched session gets the same `-e` path.
+
+**Config** (any pi permissions file; each list set there replaces the default):
+
+```json
+{ "roles": {
+    "ideation":  { "tools": ["read", "grep", "web_*"], "skills": ["grilling"], "prompts": [], "agents": ["researcher"] },
+    "team-lead": { "launchModes": ["default", "ideation"], "framing": "~/.pi/team-lead-framing.md" } } }
+```
+
+`--permission-agents a,b` (`-` means none) narrows subagent spawns in any mode.
+
+**Known gap.** The pi-subagents and pi-web-access loader tools (`subagents_enable`, `web_enable`) re-activate themselves in their own `before_agent_start`. They can still show up in a team-lead session's first system message, but calling them is hard-denied.
+
 ## Rule grammar
 
 Rules are Claude-format strings in `allow` / `deny` / `ask` lists. Evaluation is first-match per list, composed as `deny → ask → mode baseline → allow` (see invariant above).

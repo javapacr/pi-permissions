@@ -14,11 +14,12 @@ test("default startup mode is bypassPermissions (D4)", () => {
   assert.equal(DEFAULT_MODE, "bypassPermissions");
 });
 
-test("FS2 mode set: the 4 modes, plan deleted (D1), production-support added (D2)", () => {
+test("FS2 mode set: the 4 modes, plan deleted (D1), production-support added (D2), + 2 role modes", () => {
   assert.deepEqual(
     BUILT_IN_MODES.map((m) => m.id),
-    ["default", "acceptEdits", "production-support", "bypassPermissions"],
+    ["default", "acceptEdits", "production-support", "bypassPermissions", "ideation", "team-lead"],
   );
+  assert.ok(isValidMode("ideation") && isValidMode("team-lead"));
 });
 
 test("production-support carries the 🛡 status icon", () => {

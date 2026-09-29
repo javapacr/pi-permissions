@@ -34,8 +34,10 @@ test("factory runs against a stub pi without reading real config (FS2 rewiring s
       on: (event: string) => registrations.events.push(event),
     };
     await extension(stubPi as never);
-    assert.deepEqual(registrations.flags, ["permission-mode", "dangerously-skip-permissions"]);
+    assert.deepEqual(registrations.flags, ["permission-agents", "permission-mode", "dangerously-skip-permissions"]);
     assert.ok(registrations.commands.includes("permissions"));
+    assert.ok(registrations.commands.includes("team-lead"));
+    assert.ok(registrations.commands.includes("ideation"));
     // FS5: pi 0.84.3 reserves shift+tab (app.thinking.cycle) and drops
     // extension bindings on it — the cycle key is ctrl+shift+m (free in the
     // builtin map; see README "Keyboard shortcut").
@@ -43,7 +45,7 @@ test("factory runs against a stub pi without reading real config (FS2 rewiring s
     assert.ok(!registrations.shortcuts.includes("shift+tab"));
     assert.deepEqual(
       registrations.events.sort(),
-      ["before_agent_start", "session_shutdown", "session_start", "tool_call", "turn_start"],
+      ["before_agent_start", "input", "session_shutdown", "session_start", "tool_call", "turn_start"],
     );
   } finally {
     if (previousCwd !== process.cwd()) process.chdir(previousCwd);

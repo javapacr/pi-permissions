@@ -179,6 +179,9 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 	if (root.children && typeof root.children === "object") {
 		keys.children = root.children as Record<string, unknown>;
 	}
+	if (root.roles && typeof root.roles === "object" && !Array.isArray(root.roles)) {
+		keys.roles = root.roles as Record<string, unknown>;
+	}
 	return Object.keys(keys).length > 0 ? keys : {};
 }
 
@@ -188,4 +191,6 @@ function mergeKeys(target: PiConfigKeys, incoming: PiConfigKeys) {
 	if (incoming.protectedPaths !== undefined) target.protectedPaths = incoming.protectedPaths;
 	if (incoming.productionSupport !== undefined) target.productionSupport = incoming.productionSupport;
 	if (incoming.children !== undefined) target.children = incoming.children;
+	// Per-role merge: a nearer scope's role block replaces that role only.
+	if (incoming.roles !== undefined) target.roles = { ...(target.roles ?? {}), ...incoming.roles };
 }

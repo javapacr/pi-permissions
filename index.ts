@@ -59,6 +59,40 @@ import {
 } from "./child.ts";
 import { matchBashRule } from "./rules/bash.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_LAUNCH_MODES,
+  MODE_CARRIER_TYPE,
+  SUMMARY_SYSTEM_PROMPT,
+  buildLaunchCommand,
+  contentText,
+  expandAllowlist,
+  hasModelTurns,
+  isRoleMode,
+  matchesAllowlist,
+  narrowList,
+  parseAgentsFlag,
+  resolveRolePreset,
+  transcriptForSummary,
+} from "./roles.ts";
+import type { ModeCarrier, RoleId, RolePreset } from "./roles.ts";
+import { launchInPane, sessionName, writeBrief } from "./launch.ts";
+
+/** This module's own path — propagated with `-e` when pi-permissions was loaded that way. */
+const SELF_PATH = fileURLToPath(import.meta.url);
+
+/** True when the running pi loaded this extension via `-e/--extension <path>` (not installed). */
+function loadedViaExtensionFlag(): boolean {
+  const argv = process.argv;
+  for (let i = 0; i < argv.length - 1; i++) {
+    if (argv[i] !== "-e" && argv[i] !== "--extension") continue;
+    const p = resolve(argv[i + 1]!);
+    if (p === SELF_PATH || p === dirname(SELF_PATH)) return true;
+  }
+  return false;
+}
 
 type UiContext = {
   ui: any;
@@ -76,8 +110,13 @@ export type ExtensionDeps = {
 };
 
 export default async function permissionExtension(pi: ExtensionAPI, deps: ExtensionDeps = {}) {
+  pi.registerFlag("permission-agents", {
+    description: "Comma-separated subagent allowlist for this session (`-` = none); narrows a role preset",
+    type: "string",
+    default: "",
+  });
   pi.registerFlag("permission-mode", {
-    description: "Permission mode (default, acceptEdits, production-support, bypassPermissions)",
+    description: "Permission mode (default, acceptEdits, production-support, bypassPermissions, ideation, team-lead)",
     type: "string",
     default: "",
   });
@@ -118,6 +157,22 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let psInjectionPending = false;
   let psEndedPending = false;
 
+  // Role-mode state (roles.ts). Restrictions land only in a session's first
+  // system message (session_start / first before_agent_start) — never as
+  // mid-conversation deltas (D5).
+  let roleFramingPending = false;
+  /** Re-apply the role tool allowlist in the first before_agent_start (still pre-first-request). */
+  let roleToolsRecheck = false;
+  /** Mode active before the current role (exit target). */
+  let rolePreviousMode: PermissionMode | undefined;
+  /** Tool set to restore when leaving a role. */
+  let roleRestoreTools: string[] | undefined;
+  /** `--permission-agents` narrowing (applies in any mode when set). */
+  let agentsOverride: string[] | undefined;
+  /** Every skill seen in this session (name → SKILL.md path), captured before filtering. */
+  const knownSkills = new Map<string, string>();
+  const selfLoadedViaFlag = loadedViaExtensionFlag();
+
   const reloadState = async (cwd: string) => {
     const loaded = await loadRules({ cwd });
     rules = loaded.rules;
@@ -142,6 +197,91 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     }
     const meta = getModeMeta(mode);
     ctx.ui.setStatus("permissions", `${meta.status} ${meta.label}`);
+  };
+
+  // ── Role engine helpers ────────────────────────────────────────────────
+
+  /** Effective preset for a role (config `roles.<id>` replaces per list; `framing` may be a file path). */
+  const presetFor = (role: RoleId): RolePreset => {
+    const block = lastLoaded?.keys.roles?.[role] as Record<string, unknown> | undefined;
+    let framing: string | undefined;
+    const raw = block && typeof block.framing === "string" ? block.framing : undefined;
+    if (raw) {
+      const path = raw.startsWith("~/") ? resolve(home, raw.slice(2)) : resolve(raw);
+      try {
+        framing = existsSync(path) ? readFileSync(path, "utf-8") : raw;
+      } catch {
+        framing = raw;
+      }
+    }
+    return resolveRolePreset(role, lastLoaded?.keys.roles, framing);
+  };
+
+  /** The active role's preset, or undefined outside role modes. */
+  const activePreset = (): RolePreset | undefined => (isRoleMode(mode) ? presetFor(mode) : undefined);
+
+  /** Agents allowlist in force: `--permission-agents` narrows the role preset (or stands alone). */
+  const effectiveAgents = (): string[] | undefined => {
+    const preset = activePreset();
+    if (!preset) return agentsOverride;
+    return agentsOverride ? narrowList(preset.agents, agentsOverride).list : preset.agents;
+  };
+
+  const allToolNames = (): string[] => {
+    try {
+      return (pi.getAllTools?.() ?? []).map((t: { name: string }) => t.name);
+    } catch {
+      return [];
+    }
+  };
+
+  /**
+   * Apply the role's tool allowlist. Called ONLY before a session's first
+   * model request (session_start / empty-conversation switch) so the
+   * restriction lands in the first system message — never a delta (D5).
+   * Intersects with the currently active set so a launch-time `--tools`
+   * narrowing is never widened back.
+   */
+  const applyRoleTools = (role: RoleId) => {
+    if (typeof pi.setActiveTools !== "function") return;
+    const active = pi.getActiveTools?.() ?? allToolNames();
+    pi.setActiveTools(expandAllowlist(presetFor(role).tools, active));
+    // Other extensions (and CLI --tools) may (re)activate tools after our
+    // session_start; re-apply once in the first before_agent_start, which
+    // still precedes the first system message.
+    roleToolsRecheck = true;
+  };
+
+  /**
+   * Name → SKILL.md path of every skill known to this session: captured from
+   * systemPromptOptions (before filtering) plus pi's command registry
+   * (`skill:<name>` entries), so it is complete even before the first turn.
+   */
+  const skillRegistry = (): Map<string, string> => {
+    const map = new Map(knownSkills);
+    try {
+      for (const cmd of pi.getCommands?.() ?? []) {
+        if (cmd.source !== "skill" || !cmd.sourceInfo?.path) continue;
+        const name = cmd.name.startsWith("skill:") ? cmd.name.slice("skill:".length) : cmd.name;
+        if (!map.has(name)) map.set(name, cmd.sourceInfo.path);
+      }
+    } catch {
+      // getCommands unavailable (tests / older pi)
+    }
+    return map;
+  };
+
+  /** Name → path of every prompt template registered in this session. */
+  const promptTemplates = (): Map<string, string> => {
+    const map = new Map<string, string>();
+    try {
+      for (const cmd of pi.getCommands?.() ?? []) {
+        if (cmd.source === "prompt" && cmd.sourceInfo?.path) map.set(cmd.name, cmd.sourceInfo.path);
+      }
+    } catch {
+      // getCommands unavailable (tests / older pi)
+    }
+    return map;
   };
 
   const applyMode = (nextMode: PermissionMode, ctx: UiContext, origin: ModeOrigin = "shortcut") => {
@@ -211,6 +351,30 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       });
     }
 
+    // Role engine (I7/I11): a mode carrier written by a team-lead newSession
+    // switch wins over flags/config; restrictions apply before the first
+    // model request, so they land in the first system message.
+    roleFramingPending = false;
+    if (!isChild) {
+      agentsOverride = parseAgentsFlag(pi.getFlag("permission-agents"));
+      const carrier = readCarrier(ctx);
+      if (carrier && isValidMode(carrier.mode)) {
+        mode = carrier.mode;
+        modeOrigin = "session";
+      }
+      if (isRoleMode(mode)) {
+        rolePreviousMode = carrier?.previousMode && isValidMode(carrier.previousMode) ? carrier.previousMode : undefined;
+        roleRestoreTools = carrier?.restoreTools;
+        applyRoleTools(mode);
+        // A carrier-seeded session already holds the framing in its handoff message.
+        roleFramingPending = !carrier?.framingSeeded;
+      } else if (carrier?.restoreTools && typeof pi.setActiveTools === "function") {
+        pi.setActiveTools(carrier.restoreTools);
+        rolePreviousMode = undefined;
+        roleRestoreTools = undefined;
+      }
+    }
+
     psInjectionPending = !isChild && mode === "production-support";
     if (!isChild) {
       // FS5: watch all six rule/config scopes + the MCP registry inputs;
@@ -224,6 +388,201 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     watcher.stop();
   });
 
+  /** Latest mode carrier in this session's entries (custom entry), if any. */
+  function readCarrier(ctx: { sessionManager?: { getEntries?: () => unknown[] } }): (ModeCarrier & { framingSeeded?: boolean }) | undefined {
+    let entries: unknown[] = [];
+    try {
+      entries = ctx.sessionManager?.getEntries?.() ?? [];
+    } catch {
+      return undefined;
+    }
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i] as { type?: string; customType?: string; data?: unknown };
+      if (e?.type === "custom" && e.customType === MODE_CARRIER_TYPE && e.data && typeof e.data === "object") {
+        return e.data as ModeCarrier & { framingSeeded?: boolean };
+      }
+    }
+    return undefined;
+  }
+
+  /** One model call: the conversation → a compact handoff brief (I11). */
+  const summarize = async (ctx: any, entries: unknown[]): Promise<string> => {
+    const model = ctx.model;
+    if (!model || !ctx.modelRegistry?.complete) throw new Error("no active model to summarize with");
+    const transcript = transcriptForSummary(entries);
+    const reply = await ctx.modelRegistry.complete(model, {
+      systemPrompt: SUMMARY_SYSTEM_PROMPT,
+      messages: [{ role: "user", content: [{ type: "text", text: transcript }], timestamp: Date.now() }],
+    });
+    const text = contentText(reply?.content).trim();
+    if (!text) throw new Error(reply?.errorMessage ? String(reply.errorMessage) : "empty summary");
+    return text;
+  };
+
+  /**
+   * In-session role switch (team-lead entry/exit, I11): a clean newSession
+   * seeded with a summary + mode carrier, so the new session's FIRST system
+   * message carries the target tool set (cache-clean, D14). With no model
+   * turn yet, apply in place instead (D7) — nothing is cached.
+   */
+  const switchSession = async (target: PermissionMode, ctx: any) => {
+    let entries: unknown[] = [];
+    try {
+      entries = ctx.sessionManager?.getBranch?.() ?? [];
+    } catch {
+      entries = [];
+    }
+    const leavingRole = isRoleMode(mode);
+    const restoreTools = leavingRole ? roleRestoreTools : pi.getActiveTools?.();
+
+    if (!hasModelTurns(entries)) {
+      const previous = mode;
+      mode = target;
+      modeOrigin = "command";
+      cache.clear();
+      if (isRoleMode(target)) {
+        rolePreviousMode = leavingRole ? rolePreviousMode : previous;
+        roleRestoreTools = restoreTools;
+        applyRoleTools(target);
+        roleFramingPending = true;
+      } else {
+        if (restoreTools && typeof pi.setActiveTools === "function") pi.setActiveTools(restoreTools);
+        rolePreviousMode = undefined;
+        roleRestoreTools = undefined;
+        roleFramingPending = false;
+        psInjectionPending = target === "production-support";
+      }
+      ctx.ui.notify(`Permission mode: ${getModeMeta(mode).label} (applied in place — no conversation yet)`, "info");
+      updateStatus(ctx);
+      return;
+    }
+
+    if (typeof ctx.newSession !== "function") {
+      ctx.ui.notify("Switching into/out of a role needs a command context (run the command).", "warning");
+      return;
+    }
+
+    ctx.ui.notify(`Summarizing the conversation for a fresh ${getModeMeta(target).label} session…`, "info");
+    let summary: string;
+    try {
+      summary = await summarize(ctx, entries);
+    } catch (err) {
+      ctx.ui.notify(`Summary failed (${err instanceof Error ? err.message : String(err)}) — switch cancelled.`, "error");
+      return;
+    }
+
+    const carrier: ModeCarrier & { framingSeeded?: boolean } = {
+      mode: target,
+      previousMode: leavingRole ? rolePreviousMode : mode,
+      restoreTools,
+      framingSeeded: isRoleMode(target),
+    };
+    const framing = isRoleMode(target) ? `${presetFor(target).framing}\n\n` : "";
+    const content = `${framing}## Handoff summary (from the previous ${getModeMeta(mode).label} session)\n\n${summary}`;
+    const parentSession = ctx.sessionManager?.getSessionFile?.();
+
+    await ctx.newSession({
+      parentSession,
+      setup: async (sm: any) => {
+        sm.appendCustomEntry(MODE_CARRIER_TYPE, carrier);
+        sm.appendCustomMessageEntry("pi-permissions-handoff", content, true);
+      },
+      withSession: async (next: any) => {
+        next.ui?.notify?.(`${getModeMeta(target).label} session started — handoff summary seeded.`, "info");
+      },
+    });
+  };
+
+  /** Launch a pi session in a herdr pane that starts in `targetMode` (I12). */
+  const launchSession = async (
+    params: {
+      mode: string;
+      prompt?: string;
+      cwd?: string;
+      repo?: string;
+      branch?: string;
+      base?: string;
+      tools?: string[];
+      skills?: string[];
+      prompts?: string[];
+      agents?: string[];
+    },
+    cwd: string,
+  ) => {
+    const targetMode = params.mode;
+    const allowed = isRoleMode(mode) ? presetFor(mode).launchModes : DEFAULT_LAUNCH_MODES;
+    if (targetMode === "team-lead") throw new Error("team-lead is entered in-session (/team-lead), never launched.");
+    if (!isValidMode(targetMode)) throw new Error(`Unknown mode "${targetMode}".`);
+    if (!allowed.includes(targetMode)) {
+      throw new Error(`Mode "${targetMode}" is not launchable from ${getModeMeta(mode).label} (launchModes: ${allowed.join(", ") || "none"}).`);
+    }
+
+    const notes: string[] = [];
+    const tools = allToolNames();
+    const templates = promptTemplates();
+    let toolList: string[] | undefined;
+    let skillNames: string[] | undefined;
+    let promptNames: string[] | undefined;
+    let agentList: string[] | undefined;
+
+    if (isRoleMode(targetMode)) {
+      const p = presetFor(targetMode);
+      const t = narrowList(p.tools, params.tools);
+      const s = narrowList(p.skills, params.skills);
+      const pr = narrowList(p.prompts, params.prompts);
+      const a = narrowList(p.agents, params.agents);
+      for (const [kind, r] of [["tools", t], ["skills", s], ["prompts", pr], ["agents", a]] as const) {
+        if (r.rejected.length) notes.push(`${kind} outside the ${targetMode} preset were dropped: ${r.rejected.join(", ")}`);
+      }
+      toolList = expandAllowlist(t.list, tools);
+      skillNames = s.list;
+      promptNames = pr.list;
+      agentList = a.list;
+    } else {
+      if (params.tools) toolList = expandAllowlist(params.tools, tools);
+      skillNames = params.skills;
+      promptNames = params.prompts;
+      agentList = params.agents;
+    }
+
+    const skills = skillRegistry();
+    const skillPaths = skillNames?.flatMap((name) => {
+      const path = skills.get(name);
+      if (!path) notes.push(`skill "${name}" not found in this session — skipped`);
+      return path ? [path] : [];
+    });
+    const promptPaths = promptNames?.flatMap((name) => {
+      const path = templates.get(name);
+      if (!path) notes.push(`prompt template "${name}" not found — skipped`);
+      return path ? [path] : [];
+    });
+
+    const launchCwd = resolve(params.cwd ?? cwd);
+    const name = sessionName(targetMode, params.branch, launchCwd);
+    const briefFile = params.prompt ? writeBrief(name, launchCwd, params.prompt) : undefined;
+    const command = buildLaunchCommand({
+      mode: targetMode,
+      name,
+      tools: toolList,
+      skillPaths,
+      promptPaths,
+      agents: agentList,
+      agentDir: process.env.PI_CODING_AGENT_DIR,
+      extensionPaths: selfLoadedViaFlag ? [SELF_PATH] : [],
+      briefFile,
+    });
+    const exec = (command: string, args: string[], options?: { cwd?: string; timeout?: number }) =>
+      pi.exec(command, args, options);
+    const result = await launchInPane(exec, {
+      cwd: launchCwd,
+      repo: params.repo,
+      branch: params.branch,
+      base: params.base,
+      command,
+    });
+    return { ...result, name, command, notes };
+  };
+
   if (!isChild) {
     // FS5: pi 0.84.3 reserves shift+tab (app.thinking.cycle) and drops
     // extension bindings for it (RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS
@@ -232,10 +591,87 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     pi.registerShortcut("ctrl+shift+m", {
       description: `Cycle permission mode (${SHIFT_TAB_ORDER.map((id) => getModeMeta(id).label).join(" → ")})`,
       handler: async (ctx) => {
+        // Leaving a role needs a command context (newSession) — stage it (D8).
+        if (isRoleMode(mode)) {
+          ctx.ui.setEditorText?.(`/${mode === "team-lead" ? "team-lead" : "permissions"}`);
+          ctx.ui.notify(`${getModeMeta(mode).label} is a role: press Enter on the staged command to leave it.`, "info");
+          return;
+        }
         const idx = SHIFT_TAB_ORDER.indexOf(mode);
         applyMode(SHIFT_TAB_ORDER[(idx + 1) % SHIFT_TAB_ORDER.length]!, ctx);
       },
     });
+
+    pi.registerCommand("team-lead", {
+      description: "Enter/leave team-lead mode (fresh session seeded with a summary). Leave: /team-lead [mode]",
+      handler: async (args, ctx) => {
+        const arg = (Array.isArray(args) ? args.join(" ") : String(args ?? "")).trim();
+        if (mode === "team-lead") {
+          const target = arg && isValidMode(arg) && !isRoleMode(arg) ? arg : (rolePreviousMode && !isRoleMode(rolePreviousMode) ? rolePreviousMode : "default");
+          await switchSession(target, ctx);
+          return;
+        }
+        await switchSession("team-lead", ctx);
+      },
+    });
+
+    pi.registerCommand("ideation", {
+      description: "Open a new ideation session in a herdr pane (same cwd). Optional: /ideation <topic>",
+      handler: async (args, ctx) => {
+        const topic = (Array.isArray(args) ? args.join(" ") : String(args ?? "")).trim();
+        try {
+          const r = await launchSession(
+            { mode: "ideation", prompt: topic || undefined },
+            resolve(ctx.cwd ?? process.cwd()),
+          );
+          ctx.ui.notify(`Ideation session "${r.name}" opened in pane ${r.paneId}.${r.notes.length ? ` ${r.notes.join("; ")}` : ""}`, "info");
+        } catch (err) {
+          ctx.ui.notify(`Could not open ideation session: ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
+      },
+    });
+
+    if (typeof pi.registerTool === "function") {
+      pi.registerTool({
+        name: "open_session",
+        label: "Open Session",
+        description:
+          "Open a new pi session in a herdr pane that starts directly in a permission/role mode. With `branch`, first cuts (or reuses) a worktree via wt and opens it in herdr. " +
+          "Role modes (ideation) get their tool/skill/prompt/agent allowlists as native launch flags; optional lists may only NARROW the preset. " +
+          "`prompt` becomes the session's first message. Returns the pane id and session name — reach the session with intercom (list-cwd / send / ask).",
+        promptSnippet: "open_session: launch a pi session in a herdr pane in a given mode (optionally in a new worktree)",
+        parameters: {
+          type: "object",
+          properties: {
+            mode: { type: "string", description: "Mode the session starts in: default | acceptEdits | production-support | ideation | bypassPermissions (subject to launchModes)" },
+            prompt: { type: "string", description: "Brief delivered as the session's first message" },
+            cwd: { type: "string", description: "Launch directory when no branch is given (default: current cwd)" },
+            repo: { type: "string", description: "Repo root for worktree creation (default: cwd)" },
+            branch: { type: "string", description: "Branch to cut/reuse a worktree for (<type>/<kebab>)" },
+            base: { type: "string", description: "Base ref for a new branch" },
+            tools: { type: "array", items: { type: "string" }, description: "Narrow the tool allowlist" },
+            skills: { type: "array", items: { type: "string" }, description: "Narrow the skill allowlist (names)" },
+            prompts: { type: "array", items: { type: "string" }, description: "Narrow the prompt-template allowlist (names)" },
+            agents: { type: "array", items: { type: "string" }, description: "Narrow the subagent allowlist" },
+          },
+          required: ["mode"],
+          additionalProperties: false,
+        } as never,
+        async execute(_id: string, params: any, _signal: unknown, _onUpdate: unknown, ctx: any) {
+          const r = await launchSession(params, resolve(ctx?.cwd ?? process.cwd()));
+          const lines = [
+            `Opened ${params.mode} session "${r.name}" in herdr pane ${r.paneId}.`,
+            `cwd: ${r.cwd}${r.worktree ? ` (worktree for ${params.branch})` : ""}`,
+            `Reach it via intercom: list-cwd "${r.cwd}" → send/ask to "${r.name}".`,
+            ...r.notes.map((n) => `note: ${n}`),
+          ];
+          return {
+            content: [{ type: "text" as const, text: lines.join("\n") }],
+            details: { paneId: r.paneId, name: r.name, cwd: r.cwd, worktree: r.worktree ?? null, command: r.command },
+          };
+        },
+      } as never);
+    }
 
     pi.registerCommand("permissions", {
       description: "Select permission mode / view permission diagnostics",
@@ -252,7 +688,22 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         const selected = await ctx.ui.select("Select permission mode  (cycle: ctrl+shift+m)", options);
         const idx = selected ? options.indexOf(selected) : -1;
         if (idx >= 0 && idx < BUILT_IN_MODES.length) {
-          applyMode(BUILT_IN_MODES[idx]!.id, ctx, "picker");
+          const picked = BUILT_IN_MODES[idx]!.id;
+          if (picked === "ideation") {
+            try {
+              const r = await launchSession({ mode: "ideation" }, resolve(ctx.cwd ?? process.cwd()));
+              ctx.ui.notify(`Ideation session "${r.name}" opened in pane ${r.paneId}.`, "info");
+            } catch (err) {
+              ctx.ui.notify(`Could not open ideation session: ${err instanceof Error ? err.message : String(err)}`, "error");
+            }
+            return;
+          }
+          // Entering or leaving team-lead switches sessions (I11); in-place modes stay in place.
+          if (picked === "team-lead" || mode === "team-lead") {
+            if (picked !== mode) await switchSession(picked, ctx);
+            return;
+          }
+          applyMode(picked, ctx, "picker");
           return;
         }
         if (selected && idx >= BUILT_IN_MODES.length) {
@@ -323,10 +774,85 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     return undefined;
   };
 
-  pi.on("before_agent_start", async () => {
-    const message = takePendingPsMessage();
+  /** Role framing (one-shot) — first turn of a role session not seeded by a carrier. */
+  const takePendingRoleMessage = (): PsFramingMessage | undefined => {
+    if (!roleFramingPending || !isRoleMode(mode)) return undefined;
+    roleFramingPending = false;
+    return { customType: `${mode}-context`, content: presetFor(mode).framing, display: true };
+  };
+
+  pi.on("before_agent_start", async (event: any) => {
+    if (roleToolsRecheck) {
+      roleToolsRecheck = false;
+      if (!isChild && isRoleMode(mode)) applyRoleTools(mode);
+      roleToolsRecheck = false;
+    }
+    // Capture every skill (name → path) BEFORE filtering: the launch tool
+    // resolves names from this registry, the read gate blocks hidden SKILL.md.
+    const skills = event?.systemPromptOptions?.skills;
+    if (Array.isArray(skills)) {
+      for (const s of skills) if (s?.name && s?.filePath) knownSkills.set(s.name, s.filePath);
+      const preset = !isChild ? activePreset() : undefined;
+      if (preset) {
+        // Structured mutation, never a string rewrite (D3). Identical every
+        // turn, so after the first request it produces no prompt delta.
+        event.systemPromptOptions.skills = skills.filter((s: { name: string }) => matchesAllowlist(s.name, preset.skills));
+      }
+    }
+    const message = takePendingRoleMessage() ?? takePendingPsMessage();
     return message ? { message } : undefined;
   });
+
+  // Role input gate (I3/I4 fallback): block /skill:<hidden> and non-allowlisted prompt templates.
+  pi.on("input", async (event: any, ctx: any) => {
+    const preset = !isChild ? activePreset() : undefined;
+    if (!preset) return undefined;
+    const text = typeof event?.text === "string" ? event.text.trim() : "";
+    if (!text.startsWith("/")) return undefined;
+    const token = text.slice(1).split(/\s+/)[0] ?? "";
+    if (token.startsWith("skill:")) {
+      const name = token.slice("skill:".length);
+      if (!matchesAllowlist(name, preset.skills)) {
+        ctx?.ui?.notify?.(`Skill "${name}" is not available in ${getModeMeta(mode).label} mode.`, "warning");
+        return { action: "handled" };
+      }
+      return undefined;
+    }
+    if (promptTemplates().has(token) && !matchesAllowlist(token, preset.prompts)) {
+      ctx?.ui?.notify?.(`Prompt template "/${token}" is not available in ${getModeMeta(mode).label} mode.`, "warning");
+      return { action: "handled" };
+    }
+    return undefined;
+  });
+
+  /**
+   * Role / agents gate for the parent session: non-allowlisted tools (defense
+   * in depth — they should already be inactive), subagent spawns outside the
+   * agents allowlist, and reads of hidden skills' SKILL.md files.
+   */
+  const roleGate = (toolName: string, target: CanonicalTarget): string | undefined => {
+    const preset = activePreset();
+    if (preset && !matchesAllowlist(toolName, preset.tools)) {
+      return `Tool "${toolName}" is not available in ${getModeMeta(mode).label} mode.`;
+    }
+    const agents = effectiveAgents();
+    if (agents && target.family === "agent") {
+      if (!target.agent || !matchesAllowlist(target.agent, agents)) {
+        return agents.length === 0
+          ? `${getModeMeta(mode).label} mode spawns no subagents${mode === "team-lead" ? " — open a pane session with open_session instead" : ""}.`
+          : `Subagent "${target.agent ?? "?"}" is not allowed here (allowed: ${agents.join(", ")}).`;
+      }
+    }
+    if (preset && target.tool === "Read" && target.path) {
+      const readPath = resolve(target.path);
+      for (const [name, path] of skillRegistry()) {
+        if (resolve(path) === readPath && !matchesAllowlist(name, preset.skills)) {
+          return `Skill "${name}" is not available in ${getModeMeta(mode).label} mode.`;
+        }
+      }
+    }
+    return undefined;
+  };
 
   pi.on("turn_start", async (event) => {
     if (isChild || event.turnIndex !== 0) return;
@@ -456,6 +982,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       }
       return { block: true as const, reason: childModeReason(target, childMode) };
     }
+
+    // Role engine gate (hard deny, before rules): role tool allowlist,
+    // subagent allowlist (role preset / --permission-agents), hidden SKILL.md.
+    const roleDenied = roleGate(event.toolName, target);
+    if (roleDenied) return { block: true as const, reason: roleDenied };
 
     const verdict = evaluate(rules, target, {
       ...evaluateOpts,

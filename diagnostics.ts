@@ -15,7 +15,7 @@ import type { PermissionMode } from "./modes.ts";
 import { getModeMeta } from "./modes.ts";
 
 /** How the active mode came to be (diagnostics display only). */
-export type ModeOrigin = "flag" | "config" | "hard-default" | "shortcut" | "picker";
+export type ModeOrigin = "flag" | "config" | "hard-default" | "shortcut" | "picker" | "session" | "command";
 
 export const MODE_ORIGIN_LABELS: Record<ModeOrigin, string> = {
   "flag": "set by --permission-mode flag",
@@ -23,6 +23,8 @@ export const MODE_ORIGIN_LABELS: Record<ModeOrigin, string> = {
   "hard-default": "hard startup default (no flag, no defaultMode)",
   "shortcut": "set by ctrl+shift+m cycling",
   "picker": "set via /permissions picker",
+  "session": "carried into this session by a role switch (team-lead newSession)",
+  "command": "set by /team-lead",
 };
 
 export type DiagnosticsState = {

@@ -46,6 +46,21 @@ export const BUILT_IN_MODES: ModeDefinition[] = [
   description: "Allow everything except deny/ask rules and the safety floor",
   status: "⏭",
  },
+ // Role modes (roles.ts): default baseline + allowlists applied in the
+ // session's first system message only. Not in the ctrl+shift+m cycle:
+ // entering them needs a new session (ideation: new pane; team-lead: newSession).
+ {
+  id: "ideation",
+  label: "Ideation",
+  description: "Role: explore ideas with read-only tools + advisory subagents (opens a new pane session)",
+  status: "\u{1F4A1}",
+ },
+ {
+  id: "team-lead",
+  label: "Team Lead",
+  description: "Role: orchestrate other pi sessions, no subagents (switches to a fresh session with a summary)",
+  status: "\u{1F9ED}",
+ },
 ];
 
 /** Shift+Tab cycle order (D1): default → acceptEdits → production-support → bypass. */
@@ -77,7 +92,7 @@ export function stringArrayOrUndefined(value: unknown): string[] | undefined {
  return strings.length > 0 ? strings : undefined;
 }
 
-/** True when `mode` is one of the 4 built-in modes. */
+/** True when `mode` is a built-in mode (4 permission modes + 2 role modes). */
 export function isValidMode(mode: unknown): mode is PermissionMode {
  return typeof mode === "string" && BUILT_IN_MODES.some((m) => m.id === mode);
 }

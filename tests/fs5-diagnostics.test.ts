@@ -159,9 +159,10 @@ test("PERMS: picker keeps the 4 modes primary with Diagnostics trailing + cycle 
     const picker = h.dialogs[0]!;
     assert.match(picker.title, /Select permission mode/);
     assert.match(picker.title, /ctrl\+shift\+m/);
-    assert.equal(picker.options.length, 5);
+    assert.equal(picker.options.length, 7);
     assert.ok(picker.options.slice(0, 4).every((o, i) => o.startsWith(["Default", "Accept Edits", "Production Support", "Bypass Permissions"][i]!)), "4 modes stay first");
-    assert.equal(picker.options[4], DIAGNOSTICS_OPTION, "diagnostics is the trailing option");
+    assert.ok(picker.options[4]!.startsWith("Ideation") && picker.options[5]!.startsWith("Team Lead"), "role modes follow the permission modes");
+    assert.equal(picker.options[6], DIAGNOSTICS_OPTION, "diagnostics is the trailing option");
   });
 });
 

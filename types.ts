@@ -122,6 +122,8 @@ export type PiConfigKeys = {
 	protectedPaths?: string[];
 	productionSupport?: { readOnlyBash?: string[] } & Record<string, unknown>;
 	children?: Record<string, unknown>;
+	/** Role presets (roles.ts): `{ ideation: {...}, "team-lead": {...} }`. */
+	roles?: Record<string, unknown>;
 };
 
 /** Result of the dual-source loader. */
