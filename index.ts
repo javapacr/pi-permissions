@@ -160,7 +160,16 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   // Role-mode state (roles.ts). Restrictions land only in a session's first
   // system message (session_start / first before_agent_start) — never as
   // mid-conversation deltas (D5).
+  /**
+   * One-shot first-turn message for a role/switch session: the role framing,
+   * or the handoff (framing + summary) carried by a team-lead switch. Returned
+   * from the first before_agent_start so it lands AFTER the first system
+   * message, in the same position on every replay (a seeded entry written
+   * before the first request sat ahead of the system message and was
+   * re-positioned on the second request — a one-time prefix-cache miss).
+   */
   let roleFramingPending = false;
+  let pendingRoleMessage: string | undefined;
   /** Re-apply the role tool allowlist in the first before_agent_start (still pre-first-request). */
   let roleToolsRecheck = false;
   /** Mode active before the current role (exit target). */
@@ -355,9 +364,17 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     // switch wins over flags/config; restrictions apply before the first
     // model request, so they land in the first system message.
     roleFramingPending = false;
+    pendingRoleMessage = undefined;
     if (!isChild) {
       agentsOverride = parseAgentsFlag(pi.getFlag("permission-agents"));
       const carrier = readCarrier(ctx);
+      // Deliver first-turn messages only to a fresh session (not on /reload or resume).
+      let fresh = true;
+      try {
+        fresh = !hasModelTurns((ctx as any).sessionManager?.getBranch?.() ?? []);
+      } catch {
+        fresh = true;
+      }
       if (carrier && isValidMode(carrier.mode)) {
         mode = carrier.mode;
         modeOrigin = "session";
@@ -366,12 +383,15 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         rolePreviousMode = carrier?.previousMode && isValidMode(carrier.previousMode) ? carrier.previousMode : undefined;
         roleRestoreTools = carrier?.restoreTools;
         applyRoleTools(mode);
-        // A carrier-seeded session already holds the framing in its handoff message.
-        roleFramingPending = !carrier?.framingSeeded;
-      } else if (carrier?.restoreTools && typeof pi.setActiveTools === "function") {
-        pi.setActiveTools(carrier.restoreTools);
+        if (fresh) {
+          pendingRoleMessage = carrier?.handoff;
+          roleFramingPending = !pendingRoleMessage;
+        }
+      } else {
+        if (carrier?.restoreTools && typeof pi.setActiveTools === "function") pi.setActiveTools(carrier.restoreTools);
         rolePreviousMode = undefined;
         roleRestoreTools = undefined;
+        if (fresh) pendingRoleMessage = carrier?.handoff;
       }
     }
 
@@ -389,7 +409,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   });
 
   /** Latest mode carrier in this session's entries (custom entry), if any. */
-  function readCarrier(ctx: { sessionManager?: { getEntries?: () => unknown[] } }): (ModeCarrier & { framingSeeded?: boolean }) | undefined {
+  function readCarrier(ctx: { sessionManager?: { getEntries?: () => unknown[] } }): ModeCarrier | undefined {
     let entries: unknown[] = [];
     try {
       entries = ctx.sessionManager?.getEntries?.() ?? [];
@@ -399,7 +419,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i] as { type?: string; customType?: string; data?: unknown };
       if (e?.type === "custom" && e.customType === MODE_CARRIER_TYPE && e.data && typeof e.data === "object") {
-        return e.data as ModeCarrier & { framingSeeded?: boolean };
+        return e.data as ModeCarrier;
       }
     }
     return undefined;
@@ -471,24 +491,24 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       return;
     }
 
-    const carrier: ModeCarrier & { framingSeeded?: boolean } = {
+    const framing = isRoleMode(target) ? `${presetFor(target).framing}\n\n` : "";
+    const carrier: ModeCarrier = {
       mode: target,
       previousMode: leavingRole ? rolePreviousMode : mode,
       restoreTools,
-      framingSeeded: isRoleMode(target),
+      handoff: `${framing}## Handoff summary (from the previous ${getModeMeta(mode).label} session)\n\n${summary}`,
     };
-    const framing = isRoleMode(target) ? `${presetFor(target).framing}\n\n` : "";
-    const content = `${framing}## Handoff summary (from the previous ${getModeMeta(mode).label} session)\n\n${summary}`;
     const parentSession = ctx.sessionManager?.getSessionFile?.();
 
     await ctx.newSession({
       parentSession,
+      // Only a (non-message) custom entry before the first request: the
+      // handoff itself is delivered on the first turn (see pendingRoleMessage).
       setup: async (sm: any) => {
         sm.appendCustomEntry(MODE_CARRIER_TYPE, carrier);
-        sm.appendCustomMessageEntry("pi-permissions-handoff", content, true);
       },
       withSession: async (next: any) => {
-        next.ui?.notify?.(`${getModeMeta(target).label} session started — handoff summary seeded.`, "info");
+        next.ui?.notify?.(`${getModeMeta(target).label} session started — the handoff summary is delivered with your first message.`, "info");
       },
     });
   };
@@ -776,6 +796,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   /** Role framing (one-shot) — first turn of a role session not seeded by a carrier. */
   const takePendingRoleMessage = (): PsFramingMessage | undefined => {
+    if (pendingRoleMessage) {
+      const content = pendingRoleMessage;
+      pendingRoleMessage = undefined;
+      roleFramingPending = false;
+      return { customType: "pi-permissions-handoff", content, display: true };
+    }
     if (!roleFramingPending || !isRoleMode(mode)) return undefined;
     roleFramingPending = false;
     return { customType: `${mode}-context`, content: presetFor(mode).framing, display: true };
@@ -856,7 +882,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   pi.on("turn_start", async (event) => {
     if (isChild || event.turnIndex !== 0) return;
-    const message = takePendingPsMessage();
+    const message = takePendingRoleMessage() ?? takePendingPsMessage();
     if (message) pi.sendMessage(message);
   });
 

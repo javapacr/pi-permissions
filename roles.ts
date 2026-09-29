@@ -255,6 +255,8 @@ export interface ModeCarrier {
   previousMode?: string;
   /** Active tool set to restore when leaving a role. */
   restoreTools?: string[];
+  /** First-turn message for the new session (framing + summary). */
+  handoff?: string;
 }
 
 export const SUMMARY_SYSTEM_PROMPT = `You write handoff briefs. Summarize the conversation below into a compact brief for a fresh session that continues the work. Use these sections, terse bullets, no preamble:

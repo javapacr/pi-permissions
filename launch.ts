@@ -57,6 +57,13 @@ async function run(exec: ExecFn, command: string, args: string[], cwd?: string) 
   return result.stdout;
 }
 
+/** Main checkout of the repo containing `cwd` (parent of the common git dir); falls back to cwd. */
+async function mainCheckout(exec: ExecFn, cwd: string): Promise<string> {
+  const out = await exec("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 15_000 });
+  const common = out.code === 0 ? out.stdout.trim() : "";
+  return common.endsWith("/.git") ? common.slice(0, -"/.git".length) : cwd;
+}
+
 /** Worktree path for `branch` from `git worktree list --porcelain`. */
 async function findWorktree(exec: ExecFn, repo: string, branch: string): Promise<string | undefined> {
   const out = await exec("git", ["-C", repo, "worktree", "list", "--porcelain"], { timeout: 15_000 });
@@ -79,7 +86,10 @@ export async function launchInPane(exec: ExecFn, req: PaneLaunchRequest): Promis
   let worktree: string | undefined;
 
   if (req.branch) {
-    const repo = resolve(req.repo ?? req.cwd);
+    // herdr opens new worktrees only from the repo's PARENT workspace
+    // (`linked_worktree_source`), so a cwd inside a linked worktree must
+    // resolve to the main checkout (parent of the common .git dir).
+    const repo = resolve(req.repo ?? (await mainCheckout(exec, req.cwd)));
     const wtArgs = ["-C", repo, "switch", "-c", req.branch, "--no-cd"];
     if (req.base) wtArgs.push("--base", req.base);
     const wt = await exec("wt", wtArgs, { timeout: 120_000 });

@@ -202,14 +202,34 @@ test("ROLES: --permission-agents narrows spawns in a plain mode too", async () =
 test("ROLES: mode carrier from a team-lead newSession wins over flags; exit carrier restores tools", async () => {
   const enter = boot({
     tools: ALL_TOOLS,
-    sessionEntries: [{ type: "custom", customType: MODE_CARRIER_TYPE, data: { mode: "team-lead", previousMode: "default", restoreTools: ALL_TOOLS, framingSeeded: true } }],
+    sessionEntries: [{ type: "custom", customType: MODE_CARRIER_TYPE, data: { mode: "team-lead", previousMode: "default", restoreTools: ALL_TOOLS, handoff: "FRAMING + SUMMARY" } }],
   });
   try {
     await enter.sessionStart();
     assert.ok(!enter.activeTools().includes("subagent"));
-    assert.equal(await enter.beforeAgentStart({}), undefined, "framing already seeded in the handoff message");
+    // The handoff is delivered on the first turn (after the first system
+    // message, stable position on replay), exactly once, instead of the framing.
+    const first = await enter.beforeAgentStart({});
+    assert.equal(first?.message?.customType, "pi-permissions-handoff");
+    assert.equal(first?.message?.content, "FRAMING + SUMMARY");
+    assert.equal(await enter.beforeAgentStart({}), undefined);
   } finally {
     enter.dispose();
+  }
+
+  // /reload or resume of a session that already has model turns: no re-delivery.
+  const reloaded = boot({
+    tools: ALL_TOOLS,
+    sessionEntries: [
+      { type: "custom", customType: MODE_CARRIER_TYPE, data: { mode: "team-lead", handoff: "X" } },
+      { type: "message", message: { role: "assistant", content: "hi" } },
+    ],
+  });
+  try {
+    await reloaded.sessionStart();
+    assert.equal(await reloaded.beforeAgentStart({}), undefined);
+  } finally {
+    reloaded.dispose();
   }
 
   const exit = boot({
