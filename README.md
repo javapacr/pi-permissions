@@ -111,7 +111,7 @@ Rules live under `"permissions": { "allow": […], "deny": […], "ask": […] }
 
 ### pi-scope config keys
 
-Pi scope files may additionally carry these root-level keys (merged per key in order user → project → local, later wins):
+Pi scope files may additionally carry these root-level keys (merged per key in order user → project → local, later wins; except `protectedPaths`, which unions — see Safety floor):
 
 ```jsonc
 // ~/.pi/agent/permissions.json  (or <agentDir>, or .pi/permissions.json variants)
