@@ -324,7 +324,7 @@ test("HOT: status bar carries rule counts by action + issue warnings (separate s
       await h.sessionStart();
       const rulesStatus = h.statuses.find((s) => s.key === "permissions-rules");
       assert.ok(rulesStatus, "rules-count status key must exist");
-      assert.equal(rulesStatus!.text, "π 2a·1d·1q ⚠1", "2 valid allows (Write spec rejected → issue)");
+      assert.equal(rulesStatus!.text, "π 2a·1d·4q ⚠1", "2 valid allows (Write spec rejected → issue)");
       assert.equal(h.statuses.at(-1)?.key, "permissions", "mode status stays the last write");
     },
   );
@@ -334,12 +334,12 @@ test("HOT: status counts update after a mid-session rule change", async () => {
   await withHarness({ fakeWatch: true }, async (h) => {
     await h.sessionStart();
     const rulesStatus = () => h.statuses.filter((s) => s.key === "permissions-rules").at(-1)?.text;
-    assert.equal(rulesStatus(), "π 0a·0d·0q");
+    assert.equal(rulesStatus(), "π 0a·0d·3q");
 
     h.write(".pi/permissions.json", JSON.stringify({ permissions: { deny: ["Bash(echo *)"] } }));
     fireWrite(h, ".pi/permissions.json");
     await h.toolCall("read", { path: `${h.cwd}/x` });
-    assert.equal(rulesStatus(), "π 0a·1d·0q");
+    assert.equal(rulesStatus(), "π 0a·1d·3q");
     assert.equal(h.statuses.at(-1)?.text, "⏭ Bypass Permissions", "mode slot unchanged by a rule edit");
   });
 });

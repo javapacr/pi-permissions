@@ -431,7 +431,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         return { block: true as const, reason: verdict.safetyReason ?? denyReason(verdict) };
       }
       if (verdict.action === "ask") {
-        return { block: true as const, reason: childAskReason(target, verdict.matchedRule, childMode) };
+        return { block: true as const, reason: childAskReason(target, verdict.matchedRule) };
       }
       if (verdict.action === "allow") {
         allowAgentSpawn(event.input, target, cwd, childMode);

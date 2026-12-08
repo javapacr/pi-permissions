@@ -38,10 +38,7 @@ test("MATRIX bypass | ask rule | prompts even in bypass (Claude semantics)", asy
     assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
     assert.equal(h.dialogs.length, 1);
     assert.match(h.dialogs[0]!.title, /Bash\(echo hi\)/);
-    assert.deepEqual(h.dialogs[0]!.options, [
-      "Allow now", "Allow for this session", "Allow in project directory",
-      "Allow in global directory", "Deny",
-    ]);
+    assert.deepEqual(h.dialogs[0]!.options, ["Allow now", "Allow for this session", "Deny"]);
   });
 });
 
@@ -50,8 +47,8 @@ test("MATRIX bypass | ask rule | headless fails closed with instructive reason",
     await h.sessionStart();
     const verdict = await h.toolCall("bash", bash("echo hi"), false);
     assert.equal(verdict?.block, true);
-    assert.match(verdict!.reason, /Permission required: Bash\(echo hi\) \(mode bypassPermissions, no UI available to ask\)/);
-    assert.match(verdict!.reason, /--permission-mode bypassPermissions/);
+    assert.match(verdict!.reason, /Permission required: Bash\(echo hi\) \(ask rule Bash\(echo \*\) from /);
+    assert.match(verdict!.reason, /no UI available to ask/);
     assert.equal(h.dialogs.length, 0);
   });
 });
@@ -358,7 +355,7 @@ test("SAFETY floor blocks in every mode (bypass included), incl. READ gating", a
 });
 
 test("SAFETY floor: critical rm -rf + catastrophic patterns block in bypass", async () => {
-  await withHarness({}, async (h) => {
+  await withHarness({ userConfig: { useDefaults: { rules: false } } }, async (h) => {
     await h.sessionStart();
     const cases = [
       "rm -rf /",

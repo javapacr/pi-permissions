@@ -15,15 +15,15 @@ const paths = {
 
 test("loader: union of the three pi scopes", async () => {
 	const loaded = await loadRules(paths);
-	assert.equal(loaded.sources.length, 3);
-	// pi-user: 1 allow ; pi-project: 1 allow ; pi-local: 2 allow.
-	assert.equal(loaded.rules.length, 4);
+	assert.equal(loaded.sources.length, 4);
+	// pi-defaults: 3 asks ; pi-user: 1 allow ; pi-project: 1 allow ; pi-local: 2 allow.
+	assert.equal(loaded.rules.length, 7);
 	assert.equal(loaded.issues.length, 0);
 });
 
-test("scope order is pi-user, pi-project, pi-local", async () => {
+test("scope order is pi-defaults, pi-user, pi-project, pi-local", async () => {
 	const loaded = await loadRules(paths);
-	assert.deepEqual(loaded.sources.map((s) => s.scope), ["pi-user", "pi-project", "pi-local"]);
+	assert.deepEqual(loaded.sources.map((s) => s.scope), ["pi-defaults", "pi-user", "pi-project", "pi-local"]);
 });
 
 test("dedupe keeps one rule and records every source (provenance)", async () => {
@@ -50,7 +50,7 @@ test("missing files are absent scopes, not errors", async () => {
 		piProject: "/nonexistent/.pi/permissions.json",
 		piLocal: "/nonexistent/.pi/permissions.local.json",
 	});
-	assert.equal(loaded.sources.length, 1);
+	assert.equal(loaded.sources.length, 2); // pi-defaults + pi-user
 	assert.equal(loaded.keys.defaultMode, "default"); // only pi-user carries keys now
 });
 
@@ -74,7 +74,10 @@ test("loader never reads real paths when given injected ones", async () => {
 		piProject: "/nonexistent/x",
 		piLocal: "/nonexistent/x",
 	});
-	assert.deepEqual(loaded, { rules: [], issues: [], sources: [], keys: {} });
+	assert.deepEqual(loaded.sources.map((s) => s.scope), ["pi-defaults"]);
+	assert.equal(loaded.rules.length, 3, "only the bundled seed asks");
+	assert.deepEqual(loaded.issues, []);
+	assert.deepEqual(loaded.keys, {});
 });
 
 // ---------------------------------------------------------------------------
@@ -84,8 +87,8 @@ test("loader never reads real paths when given injected ones", async () => {
 
 test("R6: unparsable scope JSON surfaces as an issue and other scopes still load", async () => {
 	const loaded = await loadRules({ ...paths, piProject: fixture("corrupt-scope.json") });
-	// pi-project's rule is gone (treated as absent); pi-user 1 + pi-local 2 remain.
-	assert.equal(loaded.rules.length, 3);
+	// pi-project's rule is gone (treated as absent); pi-defaults 3 + pi-user 1 + pi-local 2 remain.
+	assert.equal(loaded.rules.length, 6);
 	assert.equal(loaded.issues.length, 1);
 	assert.equal(loaded.issues[0]!.file, fixture("corrupt-scope.json"));
 	assert.match(loaded.issues[0]!.message, /unparsable JSON/);

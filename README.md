@@ -98,6 +98,7 @@ pi exposes MCP twice: **direct tools** (first-class tools named e.g. `mempalace_
 
 | Scope | File | Notes |
 |---|---|---|
+| pi-defaults | `defaults/permissions.json` (shipped with the package) | lowest scope; ask rules only — see [Bundled defaults](#bundled-defaults) |
 | pi-user | `<agentDir>/permissions.json` | `<agentDir>` honors `PI_CODING_AGENT_DIR`; default `~/.pi/agent/permissions.json` |
 | pi-project | `<cwd>/.pi/permissions.json` | |
 | pi-local | `<cwd>/.pi/permissions.local.json` | hand-editable machine-local scope (dialog persistence writes pi-project / pi-user — see below) |
@@ -124,6 +125,26 @@ Pi scope files may additionally carry these root-level keys (merged per key in o
   "children": { "agentModes": { "worker": "bypassPermissions" } }
 }
 ```
+
+## Bundled defaults
+
+The package ships `defaults/permissions.json`, loaded as the lowest scope, `pi-defaults` (shown as `pi-defaults (bundled)` in `/permissions`). It holds ask rules only, so a fresh install asks before `gh pr merge *`, `gh release *` and `rm -rf *` even in bypass mode. An allow rule in any pi file does not silence them (ask beats allow).
+
+Switch them off with `useDefaults` in the **pi-user** `permissions.json` (`<agentDir>`, see above):
+
+```json
+{ "useDefaults": false }
+{ "useDefaults": { "rules": false } }
+{ "useDefaults": { "floor": false } }
+```
+
+- `false` turns both off; `true` or absent leaves both on.
+- `"rules"` switches the seed ask rules; `"floor"` switches the safety floor. A missing key in the object is on. The `"floor"` switch is inert until W3 moves the floor into the defaults; until then the floor always applies.
+- In pi-project and pi-local `useDefaults` is ignored and shows as a ⚠ issue naming the scope. An invalid pi-user value is also an issue and leaves both on.
+
+A missing or invalid bundled file (unparsable JSON, an unknown key, an `allow`/`deny` list, an unparsable spec) fails extension load with no fallback. pi 1.7.0 reports "Failed to load extension" and exits 1, so no session runs without the engine.
+
+When the matched rule is an ask rule, the dialog offers only `Allow now`, `Allow for this session` and `Deny`: a persisted allow could not beat the ask rule. Where nothing can prompt (headless parent, subagent child) the call is denied and the reason names the rule, its source file and, for a bundled rule, the `{"useDefaults":{"rules":false}}` opt-out.
 
 ## Ask UX — one prompt, rule-keyed memory
 
