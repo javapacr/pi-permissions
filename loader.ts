@@ -21,10 +21,10 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type { LoadedConfig, ParsedRule, PiConfigKeys, PiScope, RuleAction, RuleIssue, UseDefaults } from "./types.ts";
+import type { Floor, FloorPattern, LoadedConfig, ParsedRule, PiConfigKeys, PiScope, RuleAction, RuleIssue, UseDefaults } from "./types.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
-import { BUNDLED_DEFAULTS, BUNDLED_DEFAULTS_FILE } from "./defaults.ts";
+import { BUNDLED_DEFAULTS, BUNDLED_DEFAULTS_FILE, BUNDLED_FLOOR } from "./defaults.ts";
 import { stringOrUndefined } from "./modes.ts";
 
 export type LoaderPaths = {
@@ -54,7 +54,7 @@ type ScopeSpec = {
 	anchorDir: string;
 };
 
-type ParsedScope = { rules: ParsedRule[]; issues: RuleIssue[]; keys?: PiConfigKeys };
+type ParsedScope = { rules: ParsedRule[]; issues: RuleIssue[]; keys?: PiConfigKeys; floor?: Floor };
 
 /** A scope file read: its parsed root, or a ready result (unreadable/unparsable), or absent. */
 type ScopeFile =
@@ -85,6 +85,7 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 	const issues: RuleIssue[] = [];
 	const sources: Array<{ file: string; scope: PiScope }> = [];
 	const keys: PiConfigKeys = {};
+	const floor = emptyFloor();
 
 	const absorb = (scopeSpec: ScopeSpec, parsed: ParsedScope) => {
 		sources.push({ file: scopeSpec.file, scope: scopeSpec.scope });
@@ -95,11 +96,17 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 			else rules.push({ ...rule, sources: [scopeSpec.file] });
 		}
 		if (parsed.keys) mergeKeys(keys, parsed.keys);
+		if (parsed.floor) mergeFloor(floor, parsed.floor);
 	};
 
+	// D11/D15: pi-defaults is built from the static import; its rules count iff `rules` is on,
+	// its floor keys iff `floor` is on. It is listed in `sources` when its rules count.
 	if (resolved.useDefaults.rules) {
 		const defaultsScope: ScopeSpec = { scope: "pi-defaults", file: BUNDLED_DEFAULTS_FILE, anchorDir: dirname(BUNDLED_DEFAULTS_FILE) };
-		absorb(defaultsScope, parseRoot(BUNDLED_DEFAULTS, defaultsScope, ctx));
+		const parsed = parseRoot(BUNDLED_DEFAULTS, defaultsScope, ctx);
+		absorb(defaultsScope, resolved.useDefaults.floor ? parsed : { ...parsed, floor: undefined });
+	} else if (resolved.useDefaults.floor) {
+		mergeFloor(floor, BUNDLED_FLOOR);
 	}
 
 	for (const scopeSpec of fileScopes) {
@@ -118,7 +125,7 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 		absorb(scopeSpec, parsed);
 	}
 
-	return { rules, issues, sources, keys, useDefaults: resolved.useDefaults };
+	return { rules, issues, sources, keys, floor, useDefaults: resolved.useDefaults };
 }
 
 /** D10: `false` = both off; `true`/absent = both on; object = per switch, a missing key is on. */
@@ -211,7 +218,10 @@ function parseRoot(
 		}
 	}
 
-	return { rules, issues, keys: extractPiKeys(rootRecord) };
+	const floorOutcome = parseFloor(rootRecord, { strict: false }, scopeSpec.file);
+	issues.push(...floorOutcome.issues);
+
+	return { rules, issues, keys: extractPiKeys(rootRecord), floor: floorOutcome.floor };
 }
 
 /** Pi-file config keys (D6) — parsed, exposed, not acted on until FS2+. */
@@ -219,10 +229,6 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 	const keys: PiConfigKeys = {};
 	const mode = stringOrUndefined(root.defaultMode);
 	if (mode) keys.defaultMode = mode;
-	if (Array.isArray(root.protectedPaths)) {
-		const paths = root.protectedPaths.filter((p): p is string => typeof p === "string" && p.length > 0);
-		if (paths.length > 0) keys.protectedPaths = paths;
-	}
 	if (root.productionSupport && typeof root.productionSupport === "object") {
 		const ps = root.productionSupport as Record<string, unknown>;
 		const readOnlyBash = Array.isArray(ps.readOnlyBash)
@@ -236,10 +242,82 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 	return Object.keys(keys).length > 0 ? keys : {};
 }
 
-/** Later scopes (user → project → local) win per key, except `protectedPaths`, which unions. */
+/** Later scopes (user → project → local) win per key. */
 function mergeKeys(target: PiConfigKeys, incoming: PiConfigKeys) {
 	if (incoming.defaultMode !== undefined) target.defaultMode = incoming.defaultMode;
-	if (incoming.protectedPaths !== undefined) target.protectedPaths = [...new Set([...(target.protectedPaths ?? []), ...incoming.protectedPaths])];
 	if (incoming.productionSupport !== undefined) target.productionSupport = incoming.productionSupport;
 	if (incoming.children !== undefined) target.children = incoming.children;
+}
+
+function emptyFloor(): Floor {
+	return { protectedPaths: [], blockPatterns: [], criticalDeletePaths: [], dangerLabels: [] };
+}
+
+/**
+ * Parse the floor keys of one root object (D15): `protectedPaths` and
+ * `safety.{blockPatterns,criticalDeletePaths,dangerLabels}`. Strict (bundled
+ * defaults) throws on the first problem; non-strict (pi files) records a
+ * RuleIssue per bad entry/key, skips it and continues. Holds no module-level
+ * state: defaults.ts calls it while loader.ts is still mid-import (cycle).
+ */
+export function parseFloor(
+	root: Record<string, unknown>,
+	opts: { strict: boolean },
+	file?: string,
+): { floor: Floor; issues: RuleIssue[] } {
+	const floor = emptyFloor();
+	const issues: RuleIssue[] = [];
+	const problem = (spec: string, message: string) => {
+		if (opts.strict) throw new Error(`${spec}: ${message}`);
+		issues.push({ spec, action: "allow", ...(file ? { file } : {}), message });
+	};
+
+	const readList = <T>(spec: string, value: unknown, accept: (entry: unknown) => T | undefined, out: T[]) => {
+		if (value === undefined) return;
+		if (!Array.isArray(value)) return problem(spec, "is not an array");
+		for (const entry of value) {
+			const accepted = accept(entry);
+			if (accepted === undefined) problem(spec, `bad entry ${JSON.stringify(entry)}`);
+			else out.push(accepted);
+		}
+	};
+	const asString = (entry: unknown) => (typeof entry === "string" && entry.length > 0 ? entry : undefined);
+	const asPattern = (entry: unknown): FloorPattern | undefined => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return undefined;
+		const { pattern, description } = entry as Record<string, unknown>;
+		return asString(pattern) !== undefined && asString(description) !== undefined
+			? { pattern: pattern as string, description: description as string }
+			: undefined;
+	};
+
+	readList("protectedPaths", root.protectedPaths, asString, floor.protectedPaths);
+
+	const safety = root.safety;
+	if (safety === undefined) return { floor, issues };
+	if (typeof safety !== "object" || safety === null || Array.isArray(safety)) {
+		problem("safety", "is not an object");
+		return { floor, issues };
+	}
+	const block = safety as Record<string, unknown>;
+	for (const key of Object.keys(block)) {
+		if (!["blockPatterns", "criticalDeletePaths", "dangerLabels"].includes(key)) problem(`safety.${key}`, "unknown key");
+	}
+	readList("safety.blockPatterns", block.blockPatterns, asPattern, floor.blockPatterns);
+	readList("safety.criticalDeletePaths", block.criticalDeletePaths, asString, floor.criticalDeletePaths);
+	readList("safety.dangerLabels", block.dangerLabels, asPattern, floor.dangerLabels);
+	return { floor, issues };
+}
+
+/** Add-only merge (D15): strings dedupe by value, pattern objects by `pattern` (first wins). */
+function mergeFloor(target: Floor, incoming: Floor) {
+	target.protectedPaths = [...new Set([...target.protectedPaths, ...incoming.protectedPaths])];
+	target.criticalDeletePaths = [...new Set([...target.criticalDeletePaths, ...incoming.criticalDeletePaths])];
+	target.blockPatterns = unionPatterns(target.blockPatterns, incoming.blockPatterns);
+	target.dangerLabels = unionPatterns(target.dangerLabels, incoming.dangerLabels);
+}
+
+function unionPatterns(existing: FloorPattern[], incoming: FloorPattern[]): FloorPattern[] {
+	const seen = new Set(existing.map((entry) => entry.pattern));
+	const added = incoming.filter((entry) => !seen.has(entry.pattern) && seen.add(entry.pattern));
+	return [...existing, ...added];
 }

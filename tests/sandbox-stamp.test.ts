@@ -20,6 +20,7 @@ import { test } from "node:test";
 import { canonicalize } from "../canonicalize.ts";
 import { evaluate } from "../evaluator.ts";
 import { makeSafetyFloor } from "../safety.ts";
+import { FLOOR_LISTS } from "./floor-fixture.ts";
 import type { CanonicalTarget } from "../types.ts";
 
 const STAMP = Symbol.for("pi-claude-sandbox.original-command");
@@ -27,6 +28,7 @@ const HOME = "/Users/reevonr";
 const floor = makeSafetyFloor({
   home: HOME,
   protectedPaths: [`${HOME}/.ssh`, `${HOME}/.aws`, `${HOME}/.pi/agent/auth.json`],
+  ...FLOOR_LISTS,
   cwd: "/proj",
 });
 

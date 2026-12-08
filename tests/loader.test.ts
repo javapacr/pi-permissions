@@ -40,7 +40,8 @@ test("dedupe keeps one rule and records every source (provenance)", async () => 
 test("pi config keys parsed and merged local > project > user", async () => {
 	const loaded = await loadRules(paths);
 	assert.equal(loaded.keys.defaultMode, "bypassPermissions"); // pi-local wins
-	assert.deepEqual(loaded.keys.protectedPaths, ["~/.ssh", "~/.gnupg"]); // pi-user only
+	assert.ok(loaded.floor.protectedPaths.includes("~/.ssh")); // bundled defaults + pi-user, deduped
+	assert.equal(loaded.floor.protectedPaths.filter((p) => p === "~/.ssh").length, 1);
 	assert.deepEqual(loaded.keys.productionSupport?.readOnlyBash, ["git status", "kubectl get"]); // pi-project only
 	assert.deepEqual(loaded.keys.children, { policy: "inherit" }); // pi-local
 });

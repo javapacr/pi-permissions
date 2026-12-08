@@ -1,1 +1,95 @@
-{"permissions":{"ask":["Bash(gh pr merge *)","Bash(gh release *)","Bash(rm -rf *)"]}}
+{
+  "permissions": {
+    "ask": [
+      "Bash(gh pr merge *)",
+      "Bash(gh release *)",
+      "Bash(rm -rf *)"
+    ]
+  },
+  "protectedPaths": [
+    "~/.ssh",
+    "~/.aws",
+    "~/.gnupg",
+    "~/.gpg",
+    "~/.bashrc",
+    "~/.bash_profile",
+    "~/.profile",
+    "~/.zshrc",
+    "~/.zprofile",
+    "~/.config/git/credentials",
+    "~/.netrc",
+    "~/.npmrc",
+    "~/.docker/config.json",
+    "~/.kube/config",
+    "~/.pi/agent/auth.json",
+    "~/.pi/personal/auth.json",
+    "~/.pi/work/auth.json"
+  ],
+  "safety": {
+    "blockPatterns": [
+      {
+        "pattern": "sudo mkfs",
+        "description": "sudo filesystem format"
+      },
+      {
+        "pattern": "mkfs.",
+        "description": "filesystem format"
+      },
+      {
+        "pattern": "dd if=",
+        "description": "raw disk write"
+      },
+      {
+        "pattern": ":(){ :|:& };:",
+        "description": "fork bomb"
+      },
+      {
+        "pattern": "> /dev/sda",
+        "description": "overwrite disk"
+      },
+      {
+        "pattern": "> /dev/nvme",
+        "description": "overwrite disk"
+      },
+      {
+        "pattern": "sudo dd",
+        "description": "sudo raw disk operation"
+      }
+    ],
+    "criticalDeletePaths": [
+      "/",
+      "~",
+      "/bin",
+      "/boot",
+      "/dev",
+      "/etc",
+      "/home",
+      "/lib",
+      "/lib64",
+      "/opt",
+      "/proc",
+      "/root",
+      "/run",
+      "/sbin",
+      "/srv",
+      "/sys",
+      "/tmp",
+      "/usr",
+      "/var"
+    ],
+    "dangerLabels": [
+      {
+        "pattern": "chmod -R 777",
+        "description": "insecure recursive permissions"
+      },
+      {
+        "pattern": "chown -R",
+        "description": "recursive ownership change"
+      },
+      {
+        "pattern": "> /dev/",
+        "description": "direct device write"
+      }
+    ]
+  }
+}

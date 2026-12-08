@@ -10,11 +10,17 @@ import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import raw from "./defaults/permissions.json" with { type: "json" };
+import type { Floor } from "./types.ts";
+import { parseFloor } from "./loader.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 
 export const BUNDLED_DEFAULTS_FILE = fileURLToPath(new URL("./defaults/permissions.json", import.meta.url));
 
-export type BundledDefaults = { permissions: { ask: string[] } };
+export type BundledDefaults = {
+	permissions: { ask: string[] };
+	protectedPaths: unknown;
+	safety: unknown;
+};
 
 function fail(message: string): never {
 	throw new Error(`pi-permissions: invalid bundled defaults ${BUNDLED_DEFAULTS_FILE}: ${message}`);
@@ -27,7 +33,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function validate(value: unknown): BundledDefaults {
 	if (!isRecord(value)) return fail("root is not an object");
 	for (const key of Object.keys(value)) {
-		if (key !== "permissions") fail(`unknown key "${key}"`);
+		if (key !== "permissions" && key !== "protectedPaths" && key !== "safety") fail(`unknown key "${key}"`);
 	}
 	const permissions = value.permissions;
 	if (!isRecord(permissions)) return fail(`"permissions" is not an object`);
@@ -44,7 +50,20 @@ function validate(value: unknown): BundledDefaults {
 		const outcome = parseRuleSpec(spec, "ask", { home: homedir(), anchorDir: packageDir, cwd: packageDir });
 		if (!outcome.ok) fail(`unparsable spec ${JSON.stringify(spec)}: ${outcome.issue.message}`);
 	}
-	return { permissions: { ask } };
+	return { permissions: { ask }, protectedPaths: value.protectedPaths, safety: value.safety };
+}
+
+function validateFloor(root: Record<string, unknown>): Floor {
+	try {
+		return parseFloor(root, { strict: true }).floor;
+	} catch (err) {
+		return fail(err instanceof Error ? err.message : String(err));
+	}
 }
 
 export const BUNDLED_DEFAULTS: BundledDefaults = validate(raw);
+
+/** The bundled floor lists (D15), validated strictly at import. */
+// SAFETY: validate() returned a plain JSON object; parseFloor only reads its
+// `protectedPaths` and `safety` keys, which it re-validates strictly.
+export const BUNDLED_FLOOR: Floor = validateFloor(BUNDLED_DEFAULTS as unknown as Record<string, unknown>);
