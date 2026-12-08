@@ -39,7 +39,8 @@ export function expandHome(p: string, home: string): string {
 
 export type SafetyFloorOptions = {
   home: string;
-  /** Absolute, `~/`-expanded protected paths. */
+  /** Absolute, `~/`-expanded protected paths. Matched lexically and by
+   * realpath (symlinks on either side), case-folded on case-insensitive filesystems (#16). */
   protectedPaths: string[];
   /** Always-blocking command substrings (config: `safety.blockPatterns`). */
   blockPatterns: Pattern[];
@@ -80,6 +81,8 @@ export function makeSafetyFloor(
 ): (target: CanonicalTarget) => SafetyVerdict | undefined {
   const cwd = resolve(opts.cwd ?? process.cwd());
   const selfProtected = opts.selfProtectedFile === undefined ? undefined : selfProtectedMatcher(opts.selfProtectedFile);
+  /** Case-fold decision per real protected entry path (#16). */
+  const foldCache = new Map<string, boolean>();
   return (target: CanonicalTarget): SafetyVerdict | undefined => {
     if (target.family === "bash") {
       // R2: reason about the variable-expanded command text so env-var
@@ -111,7 +114,8 @@ export function makeSafetyFloor(
       ) {
         return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
       }
-      const hit = opts.protectedPaths.find((p) => targetPath === p || targetPath.startsWith(p + "/"));
+      const realTarget = realpathLenient(targetPath);
+      const hit = opts.protectedPaths.find((p) => isUnderProtected(targetPath, realTarget, p, foldCache));
       if (hit) return blocked(`${target.tool.toLowerCase()} of protected path ${readablePath(hit, opts.home)}`);
     }
 
@@ -124,6 +128,9 @@ export function makeSafetyFloor(
  * nearest existing ancestor joined with the remaining segments. Never throws.
  */
 export function realpathLenient(p: string): string {
+  // The kernel rejects paths over PATH_MAX (ENAMETOOLONG), so nothing can land
+  // there; skipping the walk bounds its quadratic cost on agent-supplied input.
+  if (resolve(p).length > 4096) return resolve(p);
   let tail: string[] = [];
   let current = resolve(p);
   let hops = 0;
@@ -182,6 +189,38 @@ export function isCaseInsensitiveFs(p: string): boolean {
     if (parent === current) return false;
     current = parent;
   }
+}
+
+/**
+ * Case/normalization fold for protected-path comparison on case-insensitive
+ * filesystems (#16). APFS folds with full Unicode case folding and ignores
+ * NFC/NFD, so `.baſh_profile` (U+017F) and `.proﬁle` (U+FB01) name the same
+ * file as `.bash_profile`/`.profile`, even when the name does not exist yet.
+ * NFKD + upper + lower over-folds; that only errs toward blocking.
+ */
+const foldName = (p: string): string => p.normalize("NFKD").toUpperCase().toLowerCase();
+
+/** Is `target` the protected `entry` or beneath it (#16)? Lexical match, or
+ * realpath match (`realTarget` is computed once per floor call), folded when
+ * the entry's filesystem folds case. The entry is resolved per call so
+ * re-pointed symlinks are honoured; only the fold decision is memoized. */
+function isUnderProtected(
+  target: string,
+  realTarget: string,
+  entry: string,
+  foldCache: Map<string, boolean>,
+): boolean {
+  if (target === entry || target.startsWith(entry + "/")) return true;
+  const realEntry = realpathLenient(entry);
+  let fold = foldCache.get(realEntry);
+  if (fold === undefined) {
+    fold = isCaseInsensitiveFs(realEntry);
+    foldCache.set(realEntry, fold);
+  }
+  const norm = (p: string) => (fold ? foldName(p) : p);
+  const t = norm(realTarget);
+  const e = norm(realEntry);
+  return t === e || t.startsWith(e.endsWith("/") ? e : e + "/");
 }
 
 /** Matcher for "this path is the self-protected file" (#11): by realpath,
