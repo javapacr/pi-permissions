@@ -17,9 +17,12 @@ export function bashGlobToRegex(glob: string): RegExp {
 	if (glob === "*") return /^.*$/;
 
 	// Trailing ` *` or `:*`: word-boundary prefix. Mid-pattern stars stay greedy `.*`.
+	// The boundary is a space or tab, never a line break: `\s` let `Bash(ls *)`
+	// allow `ls\n<any command>` (#10). Deny/ask still see multi-line commands
+	// through the normalised forms, where line breaks collapse to spaces.
 	const boundaryMatch = glob.match(/^(.*)(?::\*| \*)$/s);
 	if (boundaryMatch && boundaryMatch[1] !== undefined && glob.length > 2) {
-		return new RegExp(`^${escapeGlob(boundaryMatch[1])}(?:\\s.*)?$`);
+		return new RegExp(`^${escapeGlob(boundaryMatch[1])}(?:[ \\t].*)?$`);
 	}
 
 	return new RegExp(`^${escapeGlob(glob)}$`);
@@ -54,7 +57,12 @@ export function matchBashRule(
 	if (!opts?.normalize) return false;
 	const normalised = normaliseCached(command);
 	if (normalised.overflow) return true;
-	return normalised.forms.some((form) => regex.test(form));
+	// Forms carry single spaces only, so a pattern written with a tab or a
+	// double space is also tried with its whitespace runs collapsed.
+	const collapsedPattern = pattern.replace(/\s+/g, " ");
+	const regexes = [regex];
+	if (collapsedPattern !== pattern) regexes.push(new RegExp(bashGlobToRegex(collapsedPattern).source, flags));
+	return normalised.forms.some((form) => regexes.some((r) => r.test(form)));
 }
 
 /**
@@ -118,7 +126,7 @@ function normalise(command: string): Normalised {
 	}
 	for (const unit of units) {
 		if (unit === "") continue;
-		// Fallback sub-units (see COMPLEX_ASSIGNMENT): at most MAX_STARTS_PER_LINE
+		// Fallback sub-units (see COMPLEX_WORD): at most MAX_STARTS_PER_LINE
 		// word boundaries per unit, past which the unit overflows (fail-closed).
 		const pending = [unit];
 		const seen = new Set<string>();
@@ -192,13 +200,18 @@ function tokenize(s: string): Token[] {
 }
 
 /**
- * An assignment value the tokenizer cannot bound exactly: substitutions and
- * expansions (whose nested quotes it does not model), ANSI-C `$'…'` quoting,
- * arrays `=(…)`, or an unterminated quote. The real command may start at any
- * later word boundary of the raw line, so `normalise` re-reads the line from
- * each one (fail-closed, within the start budget).
+ * A prefix word (assignment value or sudo option argument) the tokenizer
+ * cannot bound exactly: substitutions and expansions (whose nested quotes it
+ * does not model), `$[…]`, process substitution, ANSI-C `$'…'` quoting, arrays
+ * `=(…)`, or an unterminated quote. The real command may start at any later
+ * word boundary of the raw line, so `normalise` re-reads the line from each
+ * one (fail-closed, within the start budget).
  */
-const COMPLEX_ASSIGNMENT = /\$[({']|`|=\(/;
+const COMPLEX_WORD = /\$[({'[]|`|=\(|[<>]\(/;
+
+function complex(word: string | undefined): boolean {
+	return word !== undefined && (COMPLEX_WORD.test(word) || unterminated(word));
+}
 
 function unterminated(word: string): boolean {
 	let quote: string | undefined;
@@ -237,14 +250,13 @@ function commandStarts(tokens: Token[]): { starts: number[]; fallbackFrom?: numb
 		starts.add(i);
 		if (starts.size > MAX_STARTS_PER_LINE) return undefined;
 		if (ENV_ASSIGNMENT.test(token.text)) {
-			if (COMPLEX_ASSIGNMENT.test(token.text) || unterminated(token.text)) {
-				fallbackFrom = Math.min(fallbackFrom ?? token.start, token.start);
-			}
+			if (complex(token.text)) fallbackFrom = Math.min(fallbackFrom ?? token.start, token.start);
 			queue.push(i + 1);
 		} else if (token.text.toLowerCase() === "sudo") {
-			const found = sudoCommandIndices(tokens, i + 1, sudoWalked);
-			if (found === undefined) return undefined;
-			enqueue(found);
+			const walk = sudoCommandIndices(tokens, i + 1, sudoWalked);
+			if (walk === undefined) return undefined;
+			if (walk.fallbackFrom !== undefined) fallbackFrom = Math.min(fallbackFrom ?? walk.fallbackFrom, walk.fallbackFrom);
+			enqueue(walk.found);
 		}
 	}
 	return { starts: [...starts].map((i) => tokens[i]!.start), fallbackFrom };
@@ -253,10 +265,16 @@ function commandStarts(tokens: Token[]): { starts: number[]; fallbackFrom?: numb
 /**
  * Token indices where the command after a `sudo` may begin, walking its
  * options from `from`. `walked` is shared across every sudo on the line, so a
- * token index is walked once in total.
+ * token index is walked once in total. `fallbackFrom` is set when an option or
+ * its possible argument is a word the tokenizer cannot bound ({@link COMPLEX_WORD}).
  */
-function sudoCommandIndices(tokens: Token[], from: number, walked: Set<number>): number[] | undefined {
+function sudoCommandIndices(
+	tokens: Token[],
+	from: number,
+	walked: Set<number>,
+): { found: number[]; fallbackFrom?: number } | undefined {
 	const found: number[] = [];
+	let fallbackFrom: number | undefined;
 	const pending = [from];
 	while (pending.length > 0) {
 		if (found.length > MAX_STARTS_PER_LINE) return undefined;
@@ -264,6 +282,9 @@ function sudoCommandIndices(tokens: Token[], from: number, walked: Set<number>):
 		const tok = tokens[i]?.text;
 		if (tok === undefined || walked.has(i)) continue;
 		walked.add(i);
+		if (tok.startsWith("-") && fallbackFrom === undefined && (complex(tok) || complex(tokens[i + 1]?.text))) {
+			fallbackFrom = tokens[i]!.start;
+		}
 		if (tok === "--") {
 			found.push(i + 1);
 		} else if (tok.startsWith("--")) {
@@ -298,5 +319,5 @@ function sudoCommandIndices(tokens: Token[], from: number, walked: Set<number>):
 			found.push(i);
 		}
 	}
-	return found;
+	return { found, fallbackFrom };
 }
