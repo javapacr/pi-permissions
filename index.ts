@@ -358,6 +358,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const matchesReadOnlyBash = (command: string): boolean =>
     readOnlyBash.some((entry) => {
       const wrapped = entry.match(/^Bash\(([\s\S]*)\)$/i);
+      // An allowlist: raw match only, never `normalize` (#10) — that would widen it.
       return matchBashRule((wrapped ? wrapped[1] : entry).trim(), command);
     });
 

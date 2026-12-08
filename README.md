@@ -147,7 +147,15 @@ A missing or invalid bundled file (unparsable JSON, an unknown key, an `allow`/`
 
 When the matched rule is an ask rule, the dialog offers only `Allow now`, `Allow for this session` and `Deny`: a persisted allow could not beat the ask rule. Where nothing can prompt (headless parent, subagent child) the call is denied and the reason names the rule, its source file and, for a bundled rule, the `{"useDefaults":{"rules":false}}` opt-out. "Allow for this session" on an ask-rule prompt covers only that exact command.
 
-Match limits: the seed rules match only the bare command at the start of the line, so compound or prefixed forms (`cd x && rm -rf …`, `/bin/rm -rf`, `sudo rm -rf`, `VAR=x gh pr merge`, `rm -fr`, `rm -Rf`, extra spaces, or a command continued onto another line) are not caught; the safety floor still applies (risk R4).
+Match limits: deny and ask bash rules (the seed rules and your own) are matched against the raw command and against normalised forms of it:
+
+- Each line of a multi-line command is its own command, and so is the whole command. `\`-continued lines are joined.
+- Runs of spaces, tabs and newlines collapse to one space.
+- A leading `sudo` with its flags (`sudo -u root`, `sudo -uroot`, `sudo -E`, `sudo -p "x: "`, `sudo --user root`, abbreviations like `--us root`, `sudo --`) and leading `VAR=val` / `VAR+=val` assignments are stripped, repeatedly. When an assignment value or a sudo option argument holds a substitution, expansion, `$'…'` or array (`$(…)`, `${…}`, `$[…]`, `` `…` ``, `<(…)`, `=(…)`), every later word is tried as the command start.
+
+So `rm  -rf x`, `true\nrm -rf x`, `sudo rm -rf x` and `VAR=x gh pr merge` are all caught. A line inside a heredoc or a multi-line quoted string is caught too, so a commit message line starting `rm -rf` prompts; that false positive is accepted. Normalising is bounded: a line, or the whole command read as one line, that needs more than 64 command starts (stacked prefixes, or a substitution-valued prefix followed by more than about 64 words, fewer when several such prefixes are stacked) matches every deny and ask rule rather than being cut short. Allow rules (and `productionSupport.readOnlyBash`) get none of this: they match only the raw command, so normalising can only make deny and ask match more, never widen an allow. A trailing ` *` or `:*` boundary is a space or tab, never a line break, so `Bash(ls *)` allows `ls -la` but not `ls\ncurl … | sh`.
+
+Still not caught: chained commands (`cd x && rm -rf …`, `a; rm -rf …`, pipes), absolute paths (`/bin/rm -rf`), other wrappers (`env`, `xargs`, `bash -c`, `nohup`, `time`, `exec`, `command`, `{ …; }`, `( … )`, `!`), upper-case command names that a case-insensitive file system still runs (`RM -rf`), quoted or escaped command words (`\rm`, `'rm'`, `\sudo`), and reordered or split flags (`rm -fr`, `rm -Rf`, `rm -r -f`). The safety floor still applies (risk R4).
 
 ## Ask UX — one prompt, session memory
 
