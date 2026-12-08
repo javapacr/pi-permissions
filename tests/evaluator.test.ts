@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { evaluate } from "../evaluator.ts";
 import { canonicalize, buildMcpRegistry } from "../canonicalize.ts";
@@ -82,24 +84,28 @@ test("TABLE 5: Read(.env) matches at any depth", () => {
 	assert.equal(evaluate(r, pathTarget("read", "/proj/.envrc")).action, "none");
 });
 
-test("TABLE 6: deny-in-claude-global beats allow-in-pi-local", async () => {
-	const fixtureDir = new URL("./fixtures/", import.meta.url);
-	const fixture = (name: string) => new URL(name, fixtureDir).pathname;
-	const loaded = await loadRules({
-		claudeProject: "/nonexistent/x",
-		claudeLocal: "/nonexistent/x",
-		claudeGlobal: fixture("claude-global.json"),
-		piUser: "/nonexistent/x",
-		piProject: "/nonexistent/x",
-		piLocal: fixture("pi-local.json"),
-		home: "/home/u",
-		cwd: "/proj",
-	});
-	// claude-global denies Bash(rm -rf *); pi-local allows it.
-	const verdict = evaluate(loaded.rules, bashTarget("rm -rf /tmp/x"));
-	assert.equal(verdict.action, "deny");
-	assert.equal(verdict.matchedRule?.spec, "Bash(rm -rf *)");
-	assert.equal(verdict.source, fixture("claude-global.json"));
+test("TABLE 6: deny-in-pi-user beats allow-in-pi-local", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "piperm-t6-"));
+	try {
+		const piUser = join(dir, "permissions.json");
+		writeFileSync(piUser, JSON.stringify({ permissions: { deny: ["Bash(rm -rf *)"] } }));
+		const fixtureDir = new URL("./fixtures/", import.meta.url);
+		const piLocal = new URL("pi-local.json", fixtureDir).pathname;
+		const loaded = await loadRules({
+			piUser,
+			piProject: "/nonexistent/x",
+			piLocal,
+			home: "/home/u",
+			cwd: "/proj",
+		});
+		// pi-user denies Bash(rm -rf *); pi-local allows it.
+		const verdict = evaluate(loaded.rules, bashTarget("rm -rf /tmp/x"));
+		assert.equal(verdict.action, "deny");
+		assert.equal(verdict.matchedRule?.spec, "Bash(rm -rf *)");
+		assert.equal(verdict.source, piUser);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 // ---------------------------------------------------------------------------

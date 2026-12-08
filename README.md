@@ -1,6 +1,6 @@
 # pi-permissions
 
-Claude-Code-parity permission engine for the [pi coding agent](https://github.com/earendil-works/pi-coding-agent): the full Claude rule grammar (`Bash(glob)`, `Read/Edit/Write(path)`, `WebFetch(domain:…)`, `mcp__server__tool`, `Agent(name)`), four permission modes, dual-source config (your existing `.claude/settings.json` scopes **and** pi scopes, hot-reloaded live), one single-ask UX with session/persistent memory, an always-on safety floor, and pi-subagents child enforcement (mode inheritance + spawn gating).
+Claude-Code-parity permission engine for the [pi coding agent](https://github.com/earendil-works/pi-coding-agent): the full Claude rule grammar (`Bash(glob)`, `Read/Edit/Write(path)`, `WebFetch(domain:…)`, `mcp__server__tool`, `Agent(name)`), four permission modes, pi-only config (three pi permission files, hot-reloaded live), one single-ask UX with session/persistent memory, an always-on safety floor, and pi-subagents child enforcement (mode inheritance + spawn gating).
 
 pi has no native permission surface — everything here lives in the extension `tool_call` hook. One engine replaces the two-extension stack (`@zackify/pi-claude-permissions` for modes + `pi-claude-permissions-bridge` for rules) and fixes its defects: no double-prompt, no dead `mcp__*` rules, path-granular file rules, read-gated secrets, headless fail-closed.
 
@@ -71,7 +71,7 @@ Rules are Claude-format strings in `allow` / `deny` / `ask` lists. Evaluation is
 |---|---|
 | `//abs/path` | filesystem root (the only form that re-matches an absolute path from *any* scope) |
 | `~/…` | home directory |
-| `/…` | the scope's anchor dir (claude-project/local → project root; claude-global/pi-user → home; pi-project/local → cwd) |
+| `/…` | the scope's anchor dir (pi-user → home; pi-project/local → cwd) |
 | `./…` | cwd |
 | `bare/path` | any depth for **deny/ask** rules and single bare names (no `/`); cwd-anchored for multi-segment **allow** rules (e.g. `Edit(src/**)`) |
 
@@ -94,20 +94,21 @@ pi exposes MCP twice: **direct tools** (first-class tools named e.g. `mempalace_
 - Gateway meta actions: `connect` / `instructions` / a bare `server` input → `mcp__<server>`; `search` without a server filter, server-less auth actions, server-less list/`status` → the whole gateway tool (matched by bare `mcp` rules and deny-`*`).
 - Unregistered direct tools fall back to a name-split heuristic (visible in the ask-dialog title, which always shows the canonical name).
 
-## Configuration — six scopes, one merged rule set
+## Configuration — three pi scopes, one merged rule set
 
 | Scope | File | Notes |
 |---|---|---|
-| claude-project | `<cwd>/.claude/settings.json` | your existing Claude Code project rules |
-| claude-local | `<cwd>/.claude/settings.local.json` | gitignored Claude local rules |
-| claude-global | `~/.config/claude/settings.json` | shares rules with Claude Code itself |
 | pi-user | `<agentDir>/permissions.json` | `<agentDir>` honors `PI_CODING_AGENT_DIR`; default `~/.pi/agent/permissions.json` |
 | pi-project | `<cwd>/.pi/permissions.json` | |
 | pi-local | `<cwd>/.pi/permissions.local.json` | hand-editable machine-local scope (dialog persistence writes pi-project / pi-user — see below) |
 
-Rules live under `"permissions": { "allow": […], "deny": […], "ask": […] }` (top-level arrays tolerated). Claude and pi scopes are merged into **one rule set: union + dedupe, with deny-dominance** — *deny anywhere beats allow anywhere; ask beats allow; first-match within a list* (decision D7). Source order affects only display and persistence targeting, never evaluation.
+Rules live under `"permissions": { "allow": […], "deny": […], "ask": […] }` (top-level arrays tolerated). The pi scopes are merged into **one rule set: union + dedupe, with deny-dominance** — *deny anywhere beats allow anywhere; ask beats allow; first-match within a list* (decision D7). Source order affects only display and persistence targeting, never evaluation.
 
-> **Shared-source coupling:** the claude-global scope is hot-reloaded live — an edit made by Claude Code itself (including its own "always allow" persistence) applies to your **running** pi sessions from the next tool call, and clears the session ask-cache. Direction is fail-safe (extra rules only), but the coupling is real.
+Only these three pi files set rules. Claude Code settings files are not read, not watched, and have no effect on any tool call.
+
+### Migrating from Claude settings
+
+If you relied on rules in Claude Code settings files, move them into a pi file: copy the `permissions` block (`allow` / `deny` / `ask`) into `<agentDir>/permissions.json` (all projects), `<cwd>/.pi/permissions.json` (committed) or `<cwd>/.pi/permissions.local.json` (machine-local). The rule syntax is unchanged. Rules left in `.claude/settings*.json` are ignored by pi, and nothing converts them automatically.
 
 ### pi-scope config keys
 
@@ -179,7 +180,7 @@ Two footer slots:
 - `permissions` — mode icon + label, e.g. `🛡 Production Support`
 - `permissions-rules` — `π 53a·13d·1q` (allow·deny·ask counts), plus `⚠1` when invalid specs were counted
 
-**Hot-reload**: the session watches all nine inputs — the six rule/config scopes above plus the MCP registry inputs (`<agentDir>/mcp.json`, `<agentDir>/mcp-cache.json`, `<cwd>/.pi/mcp.json`). Any change **applies from the next tool call** — no restart, no prompt; rule edits also clear the session ask-cache (a removed rule must not keep honoring old approvals) and rebuild the MCP registry. Directories that don't exist yet are covered by watching their nearest existing ancestor (creation of `.pi/` in a bare project fires); atomic tmp+rename writes are seen because directories, not files, are watched.
+**Hot-reload**: the session watches all six inputs — the three pi rule/config scopes above plus the MCP registry inputs (`<agentDir>/mcp.json`, `<agentDir>/mcp-cache.json`, `<cwd>/.pi/mcp.json`). Any change **applies from the next tool call** — no restart, no prompt; rule edits also clear the session ask-cache (a removed rule must not keep honoring old approvals) and rebuild the MCP registry. Directories that don't exist yet are covered by watching their nearest existing ancestor (creation of `.pi/` in a bare project fires); atomic tmp+rename writes are seen because directories, not files, are watched.
 
 **`/permissions`** keeps the 4-mode picker primary with a trailing **🩺 Diagnostics** entry (paged, esc = back):
 

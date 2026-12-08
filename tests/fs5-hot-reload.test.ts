@@ -99,24 +99,24 @@ test("WATCHER: filename-less events are conservatively dirty", () => {
 });
 
 test("WATCHER: missing dir falls back to nearest existing ancestor, watching its creation", () => {
-  // `.claude` missing; /proj missing too — nearest existing ancestor is "/".
+  // `.cfg` missing; /proj missing too — nearest existing ancestor is "/".
   const fake = makeFakeWatch(new Set(["/", "/proj/.pi"]));
   const watcher = new ConfigWatcher(fake.fn, fake.existsFn);
-  watcher.sync(["/proj/.claude/settings.json", "/proj/.pi/permissions.json"]);
+  watcher.sync(["/proj/.cfg/settings.json", "/proj/.pi/permissions.json"]);
   assert.equal(fake.handles.length, 2);
   assert.deepEqual(watcher.watchedDirs, ["/", "/proj/.pi"]);
 
   const ancestor = fake.handles.find((h) => h.file === "/")!;
-  ancestor.listener("rename", ".claude"); // the missing dir gets created
+  ancestor.listener("rename", ".cfg"); // the missing dir gets created
   assert.equal(watcher.isDirty(), true);
   watcher.clearDirty();
   ancestor.listener("rename", "settings.json");
   assert.equal(watcher.isDirty(), false, "ancestor only fires on the missing dir's own basename");
 
   // Directory created since → re-sync opens the direct watcher.
-  fake.existingDirs.add("/proj/.claude");
-  watcher.sync(["/proj/.claude/settings.json", "/proj/.pi/permissions.json"]);
-  const direct = fake.handles.find((h) => h.file === "/proj/.claude")!;
+  fake.existingDirs.add("/proj/.cfg");
+  watcher.sync(["/proj/.cfg/settings.json", "/proj/.pi/permissions.json"]);
+  const direct = fake.handles.find((h) => h.file === "/proj/.cfg")!;
   assert.ok(direct, "re-sync opens the now-existing directory");
   direct.listener("rename", "settings.json");
   assert.equal(watcher.isDirty(), true);
@@ -165,13 +165,13 @@ test("WATCHER: sync merges basenames per directory into one watcher", () => {
 test("WATCHER: two missing dirs sharing an ancestor merge into one ancestor watcher", () => {
   const fake = makeFakeWatch(new Set(["/proj"]));
   const watcher = new ConfigWatcher(fake.fn, fake.existsFn);
-  watcher.sync(["/proj/.pi/permissions.json", "/proj/.claude/settings.json"]);
+  watcher.sync(["/proj/.pi/permissions.json", "/proj/.cfg/settings.json"]);
   assert.equal(fake.handles.length, 1, "both fall back to /proj");
   assert.equal(fake.handles[0]!.file, "/proj");
   fake.handles[0]!.listener("rename", ".pi");
   assert.equal(watcher.isDirty(), true);
   watcher.clearDirty();
-  fake.handles[0]!.listener("rename", ".claude");
+  fake.handles[0]!.listener("rename", ".cfg");
   assert.equal(watcher.isDirty(), true);
 });
 
@@ -345,18 +345,17 @@ test("HOT: status counts update after a mid-session rule change", async () => {
 });
 
 test("HOT: watcher re-sync after a reload picks up a directory created late", async () => {
-  // `.claude/` absent at startup → watched via the ancestor; after any
+  // `.pi/` absent at startup → watched via the ancestor; after the
   // reload-triggering change the re-sync opens it directly.
   await withHarness({ fakeWatch: true }, async (h) => {
     await h.sessionStart();
-    const claudeDir = join(h.cwd, ".claude");
-    assert.ok(!h.fakeWatchHandles!.some((w) => w.file === claudeDir), "no direct watcher before the dir exists");
+    const piDir = join(h.cwd, ".pi");
+    assert.ok(!h.fakeWatchHandles!.some((w) => w.file === piDir), "no direct watcher before the dir exists");
 
-    h.write(".claude/settings.json", JSON.stringify({ permissions: { allow: ["Bash(git status)"] } })); // creates the dir
-    h.write(".pi/permissions.json", JSON.stringify({ permissions: { deny: ["Bash(echo *)"] } }));
-    fireWrite(h, ".pi/permissions.json");
+    h.write(".pi/permissions.json", JSON.stringify({ permissions: { deny: ["Bash(echo *)"] } })); // creates the dir
+    h.fireWatchEvent(h.cwd, ".pi");
     await h.toolCall("read", { path: `${h.cwd}/x` }); // reload + re-sync
-    assert.ok(h.fakeWatchHandles!.some((w) => w.file === claudeDir), "late-created dir watched after re-sync");
+    assert.ok(h.fakeWatchHandles!.some((w) => w.file === piDir), "late-created dir watched after re-sync");
   });
 });
 

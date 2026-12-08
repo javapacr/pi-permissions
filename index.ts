@@ -215,7 +215,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
     psInjectionPending = !isChild && mode === "production-support";
     if (!isChild) {
-      // FS5: watch all six rule/config scopes + the MCP registry inputs;
+      // FS5: watch the three pi rule/config scopes + the MCP registry inputs;
       // changes mark the watcher dirty and apply from the next tool call.
       watcher.sync(watchedConfigFiles(cwd));
       updateStatus(ctx);

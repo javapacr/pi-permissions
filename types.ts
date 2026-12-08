@@ -107,11 +107,8 @@ export type EvalResult = {
 	safetyReason?: string;
 };
 
-/** Config-scope identifiers (D3/D6: three Claude + three pi scopes). */
+/** Config-scope identifiers (D3/D6: three pi scopes). */
 export type PiScope =
-	| "claude-global"
-	| "claude-project"
-	| "claude-local"
 	| "pi-user"
 	| "pi-project"
 	| "pi-local";

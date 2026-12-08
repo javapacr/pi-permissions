@@ -44,7 +44,7 @@ export type WatchFn = (filename: string, listener: WatchListener<string>) => FSW
 export type ExistsFn = (path: string) => boolean;
 
 /**
- * Every file FS5 watches: the six rule/config scopes (loader) plus the three
+ * Every file FS5 watches: the three pi rule/config scopes (loader) plus the three
  * MCP registry inputs (canonicalize). Registry files share
  * `buildDefaultMcpRegistry`'s read set.
  */
@@ -52,9 +52,6 @@ export function watchedConfigFiles(cwd: string): string[] {
   const p = defaultLoaderPaths(cwd);
   const agentDir = getPiAgentDir();
   return [
-    p.claudeProject,
-    p.claudeLocal,
-    p.claudeGlobal,
     p.piUser,
     p.piProject,
     p.piLocal,

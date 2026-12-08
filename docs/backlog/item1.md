@@ -1,6 +1,6 @@
 # item1 — `/permissions on|off` runtime toggle
 
-**Status:** in-flight (paused: pi 0.85.0 toolchain fix) · **Effort:** M · **Origin:** backlog workspace 2026-09-05 (was plan-permissions-toggle.md)
+**Status:** in-flight · **Effort:** M · **Origin:** backlog workspace 2026-09-05 (was plan-permissions-toggle.md)
 
 ## Problem
 

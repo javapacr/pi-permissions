@@ -49,9 +49,6 @@ export type DiagnosticsSection = {
 };
 
 const SCOPE_LABELS: Record<string, string> = {
-  "claude-global": "Claude user (global)",
-  "claude-project": "Claude project",
-  "claude-local": "Claude local",
   "pi-user": "pi user",
   "pi-project": "pi project",
   "pi-local": "pi local",
@@ -101,7 +98,7 @@ export function renderRulesSection(state: DiagnosticsState): string[] {
   const groups = groupRulesBySource(state);
   const lines: string[] = [`Rules loaded: ${state.rules.length} (allow ${ruleCounts(state.rules).allow} · deny ${ruleCounts(state.rules).deny} · ask ${ruleCounts(state.rules).ask})`];
   if (groups.length === 0) {
-    lines.push("(no config files found — all six scopes absent)");
+    lines.push("(no config files found — all three scopes absent)");
     return lines;
   }
   for (const group of groups) {
