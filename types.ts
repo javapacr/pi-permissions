@@ -121,7 +121,7 @@ export type PiConfigKeys = {
 	children?: Record<string, unknown>;
 };
 
-/** Result of the dual-source loader. */
+/** Result of the pi-scope loader (user, project, local). */
 export type LoadedConfig = {
 	/** Union of all scopes, deduped; order = load order (display/first-match only). */
 	rules: ParsedRule[];

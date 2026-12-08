@@ -189,7 +189,7 @@ Date: 2026-08-28 (system clock; the research/backlog docs carry a misdated
   `productionSupport` / `children` / `persistTarget` (the latter since
   removed 2026-08-30 — D5 revision, see judgment calls) are parsed, typed
   and waiting. Delete `loadZackifyCompatConfig` + its index.ts call site and
-  rewire the factory onto the dual-source loader.
+  rewire the factory onto the scoped config loader.
 - The evaluator is the decision oracle: FS2 composes its verdict with mode
   baselines (`deny > ask > mode baseline > allow`); FS3 replaces the safety
   hook default with the real floor and owns ask UX + persistence.
