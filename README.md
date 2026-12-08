@@ -118,7 +118,7 @@ Pi scope files may additionally carry these root-level keys (merged per key in o
 {
   "permissions": { "allow": ["Bash(git status)"], "deny": [], "ask": [] },
   "defaultMode": "default",                     // one of the 4 modes; startup default when no flag
-  "protectedPaths": ["~/.config/sops/age/keys.txt"], // REPLACEs the built-in defaults — see Safety floor
+  "protectedPaths": ["~/.config/sops/age/keys.txt"], // adds to the built-in defaults (protected paths only grow) — see Safety floor
   "productionSupport": { "readOnlyBash": ["git status", "git log", "Bash(kubectl get *)"] },
   "children": { "agentModes": { "worker": "bypassPermissions" } }
 }
@@ -199,7 +199,7 @@ Non-overridable — by rules, modes, or dialog choices — and runs before deny/
 
 The built-in defaults: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gpg`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.zshrc`, `~/.zprofile`, `~/.config/git/credentials`, `~/.netrc`, `~/.npmrc`, `~/.docker/config.json`, `~/.kube/config`, `~/.pi/agent/auth.json`, `~/.pi/personal/auth.json`, `~/.pi/work/auth.json` (the last two cover the per-profile credential files — profiles run with their own `PI_CODING_AGENT_DIR`). The floor reasons about shell-variable-expanded text (`$HOME`, `${HOME}`, `$USER`), long-flag rm spellings (`--recursive --force`), normalized absolute targets (`//etc`, `/etc/../etc`), and cwd-relative upward deletes that reach a critical directory.
 
-Configuring `protectedPaths` **replaces** this list (no merge) — if you add custom paths, re-list the defaults you want to keep. Known limitations (parking lot): command substitution (`$(…)`) and `..`-segments inside expanded path-like text are not normalized (no shell evaluation in the floor — the adversarial test table in `tests/safety.test.ts` pins exactly which forms are closed vs open); protected-path matching is exact/prefix (no glob patterns — an explicit entry per agent dir is required); `rm -rf /var/*` (globbed critical dir) is not floor-blocked; no bash wrapper-stripping or compound piecewise approval (full command text is matched).
+Protected paths only grow: configured `protectedPaths` (any pi scope) are added to this list and can never remove a default or another scope's entry. Known limitations (parking lot): command substitution (`$(…)`) and `..`-segments inside expanded path-like text are not normalized (no shell evaluation in the floor — the adversarial test table in `tests/safety.test.ts` pins exactly which forms are closed vs open); protected-path matching is exact/prefix (no glob patterns — an explicit entry per agent dir is required); `rm -rf /var/*` (globbed critical dir) is not floor-blocked; no bash wrapper-stripping or compound piecewise approval (full command text is matched).
 
 ## Install
 

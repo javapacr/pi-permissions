@@ -182,10 +182,10 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 	return Object.keys(keys).length > 0 ? keys : {};
 }
 
-/** Later scopes (user → project → local) win per key. */
+/** Later scopes (user → project → local) win per key, except `protectedPaths`, which unions. */
 function mergeKeys(target: PiConfigKeys, incoming: PiConfigKeys) {
 	if (incoming.defaultMode !== undefined) target.defaultMode = incoming.defaultMode;
-	if (incoming.protectedPaths !== undefined) target.protectedPaths = incoming.protectedPaths;
+	if (incoming.protectedPaths !== undefined) target.protectedPaths = [...new Set([...(target.protectedPaths ?? []), ...incoming.protectedPaths])];
 	if (incoming.productionSupport !== undefined) target.productionSupport = incoming.productionSupport;
 	if (incoming.children !== undefined) target.children = incoming.children;
 }
