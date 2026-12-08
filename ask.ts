@@ -1,7 +1,7 @@
 /**
  * Single ask dialog (FS3, D5 revised): `Allow now / Allow for this session /
  * Allow in project directory / Allow in global directory / Deny`, with a
- * rule-keyed session cache (a matched ask rule shares one approval across all
+ * session cache (a matched non-ask rule shares one approval across all
  * its inputs — `git push origin main` and `origin dev` share
  * `Bash(git push *)`) and fail-closed headless behavior (fixes the bridge's
  * unguarded ui.select).
@@ -80,8 +80,13 @@ export type ResolveAskOptions = {
   onPersist?: (spec: string, file: string) => void;
 };
 
-/** Cache key: the matched rule's spec when a rule prompted, else the exact target. */
+/**
+ * Cache key: the exact target for an ask-rule match (one approval must not
+ * cover every command the rule matches), else the matched rule's spec, else
+ * the exact target.
+ */
 export function askKey(target: CanonicalTarget, matchedRule?: ParsedRule): string {
+  if (matchedRule?.action === "ask") return target.spec;
   return matchedRule?.spec ?? target.spec;
 }
 
@@ -218,9 +223,10 @@ export function headlessReason(
  */
 export function askRuleReason(target: CanonicalTarget, rule: ParsedRule): string {
   const source = rule.sources[0] ?? "unknown source";
-  const optOut = source === BUNDLED_DEFAULTS_FILE
+  const optOut = rule.sources.length === 1 && rule.sources[0] === BUNDLED_DEFAULTS_FILE
     ? ` This is a bundled default; the user can turn it off with {"useDefaults":{"rules":false}} `
-      + `in the pi-user permissions.json (agent dir: PI_CODING_AGENT_DIR, default ~/.pi/agent).`
+      + `in the pi-user permissions.json (agent dir: PI_CODING_AGENT_DIR, default ~/.pi/agent); `
+      + `only the user can change this; do not edit permission config yourself.`
     : "";
   return `Permission required: ${target.spec} (ask rule ${rule.spec} from ${source}; `
     + `no UI available to ask — headless and subagent sessions cannot prompt).${optOut} `

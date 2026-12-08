@@ -144,9 +144,11 @@ Switch them off with `useDefaults` in the **pi-user** `permissions.json` (`<agen
 
 A missing or invalid bundled file (unparsable JSON, an unknown key, an `allow`/`deny` list, an unparsable spec) fails extension load with no fallback. pi 1.7.0 reports "Failed to load extension" and exits 1, so no session runs without the engine.
 
-When the matched rule is an ask rule, the dialog offers only `Allow now`, `Allow for this session` and `Deny`: a persisted allow could not beat the ask rule. Where nothing can prompt (headless parent, subagent child) the call is denied and the reason names the rule, its source file and, for a bundled rule, the `{"useDefaults":{"rules":false}}` opt-out.
+When the matched rule is an ask rule, the dialog offers only `Allow now`, `Allow for this session` and `Deny`: a persisted allow could not beat the ask rule. Where nothing can prompt (headless parent, subagent child) the call is denied and the reason names the rule, its source file and, for a bundled rule, the `{"useDefaults":{"rules":false}}` opt-out. "Allow for this session" on an ask-rule prompt covers only that exact command.
 
-## Ask UX — one prompt, rule-keyed memory
+Match limits: the seed rules match only the bare command at the start of the line, so compound or prefixed forms (`cd x && rm -rf …`, `/bin/rm -rf`, `VAR=x gh pr merge`, `rm -fr`) are not caught; the safety floor still applies (risk R4).
+
+## Ask UX — one prompt, session memory
 
 A single dialog replaces the old double-prompt:
 
@@ -157,9 +159,9 @@ A single dialog replaces the old double-prompt:
 
 Bash titles carry a risk annotation (⚠️ DANGEROUS recursive-delete-outside-project / chmod -R …; 🚫 CATASTROPHIC mkfs/dd/fork-bomb …).
 
-- **Session cache is keyed on the matched rule** (or the exact target when no rule matched), not on the raw input — one approval of `Bash(git push *)` covers `origin main` and `origin dev` for the session. Cache clears on mode change, session start, and any watched-file rule edit.
+- **Session cache is keyed on the exact target** for an ask-rule match (W2): approving `git push origin main` under `Bash(git push *)` does not cover `git push origin dev`, so one approval never widens to every command the rule matches. Cache clears on mode change, session start, and any watched-file rule edit.
 - **"Allow in project directory" persists an allow rule** to the committed `.pi/permissions.json`; **"Allow in global directory"** persists to `<agentDir>/permissions.json` (honors `PI_CODING_AGENT_DIR`, default `~/.pi/agent/permissions.json` — the loader's own pi-user path, so the rule reloads in every later session). Both are decision D5 (revised 2026-08-30 by user choice: the dialog may write the committed project config). Writes are atomic (tmp+rename) and effective from the next call with no restart. Persisted path specs use the `//` fs-root anchor (`Edit(//Users/you/project/src/foo.ts)`) so they re-match from any scope; `Write` approvals persist as `Edit` (the governing row). Unpersistable targets (WebFetch without a hostname — no narrower rule than whole-tool exists — plus whole-gateway `mcp` and registry-unresolved fallbacks) get a warning and session-only allow.
-- **A scoped persist under a matched *ask* rule is session-honest**: the persisted allow cannot override your ask rule in later sessions (`ask > allow` globally) — the choice holds for this session; the ask rule is never edited or removed.
+- **A matched *ask* rule hides the two persist options** (W2): a persisted allow cannot override an ask rule (`ask > allow` globally), so the dialog offers only `Allow now`, `Allow for this session` and `Deny`; the ask rule is never edited or removed.
 - **Headless (`pi -p`, no UI) fails closed** with an instructive reason naming the spec, the mode, and the unblock paths (add an allow rule / restart in bypass). Ask dialogs can never hang a headless run.
 
 ## Child policy (pi-subagents)

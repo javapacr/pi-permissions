@@ -8,7 +8,7 @@ An agent can edit its own permission config: `.pi/permissions.local.json` is hot
 
 ## Priority note
 
-The `useDefaults` floor opt-out (pi-user `permissions.json`, W2) raises this item's priority: an agent that can edit that file can switch off the seed rules and the safety floor, so config self-modification now reaches the floor itself.
+The `useDefaults` floor opt-out (pi-user `permissions.json`, W2) raises this item's priority: an agent that can edit that file can switch off the seed rules and the safety floor, so config self-modification now reaches the floor itself (epic risk R3: floor opt-out plus agent self-edit).
 
 ## Design / plan
 

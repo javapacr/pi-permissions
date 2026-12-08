@@ -121,20 +121,19 @@ test("OPTION esc/unknown → deny-once (conservative default)", async () => {
   });
 });
 
-test("CACHE rule-keyed: Bash(git push *) approval shares across inputs (not input-keyed)", async () => {
+test("CACHE ask-rule match is exact-command keyed: a different input prompts again", async () => {
   await withHarness({
     projectConfig: { permissions: { ask: ["Bash(git push *)"] } },
   }, async (h) => {
-    h.choices.push("Allow for this session");
+    h.choices.push("Allow for this session", "Allow now");
     await h.sessionStart(); // bypass default; ask prompts even in bypass
     assert.equal(await h.toolCall("bash", bash("git push origin main")), undefined);
+    assert.equal(await h.toolCall("bash", bash("git push origin main")), undefined);
+    assert.equal(h.dialogs.length, 1, "the same command is covered");
     assert.equal(await h.toolCall("bash", bash("git push origin dev")), undefined);
-    assert.equal(h.dialogs.length, 1, "one approval covers every input under the rule");
-    // Unmatched commands: bypass baseline auto-allows (no prompt) — the
-    // approval never leaks outside the rule's inputs because the cache key
-    // is the rule spec, not the command.
+    assert.equal(h.dialogs.length, 2, "another input under the rule prompts again");
     assert.equal(await h.toolCall("bash", bash("git status")), undefined);
-    assert.equal(h.dialogs.length, 1);
+    assert.equal(h.dialogs.length, 2);
   });
 });
 

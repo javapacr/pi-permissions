@@ -23,6 +23,7 @@ test("loader: union of the three pi scopes", async () => {
 
 test("scope order is pi-defaults, pi-user, pi-project, pi-local", async () => {
 	const loaded = await loadRules(paths);
+	assert.deepEqual(loaded.useDefaults, { rules: true, floor: true });
 	assert.deepEqual(loaded.sources.map((s) => s.scope), ["pi-defaults", "pi-user", "pi-project", "pi-local"]);
 });
 
