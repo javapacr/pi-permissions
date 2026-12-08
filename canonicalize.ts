@@ -26,6 +26,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { resolvePiToolPath } from "./pi-paths.ts";
 import type { CanonicalTarget, McpRegistry } from "./types.ts";
 
 /**
@@ -209,7 +210,11 @@ export type CanonicalizeOptions = {
 	registry?: McpRegistry;
 };
 
-/** Map a pi tool call to its Claude-canonical rule target. Never throws. */
+/**
+ * Map a pi tool call to its Claude-canonical rule target. Throws only where pi's
+ * own path resolution throws (a malformed `file://` tool path, see pi-paths.ts);
+ * the throw blocks the call, which pi would have failed anyway.
+ */
 export function canonicalize(
 	toolName: string,
 	input: Record<string, unknown>,
@@ -275,12 +280,10 @@ export function canonicalize(
 	return { spec: toolName, family: "other", tool: toolName, piTool: toolName };
 }
 
-/** Resolve a tool path input to an absolute path (`~` expanded, cwd-anchored). */
+/** Resolve a tool path input exactly as pi does (see pi-paths.ts); empty/non-string → `.`. */
 function resolveToolPath(rawPath: unknown, cwd: string, home: string): string {
-	const p = typeof rawPath === "string" && rawPath.trim() !== "" ? rawPath.trim() : ".";
-	if (p === "~") return home;
-	if (p.startsWith("~/")) return resolve(home, p.slice(2));
-	return resolve(cwd, p);
+	const p = typeof rawPath === "string" && rawPath !== "" ? rawPath : ".";
+	return resolvePiToolPath(p, cwd, home);
 }
 
 /** Gateway `mcp` tool dispatch — mirrors the adapter's own action order. */
