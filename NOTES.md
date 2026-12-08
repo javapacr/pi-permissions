@@ -32,8 +32,8 @@ Date: 2026-08-31 · Charge: `~/.pi/tmp/fs0-charge.md` · Backlog: `../docs/pi-pe
   session under an isolated agent dir still reads the *real*
   `~/.pi/agent/settings.json` (`piClaudePermissions` block). Harmless for
   load acceptance (unknown keys ignored, defaults apply), but a fidelity
-  caveat for behavioral probes. Fixing this is FS1 loader work (D6:
-  3 Claude + 3 pi scopes).
+  caveat for behavioral probes. Fixing this is FS1 loader work (D6
+  scopes).
 - **Plan mode is dormant, not deleted**: all 4 zackify modes ported; FS2
   deletes plan and reworks the set per D1/D2. `tests/modes.test.ts` documents
   this so the FS2 deletion shows up as a deliberate test change.
@@ -118,7 +118,7 @@ Date: 2026-08-28 (system clock; the research/backlog docs carry a misdated
   status), with server-scoped raw matching + short-form expansion +
   longest-prefix split + ambiguity guard mirroring
   `resolveServerFromToolName`. Unknown names fail safe to whole-tool `other`.
-- `loader.ts` — dual-source loader (D3/D6/D7): 3 Claude + 3 pi scopes, union,
+- `loader.ts` — pi rule loader (D3/D6/D7): 3 pi scopes, union,
   dedupe with per-rule multi-source provenance, issues warn+count, pi config
   keys parsed (merged local > project > user), all paths injectable; plus the
   FS0 zackify config reader moved verbatim from index.ts
@@ -167,8 +167,7 @@ Date: 2026-08-28 (system clock; the research/backlog docs carry a misdated
    semantics). D6's literal `~/.pi/agent/permissions.json` is the default
    when unset; env override makes probes hermetic — the FS0 caveat fix.
 6. **`/path` anchor semantics** follow the artifact: anchored at the source
-   scope's anchor dir (claude-project/local → project root = dirname²(file);
-   claude-global/pi-user → home; pi-project/local → cwd).
+   scope's anchor dir (pi-user → home; pi-project/local → cwd).
 
 ## Known limitations (documented, phase-2+)
 
@@ -190,7 +189,7 @@ Date: 2026-08-28 (system clock; the research/backlog docs carry a misdated
   `productionSupport` / `children` / `persistTarget` (the latter since
   removed 2026-08-30 — D5 revision, see judgment calls) are parsed, typed
   and waiting. Delete `loadZackifyCompatConfig` + its index.ts call site and
-  rewire the factory onto the dual-source loader.
+  rewire the factory onto the scoped config loader.
 - The evaluator is the decision oracle: FS2 composes its verdict with mode
   baselines (`deny > ask > mode baseline > allow`); FS3 replaces the safety
   hook default with the real floor and owns ask UX + persistence.
@@ -653,7 +652,7 @@ nothing outside this repo.
 
 - **README.md** — full user-facing rewrite (the seed README was a stub): modes +
   composition matrix + ctrl+shift+m story, complete rule-grammar spec table, path-anchor
-  table, Read/Edit/Write matrix, MCP canonical form, six-scope config + pi keys (incl.
+  table, Read/Edit/Write matrix, MCP canonical form, pi-scope config + pi keys (incl.
   protectedPaths **replace** semantics), ask UX incl. session-honest "Always under ask"
   caveat + headless fail-close, child policy (D8 chain + recipe + exact fail-close
   string), status slots / hot-reload / diagnostics, safety floor (defaults listed,
@@ -707,7 +706,7 @@ nothing outside this repo.
 4. **acceptance.sh scope**: setup/teardown/status only — the battery's core is
    interactive-TUI evidence (protocol: JSONL grep is not an oracle), which cannot be
    scripted honestly. The sh refuses to clobber existing seed files.
-5. **Counts assertions are relative** — the live claude-global file (53a·11d·1q today,
+5. **Counts assertions are relative** — the live global rules file (53a·11d·1q today,
 ask = exactly `Bash(git push *)`, verified) can drift between now and execution. The
 seeded ask dedupes against the identical global ask rule, so the startup delta is
 **+2d +0q +⚠1** while that identity holds (+1q only if the global ask spec differs).

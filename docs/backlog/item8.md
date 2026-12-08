@@ -14,7 +14,7 @@ Both profiles still load zackify + bridge from the shared dir; monorepo sessions
 4. Install ×2: `PI_CODING_AGENT_DIR=~/.pi/personal|~/.pi/work pi install git:github.com/javapacr/pi-permissions` (never hand-add the packages entry — duplicates).
 5. ⚠ **MANDATORY reorder** (R1 P0): move the pi-permissions entry BEFORE `git:github.com/javapacr/pi-claude-sandbox` in BOTH profiles' `packages` — the sandbox wrap mutates `input.command`; a late load silently kills anchored bash rules. Python verify one-liners in runbook §4.5.
 6. Retire zackify + bridge — SAME SITTING as install (interim double-load = duplicate flags/prompts/status). Deterministic fallback + rollback line: runbook §5.
-7. Hygiene (`proposes/hygiene.md`): H1 prune dead `mcp__plugin_context7…` rules from global Claude settings — ⚠ HARDLINKED file, in-place `r+` write only (inode preserved), check the context7 plugin first; H2 `rm ~/.pi/agent/extensions/permissions.json` (only after retirement — zackify reads its protectedPaths until then); H3 no-op (defaults ⊃ live list, verified); H4 `rm -rf ~/.pi/tmp/pi-permissions-probe` (holds live credentials).
+7. Hygiene (`proposes/hygiene.md`): H1 — obsolete (no Claude settings read); H2 `rm ~/.pi/agent/extensions/permissions.json` (only after retirement — zackify reads its protectedPaths until then); H3 no-op (defaults ⊃ live list, verified); H4 `rm -rf ~/.pi/tmp/pi-permissions-probe` (holds live credentials).
 8. Monorepo `.pi/settings.json`: worker/oracle `subagentOnlyExtensions` dev-tree path → git-store path; stale-clone check (`rev-parse HEAD` == pushed sha).
 9. Post-install live spot-checks (runbook §7) incl. one wrapped-command probe (catches an R1 reorder miss instantly) + registry row application (draft in runbook).
 

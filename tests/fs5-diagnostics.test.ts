@@ -42,13 +42,13 @@ const fixture = (): DiagnosticsState => ({
   rules: [
     rule("allow", "Bash(git status)", ["/proj/.pi/permissions.json"]),
     rule("deny", "Bash(curl *)", ["/proj/.pi/permissions.json", "/proj/.pi/permissions.local.json"]),
-    rule("ask", "WebFetch(domain:example.com)", ["/home/u/.config/claude/settings.json"], "WebFetch", "webfetch"),
+    rule("ask", "WebFetch(domain:example.com)", ["/home/u/.pi/agent/permissions.json"], "WebFetch", "webfetch"),
   ],
   issues: [
     { spec: "Write(/x)", action: "allow", file: "/proj/.pi/permissions.json", message: "Write(path) specs are rejected — Edit governs Edit+Write" },
   ],
   sources: [
-    { file: "/home/u/.config/claude/settings.json", scope: "claude-global" },
+    { file: "/home/u/.pi/agent/permissions.json", scope: "pi-user" },
     { file: "/proj/.pi/permissions.json", scope: "pi-project" },
     { file: "/proj/.pi/permissions.local.json", scope: "pi-local" },
   ],
@@ -72,7 +72,7 @@ test("DIAG: ruleCounts + rulesStatusText (compact status form)", () => {
 
 test("DIAG: rules grouped by primary source with multi-file provenance", () => {
   const groups = groupRulesBySource(fixture());
-  assert.deepEqual(groups.map((g) => g.scope), ["Claude user (global)", "pi project", "pi local"]);
+  assert.deepEqual(groups.map((g) => g.scope), ["pi user", "pi project", "pi local"]);
   const piProject = groups[1]!;
   assert.deepEqual(piProject.rules.map((r) => r.spec), ["Bash(git status)", "Bash(curl *)"]);
 

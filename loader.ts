@@ -1,13 +1,10 @@
 /**
- * Dual-source rule loader (FS1, decisions D3/D6/D7).
+ * Pi rule loader (FS1, decisions D3/D6/D7).
  *
- * Six scopes, union + dedupe, per-source provenance retained:
- * - Claude: `<cwd>/.claude/settings.json`, `<cwd>/.claude/settings.local.json`,
- *   `~/.config/claude/settings.json`
- * - pi: `<agentDir>/permissions.json` (user; agentDir honors
- *   PI_CODING_AGENT_DIR — fixes FS0's hardcoded-path caveat),
- *   `<cwd>/.pi/permissions.json` (project), `<cwd>/.pi/permissions.local.json`
- *   (local).
+ * Three pi scopes, union + dedupe, per-source provenance retained:
+ * `<agentDir>/permissions.json` (user; agentDir honors PI_CODING_AGENT_DIR —
+ * fixes FS0's hardcoded-path caveat), `<cwd>/.pi/permissions.json` (project),
+ * `<cwd>/.pi/permissions.local.json` (local).
  *
  * Evaluation is order-independent (deny anywhere beats allow anywhere; ask
  * beats allow — enforced by the evaluator); scope order below affects display
@@ -23,16 +20,13 @@
 
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { LoadedConfig, ParsedRule, PiConfigKeys, PiScope, RuleAction, RuleIssue } from "./types.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
 import { stringOrUndefined } from "./modes.ts";
 
 export type LoaderPaths = {
-	claudeProject?: string;
-	claudeLocal?: string;
-	claudeGlobal?: string;
 	piUser?: string;
 	piProject?: string;
 	piLocal?: string;
@@ -44,9 +38,6 @@ export function defaultLoaderPaths(cwd: string = process.cwd()): Required<Loader
 	const home = homedir();
 	const agentDir = getPiAgentDir();
 	return {
-		claudeProject: join(resolve(cwd), ".claude", "settings.json"),
-		claudeLocal: join(resolve(cwd), ".claude", "settings.local.json"),
-		claudeGlobal: join(home, ".config", "claude", "settings.json"),
 		piUser: join(agentDir, "permissions.json"),
 		piProject: join(resolve(cwd), ".pi", "permissions.json"),
 		piLocal: join(resolve(cwd), ".pi", "permissions.local.json"),
@@ -62,14 +53,11 @@ type ScopeSpec = {
 	anchorDir: string;
 };
 
-/** Load and merge all six scopes. Never throws for missing/broken files. */
+/** Load and merge all three scopes. Never throws for missing/broken files. */
 export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 	const p = { ...defaultLoaderPaths(paths?.cwd), ...paths } as Required<LoaderPaths>;
 
 	const scopes: ScopeSpec[] = [
-		{ scope: "claude-project", file: p.claudeProject, anchorDir: dirname(dirname(p.claudeProject)) },
-		{ scope: "claude-local", file: p.claudeLocal, anchorDir: dirname(dirname(p.claudeLocal)) },
-		{ scope: "claude-global", file: p.claudeGlobal, anchorDir: p.home },
 		{ scope: "pi-user", file: p.piUser, anchorDir: p.home },
 		{ scope: "pi-project", file: p.piProject, anchorDir: p.cwd },
 		{ scope: "pi-local", file: p.piLocal, anchorDir: p.cwd },
@@ -156,7 +144,7 @@ async function readScope(
 		}
 	}
 
-	const keys = scopeSpec.scope.startsWith("pi-") ? extractPiKeys(root) : undefined;
+	const keys = extractPiKeys(root);
 	return { rules, issues, keys };
 }
 
