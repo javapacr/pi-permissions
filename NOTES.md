@@ -32,8 +32,8 @@ Date: 2026-08-31 · Charge: `~/.pi/tmp/fs0-charge.md` · Backlog: `../docs/pi-pe
   session under an isolated agent dir still reads the *real*
   `~/.pi/agent/settings.json` (`piClaudePermissions` block). Harmless for
   load acceptance (unknown keys ignored, defaults apply), but a fidelity
-  caveat for behavioral probes. Fixing this is FS1 loader work (D6:
-  pi scopes).
+  caveat for behavioral probes. Fixing this is FS1 loader work (D6
+  scopes).
 - **Plan mode is dormant, not deleted**: all 4 zackify modes ported; FS2
   deletes plan and reworks the set per D1/D2. `tests/modes.test.ts` documents
   this so the FS2 deletion shows up as a deliberate test change.

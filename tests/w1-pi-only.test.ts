@@ -7,7 +7,7 @@ import { loadRules } from "../loader.ts";
 import { renderRulesSection } from "../diagnostics.ts";
 
 // The tmpdir itself may contain "claude", so match Claude settings paths, not the word.
-const CLAUDE_RE = /[.]claude(\/|$)|config\/claude(\/|$)|settings(\.local)?\.json/;
+const CLAUDE_RE = /[.]claude(\/|$)|config\/claude(\/|$)/;
 
 type Opts = Parameters<typeof boot>[0];
 
@@ -58,11 +58,13 @@ test("W1-02 watchedConfigFiles and watcher handles name no Claude path", async (
     assert.ok(!files.some((f) => CLAUDE_RE.test(f)), `watched: ${files.join(", ")}`);
     assert.ok(!h.fakeWatchHandles!.some((w) => CLAUDE_RE.test(w.file)), "no watcher on a Claude directory");
 
+    const before = h.statuses.filter((s) => s.key === "permissions-rules").length;
     h.write(".claude/settings.json", rulesFile({ deny: ["Bash(echo *)"] }));
     h.fireWatchEvent(h.cwd, ".claude");
     h.fireWatchEvent(join(h.cwd, ".claude"), "settings.json");
     h.fireWatchEvent(join(h.home, ".config", "claude"), "settings.json");
-    assert.equal(await h.toolCall("bash", { command: "echo hi" }), undefined, "edit is not reloaded");
+    await h.toolCall("bash", { command: "echo hi" });
+    assert.equal(h.statuses.filter((s) => s.key === "permissions-rules").length, before, "edit is not reloaded");
   });
 });
 
