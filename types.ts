@@ -117,9 +117,19 @@ export type PiScope =
 /** pi-file config keys parsed but not acted on until FS2+ (D6). */
 export type PiConfigKeys = {
 	defaultMode?: string;
-	protectedPaths?: string[];
 	productionSupport?: { readOnlyBash?: string[] } & Record<string, unknown>;
 	children?: Record<string, unknown>;
+};
+
+/** A floor pattern entry: matched as a substring; `description` labels the block or dialog. */
+export type FloorPattern = { pattern: string; description: string };
+
+/** The merged, add-only safety floor (D15/D16). */
+export type Floor = {
+	protectedPaths: string[];
+	blockPatterns: FloorPattern[];
+	criticalDeletePaths: string[];
+	dangerLabels: FloorPattern[];
 };
 
 /** Resolved pi-user `useDefaults` switches (D10): both on unless switched off. */
@@ -135,6 +145,8 @@ export type LoadedConfig = {
 	sources: Array<{ file: string; scope: PiScope }>;
 	/** Merged pi config keys (local > project > user). */
 	keys: PiConfigKeys;
+	/** Merged safety floor: bundled defaults (iff `useDefaults.floor`) plus every pi scope, add-only. */
+	floor: Floor;
 	/** Bundled-defaults switches resolved from the pi-user file alone (D10). */
 	useDefaults: UseDefaults;
 };

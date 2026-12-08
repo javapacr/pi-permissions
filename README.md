@@ -113,14 +113,15 @@ If you relied on rules in Claude Code settings files, move them into a pi file: 
 
 ### pi-scope config keys
 
-Pi scope files may additionally carry these root-level keys (merged per key in order user → project → local, later wins; except `protectedPaths`, which unions — see Safety floor):
+Pi scope files may additionally carry these root-level keys (merged per key in order user → project → local, later wins; the floor keys below are the exception: they only add — see Safety floor):
 
 ```jsonc
 // ~/.pi/agent/permissions.json  (or <agentDir>, or .pi/permissions.json variants)
 {
   "permissions": { "allow": ["Bash(git status)"], "deny": [], "ask": [] },
   "defaultMode": "default",                     // one of the 4 modes; startup default when no flag
-  "protectedPaths": ["~/.config/sops/age/keys.txt"], // adds to the built-in defaults (protected paths only grow) — see Safety floor
+  "protectedPaths": ["~/.config/sops/age/keys.txt"], // floor keys add to the bundled defaults, never replace them — see Safety floor
+  "safety": { "blockPatterns": [{ "pattern": "curl evil", "description": "exfiltration" }], "criticalDeletePaths": ["/data"], "dangerLabels": [] },
   "productionSupport": { "readOnlyBash": ["git status", "git log", "Bash(kubectl get *)"] },
   "children": { "agentModes": { "worker": "bypassPermissions" } }
 }
@@ -128,7 +129,7 @@ Pi scope files may additionally carry these root-level keys (merged per key in o
 
 ## Bundled defaults
 
-The package ships `defaults/permissions.json`, loaded as the lowest scope, `pi-defaults` (shown as `pi-defaults (bundled)` in `/permissions`). It holds ask rules only, so a fresh install asks before `gh pr merge *`, `gh release *` and `rm -rf *` even in bypass mode. An allow rule in any pi file does not silence them (ask beats allow).
+The package ships `defaults/permissions.json`, loaded as the lowest scope, `pi-defaults` (shown as `pi-defaults (bundled)` in `/permissions`). It holds the seed ask rules and the safety-floor lists (see Safety floor), so a fresh install asks before `gh pr merge *`, `gh release *` and `rm -rf *` even in bypass mode. An allow rule in any pi file does not silence them (ask beats allow).
 
 Switch them off with `useDefaults` in the **pi-user** `permissions.json` (`<agentDir>`, see above):
 
@@ -139,10 +140,10 @@ Switch them off with `useDefaults` in the **pi-user** `permissions.json` (`<agen
 ```
 
 - `false` turns both off; `true` or absent leaves both on.
-- `"rules"` switches the seed ask rules; `"floor"` switches the safety floor. A missing key in the object is on. The `"floor"` switch is inert until W3 moves the floor into the defaults; until then the floor always applies.
+- `"rules"` switches the seed ask rules; `"floor"` switches the safety floor. A missing key in the object is on. The bundled floor lists apply iff `"floor"` is on.
 - In pi-project and pi-local `useDefaults` is ignored and shows as a ⚠ issue naming the scope. An invalid pi-user value is also an issue and leaves both on.
 
-A missing or invalid bundled file (unparsable JSON, an unknown key, an `allow`/`deny` list, an unparsable spec) fails extension load with no fallback. pi 1.7.0 reports "Failed to load extension" and exits 1, so no session runs without the engine.
+A missing or invalid bundled file (unparsable JSON, an unknown key, an `allow`/`deny` list, an unparsable spec, an unknown `safety` key, a non-array list or a malformed floor entry) fails extension load with no fallback. pi 1.7.0 reports "Failed to load extension" and exits 1, so no session runs without the engine.
 
 When the matched rule is an ask rule, the dialog offers only `Allow now`, `Allow for this session` and `Deny`: a persisted allow could not beat the ask rule. Where nothing can prompt (headless parent, subagent child) the call is denied and the reason names the rule, its source file and, for a bundled rule, the `{"useDefaults":{"rules":false}}` opt-out. "Allow for this session" on an ask-rule prompt covers only that exact command.
 
@@ -217,13 +218,26 @@ Two footer slots:
 
 Non-overridable — by rules, modes, or dialog choices — and runs before deny/ask/allow:
 
-- **Catastrophic patterns**: `mkfs.*`, `dd if=`, raw device writes (`> /dev/sda|nvme`), fork bombs, `sudo` forms.
-- **Critical `rm -rf`**: recursive force-delete of `/`, `~`, and critical system dirs (`/bin`, `/etc`, `/usr`, `/var`, …), including behind `sudo`.
-- **protectedPaths — read-gated** (the never-gated-read hole, fixed): bash commands referencing a protected path *and* Read/Edit/Write calls targeting one are blocked in every mode.
+The floor lives in the bundled defaults file and in your pi files, under four keys:
+
+- **`safety.blockPatterns`** — `{ "pattern", "description" }` entries; a bash command containing the pattern is blocked (`mkfs.*`, `dd if=`, raw device writes, fork bombs, `sudo` forms).
+- **`safety.criticalDeletePaths`** — `rm -rf` targets that are blocked, including behind `sudo`; `~`-form or absolute (`/`, `~`, `/bin`, `/etc`, `/usr`, `/var`, … ship in the defaults).
+- **`safety.dangerLabels`** — `{ "pattern", "description" }` entries that label the ask dialog with ⚠️ (`chmod -R 777`, `chown -R`, `> /dev/`); the ⚠️ text comes from these entries, and labeling never blocks.
+- **`protectedPaths` — read-gated** (the never-gated-read hole, fixed): bash commands referencing a protected path *and* Read/Edit/Write calls targeting one are blocked in every mode.
+
+Edit and Write of the bundled defaults file itself are also blocked by the engine while `useDefaults.rules` or `useDefaults.floor` is on (reads and bash writes such as `sed -i` are not covered).
 
 The built-in defaults: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gpg`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.zshrc`, `~/.zprofile`, `~/.config/git/credentials`, `~/.netrc`, `~/.npmrc`, `~/.docker/config.json`, `~/.kube/config`, `~/.pi/agent/auth.json`, `~/.pi/personal/auth.json`, `~/.pi/work/auth.json` (the last two cover the per-profile credential files — profiles run with their own `PI_CODING_AGENT_DIR`). The floor reasons about shell-variable-expanded text (`$HOME`, `${HOME}`, `$USER`), long-flag rm spellings (`--recursive --force`), normalized absolute targets (`//etc`, `/etc/../etc`), and cwd-relative upward deletes that reach a critical directory.
 
-Protected paths only grow: configured `protectedPaths` (any pi scope) are added to this list and can never remove a default or another scope's entry. Known limitations (parking lot): command substitution (`$(…)`) and `..`-segments inside expanded path-like text are not normalized (no shell evaluation in the floor — the adversarial test table in `tests/safety.test.ts` pins exactly which forms are closed vs open); protected-path matching is exact/prefix (no glob patterns — an explicit entry per agent dir is required); `rm -rf /var/*` (globbed critical dir) is not floor-blocked; no bash wrapper-stripping or compound piecewise approval (full command text is matched).
+The floor is add-only: entries from any pi scope (user, project, local) are merged into the bundled lists by union (strings dedupe by value, pattern entries by `pattern`) and can never remove a default or another scope's entry. A malformed entry in a pi file is a ⚠ issue and is skipped; the bundled file is validated strictly and a bad entry fails extension load. The `useDefaults.floor` switch in the pi-user file turns the bundled lists off. Known limitations (parking lot): command substitution (`$(…)`) and `..`-segments inside expanded path-like text are not normalized (no shell evaluation in the floor — the adversarial test table in `tests/safety.test.ts` pins exactly which forms are closed vs open); protected-path matching is exact/prefix (no glob patterns — an explicit entry per agent dir is required); `rm -rf /var/*` (globbed critical dir) is not floor-blocked; no bash wrapper-stripping or compound piecewise approval (full command text is matched).
+
+### Dropping one floor entry
+
+Set the pi-user floor opt-out (`{ "useDefaults": { "floor": false } }`) and re-list in the pi-user file every entry you want to keep; they add the same way. For example, to keep only `sudo` blocked:
+
+```json
+{ "useDefaults": { "floor": false }, "safety": { "blockPatterns": [{ "pattern": "sudo", "description": "sudo" }] } }
+```
 
 ## Install
 

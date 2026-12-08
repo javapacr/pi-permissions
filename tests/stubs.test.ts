@@ -41,7 +41,7 @@ test("FS3 modules no longer throw (stubs filled by the FS2+FS3 release)", () => 
 	assert.doesNotThrow(() =>
 		safety.checkSafety(
 			{ spec: "Read(/x)", family: "path", tool: "Read", piTool: "read", path: "/x" },
-			{ home: "/h", protectedPaths: [] },
+			{ home: "/h", protectedPaths: [], blockPatterns: [], criticalDeletePaths: [] },
 		));
 });
 

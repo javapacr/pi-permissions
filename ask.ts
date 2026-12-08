@@ -17,7 +17,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { CanonicalTarget, ParsedRule } from "./types.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
-import { describeBashRisk } from "./safety.ts";
+import { describeBashRisk, type Pattern } from "./safety.ts";
 import { persistAllowRule } from "./persist.ts";
 import { BUNDLED_DEFAULTS_FILE } from "./defaults.ts";
 
@@ -68,6 +68,9 @@ export type AskUiContext = {
 
 export type AskResult = { allow: true } | { allow: false; reason: string };
 
+/** Config-sourced lists the dialog title needs for 🚫/⚠️ labels. */
+export type RiskLists = { blockPatterns: Pattern[]; dangerLabels: Pattern[] };
+
 export type ResolveAskOptions = {
   target: CanonicalTarget;
   /** The ask rule that matched (undefined when a mode baseline prompted). */
@@ -76,6 +79,7 @@ export type ResolveAskOptions = {
   mode: string;
   cache: AskCache;
   home?: string;
+  riskLists?: RiskLists;
   /** Notified after a scoped persist; receives (spec, file). */
   onPersist?: (spec: string, file: string) => void;
 };
@@ -107,6 +111,7 @@ export async function resolveAsk(opts: ResolveAskOptions): Promise<AskResult> {
   const choice = await opts.ctx.ui.select(dialogTitle(opts.target, {
     cwd: opts.ctx.cwd,
     home: opts.home,
+    ...opts.riskLists,
   }), askOptions(opts.matchedRule));
 
   switch (choice) {
@@ -156,10 +161,10 @@ export async function resolveAsk(opts: ResolveAskOptions): Promise<AskResult> {
 /** Dialog title: icon + canonical spec (+ bash risk annotation). */
 export function dialogTitle(
   target: CanonicalTarget,
-  opts?: { cwd?: string; home?: string },
+  opts?: { cwd?: string; home?: string } & Partial<RiskLists>,
 ): string {
   if (target.family === "bash") {
-    const risk = describeBashRisk(target.command ?? "", opts);
+    const risk = describeBashRisk(target.command ?? "", { ...opts, blockPatterns: opts?.blockPatterns ?? [], dangerLabels: opts?.dangerLabels ?? [] });
     return risk.note ? `${risk.icon} ${target.spec}\n   ${risk.note}` : `${risk.icon} ${target.spec}`;
   }
   return `🔒 ${target.spec}`;

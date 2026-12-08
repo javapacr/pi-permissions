@@ -11,32 +11,14 @@
 
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
-import type { CanonicalTarget } from "./types.ts";
+import type { CanonicalTarget, FloorPattern } from "./types.ts";
 
-export type Pattern = { pattern: string; description: string };
+export type Pattern = FloorPattern;
 
 export type SafetyVerdict = {
   blocked: boolean;
   reason?: string;
 };
-
-/** Labeling-only patterns for the ask dialog (⚠️ annotations). */
-export const DEFAULT_DANGEROUS: Pattern[] = [
-  { pattern: "chmod -R 777", description: "insecure recursive permissions" },
-  { pattern: "chown -R", description: "recursive ownership change" },
-  { pattern: "> /dev/", description: "direct device write" },
-];
-
-/** Floor patterns — always blocking, never overridable (no config escape). */
-export const DEFAULT_CATASTROPHIC: Pattern[] = [
-  { pattern: "sudo mkfs", description: "sudo filesystem format" },
-  { pattern: "mkfs.", description: "filesystem format" },
-  { pattern: "dd if=", description: "raw disk write" },
-  { pattern: ":(){ :|:& };:", description: "fork bomb" },
-  { pattern: "> /dev/sda", description: "overwrite disk" },
-  { pattern: "> /dev/nvme", description: "overwrite disk" },
-  { pattern: "sudo dd", description: "sudo raw disk operation" },
-];
 
 /** `~` → home, `~/x` → `<home>/x`, anything else → `resolve(p)`. */
 export function expandHome(p: string, home: string): string {
@@ -45,24 +27,16 @@ export function expandHome(p: string, home: string): string {
   return resolve(p);
 }
 
-export const DEFAULT_PROTECTED_PATHS = [
-  "~/.ssh", "~/.aws", "~/.gnupg", "~/.gpg", "~/.bashrc", "~/.bash_profile",
-  "~/.profile", "~/.zshrc", "~/.zprofile", "~/.config/git/credentials",
-  "~/.netrc", "~/.npmrc", "~/.docker/config.json", "~/.kube/config", "~/.pi/agent/auth.json",
-  // R8 (review): the per-profile credential files — profiles run with their own
-  // PI_CODING_AGENT_DIR, and the agent-dir entry above does not cover them.
-  "~/.pi/personal/auth.json", "~/.pi/work/auth.json",
-];
-
-const CRITICAL_DIRS = [
-  "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt",
-  "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
-];
-
 export type SafetyFloorOptions = {
   home: string;
   /** Absolute, `~/`-expanded protected paths. */
   protectedPaths: string[];
+  /** Always-blocking command substrings (config: `safety.blockPatterns`). */
+  blockPatterns: Pattern[];
+  /** Critical `rm -rf` targets, `~`-form or absolute (config: `safety.criticalDeletePaths`). */
+  criticalDeletePaths: string[];
+  /** Edit/Write of this exact path is blocked (the bundled defaults file, D17). */
+  selfProtectedFile?: string;
   /** Session cwd (rm -rf outside-project labeling + relative-target critical-dir detection). */
   cwd?: string;
 };
@@ -99,10 +73,10 @@ export function makeSafetyFloor(
       // indirection ($HOME/.ssh/…) cannot slip past the floor.
       const command = expandShellVars(target.command ?? "", opts.home);
 
-      const critical = checkCriticalRmRf(command, opts.home, cwd);
+      const critical = checkCriticalRmRf(command, opts.home, cwd, opts.criticalDeletePaths);
       if (critical) return blocked(`critical rm -rf — ${critical}`);
 
-      const catastrophe = findMatch(command, DEFAULT_CATASTROPHIC);
+      const catastrophe = findMatch(command, opts.blockPatterns);
       if (catastrophe) return blocked(`catastrophic command (${catastrophe.description})`);
 
       const protectedHit = findProtectedPathInText(command, opts.home, opts.protectedPaths);
@@ -117,6 +91,13 @@ export function makeSafetyFloor(
 
     if (target.family === "path" && target.path !== undefined) {
       const targetPath = target.path;
+      if (
+        opts.selfProtectedFile !== undefined &&
+        targetPath === opts.selfProtectedFile &&
+        (target.tool === "Edit" || target.tool === "Write")
+      ) {
+        return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
+      }
       const hit = opts.protectedPaths.find((p) => targetPath === p || targetPath.startsWith(p + "/"));
       if (hit) return blocked(`${target.tool.toLowerCase()} of protected path ${readablePath(hit, opts.home)}`);
     }
@@ -143,13 +124,13 @@ function blocked(what: string): SafetyVerdict {
 /** Dialog labeling for bash commands: ⚠️ dangerous / 🚫 catastrophic. */
 export function describeBashRisk(
   command: string,
-  opts?: { cwd?: string; home?: string },
+  opts: { cwd?: string; home?: string; blockPatterns: Pattern[]; dangerLabels: Pattern[] },
 ): { icon: "🔒" | "⚠️" | "🚫"; note?: string } {
-  const catastrophe = findMatch(command, DEFAULT_CATASTROPHIC);
+  const catastrophe = findMatch(command, opts.blockPatterns);
   if (catastrophe) return { icon: "🚫", note: `🚫 CATASTROPHIC: ${catastrophe.description}` };
-  const danger = findMatch(command, DEFAULT_DANGEROUS);
+  const danger = findMatch(command, opts.dangerLabels);
   if (danger) return { icon: "⚠️", note: `⚠️  DANGEROUS: ${danger.description}` };
-  const rmDanger = checkDangerousRmRf(command, resolve(opts?.cwd ?? process.cwd()), opts?.home);
+  const rmDanger = checkDangerousRmRf(command, resolve(opts.cwd ?? process.cwd()), opts.home);
   if (rmDanger) return { icon: "⚠️", note: `⚠️  DANGEROUS: ${rmDanger.description}` };
   return { icon: "🔒" };
 }
@@ -203,23 +184,33 @@ function findMatch(command: string, patterns: Pattern[]): Pattern | undefined {
 
 /** Critical `rm -rf` detection (zackify port; R2-hardened: long-flag variants,
  * path normalization (`//etc`, `/etc/../etc`), and cwd-relative targets). */
-export function checkCriticalRmRf(command: string, home: string = homedir(), cwd?: string): string | null {
+export function checkCriticalRmRf(
+  command: string,
+  home: string,
+  cwd: string | undefined,
+  criticalDeletePaths: string[],
+): string | null {
+  const critical = new Set(criticalDeletePaths.map((entry) => trimTrailingSlashes(expandHome(entry, home))));
   // R2: check both the raw text and the long-flag-normalized variant — the
   // short-flag patterns then cover `rm --recursive --force /etc` spellings.
   for (const variant of [command, normalizeRmLongFlags(command)]) {
-    const hit = checkCriticalRmRfVariant(variant, home, cwd);
+    const hit = checkCriticalRmRfVariant(variant, home, cwd, critical);
     if (hit) return hit;
   }
 
   if (/\bsudo\s+/.test(command)) {
-    const nested = checkCriticalRmRf(command.replace(/\bsudo\s+/, ""), home, cwd);
+    const nested = checkCriticalRmRf(command.replace(/\bsudo\s+/, ""), home, cwd, criticalDeletePaths);
     if (nested) return `sudo ${nested}`;
   }
 
   return null;
 }
 
-function checkCriticalRmRfVariant(command: string, home: string, cwd?: string): string | null {
+function trimTrailingSlashes(path: string): string {
+  return path.replace(/\/+$/, "") || "/";
+}
+
+function checkCriticalRmRfVariant(command: string, home: string, cwd: string | undefined, critical: Set<string>): string | null {
   for (const pattern of rmRfPatterns()) {
     const match = command.match(pattern);
     if (!match) continue;
@@ -230,10 +221,8 @@ function checkCriticalRmRfVariant(command: string, home: string, cwd?: string): 
       const resolved = resolveAbsoluteShellTarget(target, home, cwd);
       if (!resolved) continue;
 
-      const normalized = resolved.replace(/\/+$/, "") || "/";
-      if (normalized === "/") return "rm -rf / — recursive delete root";
-      if (normalized === home) return "rm -rf ~ — recursive delete entire home directory";
-      if (CRITICAL_DIRS.includes(normalized)) return `rm -rf ${normalized} — recursive delete critical system directory`;
+      const normalized = trimTrailingSlashes(resolved);
+      if (critical.has(normalized)) return `rm -rf ${normalized} — recursive delete of a critical path`;
     }
   }
 
@@ -279,7 +268,7 @@ function resolveAbsoluteShellTarget(target: string, home: string, cwd?: string):
   if (target.startsWith("~/")) return resolve(home, target.slice(2));
   if (target === "/*") return "/";
   // R2: resolve() normalizes `//etc` and `/etc/../etc` forms before the
-  // CRITICAL_DIRS comparison (raw-string compare missed both).
+  // critical-path comparison (raw-string compare missed both).
   if (target.startsWith("/")) return resolve(target);
   // R2: relative targets (rm -rf ../../../../..) resolve against the session
   // cwd when known, so deep-upward deletes that reach a critical dir are caught.

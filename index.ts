@@ -47,8 +47,9 @@ import type { DiagnosticsState, ModeOrigin } from "./diagnostics.ts";
 import { buildDefaultMcpRegistry, canonicalize, getPiAgentDir } from "./canonicalize.ts";
 import { evaluate } from "./evaluator.ts";
 import type { EvaluateOptions } from "./evaluator.ts";
-import { DEFAULT_PROTECTED_PATHS, expandHome, makeSafetyFloor } from "./safety.ts";
-import { AskCache, resolveAsk } from "./ask.ts";
+import { expandHome, makeSafetyFloor } from "./safety.ts";
+import { AskCache, resolveAsk, type RiskLists } from "./ask.ts";
+import { BUNDLED_DEFAULTS_FILE } from "./defaults.ts";
 import {
   CHILD_AGENT_ENV,
   childAskReason,
@@ -107,6 +108,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let lastLoaded: LoadedConfig | undefined;
   let registry: McpRegistry | undefined;
   let evaluateOpts: EvaluateOptions = {};
+  let dangerLists: RiskLists = { blockPatterns: [], dangerLabels: [] };
   let readOnlyBash: string[] = [];
   let childrenKeys: Record<string, unknown> | undefined;
   const watcher = new ConfigWatcher(deps.watchFn);
@@ -127,10 +129,21 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     registry = buildDefaultMcpRegistry(cwd);
     const protectedPaths = [
       ...new Set(
-        [...DEFAULT_PROTECTED_PATHS, ...(loaded.keys.protectedPaths ?? [])].map((path) => expandHome(path, home)),
+        loaded.floor.protectedPaths.map((path) => expandHome(path, home)),
       ),
     ];
-    evaluateOpts = { checkSafety: makeSafetyFloor({ home, protectedPaths, cwd }) };
+    const selfProtected = loaded.useDefaults.rules || loaded.useDefaults.floor;
+    evaluateOpts = {
+      checkSafety: makeSafetyFloor({
+        home,
+        cwd,
+        protectedPaths,
+        blockPatterns: loaded.floor.blockPatterns,
+        criticalDeletePaths: loaded.floor.criticalDeletePaths,
+        ...(selfProtected ? { selfProtectedFile: BUNDLED_DEFAULTS_FILE } : {}),
+      }),
+    };
+    dangerLists = { blockPatterns: loaded.floor.blockPatterns, dangerLabels: loaded.floor.dangerLabels };
     readOnlyBash = loaded.keys.productionSupport?.readOnlyBash ?? [];
     childrenKeys = loaded.keys.children;
     return loaded;
@@ -361,6 +374,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       mode,
       cache,
       home,
+      riskLists: dangerLists,
       onPersist: (spec, file) => {
         // Add the persisted rule to the live set so it takes effect from the
         // next call without a restart (session cache covers this key now).

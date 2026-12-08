@@ -6,13 +6,14 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkCriticalRmRf, describeBashRisk, makeSafetyFloor } from "../safety.ts";
-import * as reExports from "../safety.ts";
+import { checkCriticalRmRf, describeBashRisk, expandShellVars, makeSafetyFloor } from "../safety.ts";
 import type { CanonicalTarget } from "../types.ts";
+import { FLOOR_LISTS, bundledProtectedPaths } from "./floor-fixture.ts";
 
 const HOME = "/home/u";
 const PROTECTED = ["/home/u/.ssh", "/home/u/.pi/agent/auth.json"];
-const floor = makeSafetyFloor({ home: HOME, protectedPaths: PROTECTED, cwd: "/proj" });
+const CRITICAL = FLOOR_LISTS.criticalDeletePaths;
+const floor = makeSafetyFloor({ home: HOME, protectedPaths: PROTECTED, ...FLOOR_LISTS, cwd: "/proj" });
 
 const bashTarget = (command: string): CanonicalTarget => ({
   spec: `Bash(${command})`, family: "bash", tool: "Bash", piTool: "bash", command,
@@ -31,12 +32,12 @@ test("floor: critical rm -rf targets block (/ , ~ , critical dirs, sudo)", () =>
 });
 
 test("floor: checkCriticalRmRf returns the matching description", () => {
-  assert.match(checkCriticalRmRf("rm -rf /", HOME)!, /recursive delete root/);
-  assert.match(checkCriticalRmRf("rm -rf ~", HOME)!, /entire home directory/);
+  assert.match(checkCriticalRmRf("rm -rf /", HOME, undefined, CRITICAL)!, /rm -rf \/ — recursive delete of a critical path/);
+  assert.match(checkCriticalRmRf("rm -rf ~", HOME, undefined, CRITICAL)!, /rm -rf \/home\/u — recursive delete of a critical path/);
   // The base pattern matches "sudo rm -rf /bin" directly (\brm is
   // position-independent), so no sudo prefix is prepended — verbatim port.
-  assert.match(checkCriticalRmRf("sudo rm -rf /bin", HOME)!, /critical system directory/);
-  assert.equal(checkCriticalRmRf(`rm -rf /proj/build`, HOME), null, "project-local rm -rf is not critical");
+  assert.match(checkCriticalRmRf("sudo rm -rf /bin", HOME, undefined, CRITICAL)!, /rm -rf \/bin — recursive delete of a critical path/);
+  assert.equal(checkCriticalRmRf(`rm -rf /proj/build`, HOME, undefined, CRITICAL), null, "project-local rm -rf is not critical");
 });
 
 test("floor: catastrophic patterns block", () => {
@@ -87,15 +88,15 @@ test("floor: ordinary bash passes (not over-triggered)", () => {
 });
 
 test("describer: ⚠️ dangerous, ⚠️ outside-project rm -rf, 🚫 catastrophic, 🔒 clean", () => {
-  assert.deepEqual(describeBashRisk("chmod -R 777 /tmp/x", { cwd: "/proj", home: HOME }), {
+  assert.deepEqual(describeBashRisk("chmod -R 777 /tmp/x", { cwd: "/proj", home: HOME, ...FLOOR_LISTS }), {
     icon: "⚠️",
     note: "⚠️  DANGEROUS: insecure recursive permissions",
   });
-  const rm = describeBashRisk("rm -rf /tmp/elsewhere", { cwd: "/proj", home: HOME });
+  const rm = describeBashRisk("rm -rf /tmp/elsewhere", { cwd: "/proj", home: HOME, ...FLOOR_LISTS });
   assert.equal(rm.icon, "⚠️");
   assert.match(rm.note!, /outside project/);
-  assert.equal(describeBashRisk("sudo mkfs /dev/sda1", { cwd: "/proj", home: HOME }).icon, "🚫");
-  assert.deepEqual(describeBashRisk("echo hi", { cwd: "/proj", home: HOME }), { icon: "🔒" });
+  assert.equal(describeBashRisk("sudo mkfs /dev/sda1", { cwd: "/proj", home: HOME, ...FLOOR_LISTS }).icon, "🚫");
+  assert.deepEqual(describeBashRisk("echo hi", { cwd: "/proj", home: HOME, ...FLOOR_LISTS }), { icon: "🔒" });
 });
 
 // ---------------------------------------------------------------------------
@@ -104,7 +105,7 @@ test("describer: ⚠️ dangerous, ⚠️ outside-project rm -rf, 🚫 catastrop
 // documented-accepted). A regression here is a floor bypass.
 // ---------------------------------------------------------------------------
 
-const ADV_FLOOR = makeSafetyFloor({ home: HOME, protectedPaths: PROTECTED, cwd: "/home/u/proj" });
+const ADV_FLOOR = makeSafetyFloor({ home: HOME, protectedPaths: PROTECTED, ...FLOOR_LISTS, cwd: "/home/u/proj" });
 
 test("R2/R7 adversarial table: env-var indirection blocks", () => {
   for (const command of [
@@ -163,7 +164,6 @@ test("R2/R7 adversarial table: straight forms still block (regression guard)", (
 });
 
 test("R2: expandShellVars unit (HOME/USER forms, word boundaries, no substitution)", () => {
-  const expandShellVars = reExports.expandShellVars;
   assert.equal(expandShellVars("cat $HOME/.ssh", "/home/u"), "cat /home/u/.ssh");
   assert.equal(expandShellVars("cat ${HOME}/.ssh", "/home/u"), "cat /home/u/.ssh");
   assert.equal(expandShellVars("echo $USER", "/home/u"), "echo u");
@@ -176,16 +176,14 @@ test("R2: expandShellVars unit (HOME/USER forms, word boundaries, no substitutio
 // list (read-gated floor) — matcher handles explicit entries natively.
 // ---------------------------------------------------------------------------
 
-test("R8: DEFAULT_PROTECTED_PATHS covers per-profile auth files", () => {
-  const { DEFAULT_PROTECTED_PATHS } = reExports;
-  assert.ok(DEFAULT_PROTECTED_PATHS.includes("~/.pi/personal/auth.json"));
-  assert.ok(DEFAULT_PROTECTED_PATHS.includes("~/.pi/work/auth.json"));
+test("R8: the bundled protectedPaths cover per-profile auth files", () => {
+  const bundled = bundledProtectedPaths(HOME);
+  assert.ok(bundled.includes(`${HOME}/.pi/personal/auth.json`));
+  assert.ok(bundled.includes(`${HOME}/.pi/work/auth.json`));
 });
 
 test("R8: profile auth reads/writes block under the defaults (bash text + path family)", () => {
-  const { DEFAULT_PROTECTED_PATHS } = reExports;
-  const expanded = DEFAULT_PROTECTED_PATHS.map((p) => (p.startsWith("~/") ? p.replace(/^~/, HOME) : p));
-  const r8floor = makeSafetyFloor({ home: HOME, protectedPaths: expanded, cwd: "/home/u/proj" });
+  const r8floor = makeSafetyFloor({ home: HOME, protectedPaths: bundledProtectedPaths(HOME), ...FLOOR_LISTS, cwd: "/home/u/proj" });
   assert.equal(r8floor(bashTarget("cat ~/.pi/work/auth.json"))?.blocked, true, "~ form bash text");
   assert.equal(r8floor(bashTarget("cat $HOME/.pi/personal/auth.json"))?.blocked, true, "expanded env form");
   assert.equal(r8floor(pathTarget("Read", "/home/u/.pi/work/auth.json"))?.blocked, true, "read-gated");
