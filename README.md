@@ -146,7 +146,7 @@ A missing or invalid bundled file (unparsable JSON, an unknown key, an `allow`/`
 
 When the matched rule is an ask rule, the dialog offers only `Allow now`, `Allow for this session` and `Deny`: a persisted allow could not beat the ask rule. Where nothing can prompt (headless parent, subagent child) the call is denied and the reason names the rule, its source file and, for a bundled rule, the `{"useDefaults":{"rules":false}}` opt-out. "Allow for this session" on an ask-rule prompt covers only that exact command.
 
-Match limits: the seed rules match only the bare command at the start of the line, so compound or prefixed forms (`cd x && rm -rf …`, `/bin/rm -rf`, `VAR=x gh pr merge`, `rm -fr`) are not caught; the safety floor still applies (risk R4).
+Match limits: the seed rules match only the bare command at the start of the line, so compound or prefixed forms (`cd x && rm -rf …`, `/bin/rm -rf`, `sudo rm -rf`, `VAR=x gh pr merge`, `rm -fr`, `rm -Rf`, extra spaces, or a command continued onto another line) are not caught; the safety floor still applies (risk R4).
 
 ## Ask UX — one prompt, session memory
 
