@@ -25,6 +25,7 @@ import { getModeMeta, isValidMode } from "./modes.ts";
 import type { PermissionMode } from "./modes.ts";
 import type { CanonicalTarget, ParsedRule } from "./types.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
+import { askRuleReason } from "./ask.ts";
 
 /** pi-subagents' per-spawn extension-bindings channel (Step-0 verified). */
 export const EXTENSION_BINDINGS_ENV = "PI_SUBAGENT_EXTENSION_BINDINGS";
@@ -210,10 +211,9 @@ export function resolveChildMode(
 export function childAskReason(
   target: CanonicalTarget,
   matchedRule: ParsedRule | undefined,
-  mode: PermissionMode,
 ): string {
-  return `Permission required: ${target.spec} (ask rule ${matchedRule?.spec ?? "?"}; `
-    + `parent session mode: ${getModeMeta(mode).label} — subagent sessions cannot prompt). `
+  if (matchedRule) return askRuleReason(target, matchedRule);
+  return `Permission required: ${target.spec} (ask decision; subagent sessions cannot prompt). `
     + `Surface this request to the parent session in your final result.`;
 }
 

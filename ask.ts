@@ -1,7 +1,7 @@
 /**
  * Single ask dialog (FS3, D5 revised): `Allow now / Allow for this session /
  * Allow in project directory / Allow in global directory / Deny`, with a
- * rule-keyed session cache (a matched ask rule shares one approval across all
+ * session cache (a matched non-ask rule shares one approval across all
  * its inputs — `git push origin main` and `origin dev` share
  * `Bash(git push *)`) and fail-closed headless behavior (fixes the bridge's
  * unguarded ui.select).
@@ -19,6 +19,7 @@ import type { CanonicalTarget, ParsedRule } from "./types.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 import { describeBashRisk } from "./safety.ts";
 import { persistAllowRule } from "./persist.ts";
+import { BUNDLED_DEFAULTS_FILE } from "./defaults.ts";
 
 export type AskDecision = "once" | "session" | "project" | "global" | "deny";
 
@@ -29,6 +30,15 @@ export const ASK_OPTIONS = [
   "Allow in global directory",
   "Deny",
 ] as const;
+
+/**
+ * Dialog options for a prompt. A matched ask rule hides the two persisted
+ * options: a persisted allow cannot beat an ask rule (D13).
+ */
+export function askOptions(matchedRule?: ParsedRule): string[] {
+  if (matchedRule?.action === "ask") return ["Allow now", "Allow for this session", "Deny"];
+  return [...ASK_OPTIONS];
+}
 
 /** Session-scoped allow memory, keyed on askKey(). */
 export class AskCache {
@@ -70,8 +80,13 @@ export type ResolveAskOptions = {
   onPersist?: (spec: string, file: string) => void;
 };
 
-/** Cache key: the matched rule's spec when a rule prompted, else the exact target. */
+/**
+ * Cache key: the exact target for an ask-rule match (one approval must not
+ * cover every command the rule matches), else the matched rule's spec, else
+ * the exact target.
+ */
 export function askKey(target: CanonicalTarget, matchedRule?: ParsedRule): string {
+  if (matchedRule?.action === "ask") return target.spec;
   return matchedRule?.spec ?? target.spec;
 }
 
@@ -86,13 +101,13 @@ export async function resolveAsk(opts: ResolveAskOptions): Promise<AskResult> {
   });
 
   if (!opts.ctx.hasUI) {
-    return { allow: false, reason: headlessReason(opts.target, opts.mode, persistable) };
+    return { allow: false, reason: headlessReason(opts.target, opts.mode, persistable, opts.matchedRule) };
   }
 
   const choice = await opts.ctx.ui.select(dialogTitle(opts.target, {
     cwd: opts.ctx.cwd,
     home: opts.home,
-  }), [...ASK_OPTIONS]);
+  }), askOptions(opts.matchedRule));
 
   switch (choice) {
     case "Allow now":
@@ -189,11 +204,31 @@ export function headlessReason(
   target: CanonicalTarget,
   mode: string,
   hintSpec?: string,
+  matchedRule?: ParsedRule,
 ): string {
+  if (matchedRule?.action === "ask") return askRuleReason(target, matchedRule);
   const spec = hintSpec ?? target.spec;
   return `Permission required: ${target.spec} (mode ${mode}, no UI available to ask). `
     + `To proceed: ask the user to approve, add an allow rule — e.g. `
     + `{"permissions":{"allow":["${spec}"]}} in .pi/permissions.json (project) `
     + `or permissions.json in the agent dir (PI_CODING_AGENT_DIR, default ~/.pi/agent) — `
     + `or run with --permission-mode bypassPermissions.`;
+}
+
+/**
+ * Fail-closed reason when an ask rule matched but nothing can prompt
+ * (headless parent or subagent child). Names the rule and its source file;
+ * for a bundled-defaults rule it also names the user's opt-out. Never
+ * suggests an allow rule or bypass mode — neither beats an ask rule (D13).
+ */
+export function askRuleReason(target: CanonicalTarget, rule: ParsedRule): string {
+  const source = rule.sources[0] ?? "unknown source";
+  const optOut = rule.sources.length === 1 && rule.sources[0] === BUNDLED_DEFAULTS_FILE
+    ? ` This is a bundled default; the user can turn it off with {"useDefaults":{"rules":false}} `
+      + `in the pi-user permissions.json (agent dir: PI_CODING_AGENT_DIR, default ~/.pi/agent); `
+      + `only the user can change this; do not edit permission config yourself.`
+    : "";
+  return `Permission required: ${target.spec} (ask rule ${rule.spec} from ${source}; `
+    + `no UI available to ask — headless and subagent sessions cannot prompt).${optOut} `
+    + `Surface this request to the parent session in your final result, or ask the user to approve.`;
 }

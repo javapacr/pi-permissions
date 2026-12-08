@@ -107,8 +107,9 @@ export type EvalResult = {
 	safetyReason?: string;
 };
 
-/** Config-scope identifiers (D3/D6: three pi scopes). */
+/** Config-scope identifiers (D3/D6/D11: bundled defaults + three pi scopes). */
 export type PiScope =
+	| "pi-defaults"
 	| "pi-user"
 	| "pi-project"
 	| "pi-local";
@@ -121,6 +122,9 @@ export type PiConfigKeys = {
 	children?: Record<string, unknown>;
 };
 
+/** Resolved pi-user `useDefaults` switches (D10): both on unless switched off. */
+export type UseDefaults = { rules: boolean; floor: boolean };
+
 /** Result of the pi-scope loader (user, project, local). */
 export type LoadedConfig = {
 	/** Union of all scopes, deduped; order = load order (display/first-match only). */
@@ -131,6 +135,8 @@ export type LoadedConfig = {
 	sources: Array<{ file: string; scope: PiScope }>;
 	/** Merged pi config keys (local > project > user). */
 	keys: PiConfigKeys;
+	/** Bundled-defaults switches resolved from the pi-user file alone (D10). */
+	useDefaults: UseDefaults;
 };
 
 /**

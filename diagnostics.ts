@@ -49,6 +49,7 @@ export type DiagnosticsSection = {
 };
 
 const SCOPE_LABELS: Record<string, string> = {
+  "pi-defaults": "pi-defaults (bundled)",
   "pi-user": "pi user",
   "pi-project": "pi project",
   "pi-local": "pi local",

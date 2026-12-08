@@ -241,7 +241,7 @@ test("CHILD: ask rule fail-closes under EVERY inherited mode with ask reason", a
       const verdict = await childMatrixCall(h, mode, "bash", bash("git push origin main"), true);
       assert.equal(verdict?.block, true, `ask must fail-close in ${mode} child`);
       assert.match(verdict!.reason, /Permission required: Bash\(git push origin main\) \(ask rule Bash\(git push \*\)/);
-      assert.match(verdict!.reason, /parent session mode/);
+      assert.match(verdict!.reason, /subagent sessions cannot prompt/);
       assert.match(verdict!.reason, /Surface this request to the parent session/);
     });
   }

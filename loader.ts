@@ -1,7 +1,7 @@
 /**
  * Pi rule loader (FS1, decisions D3/D6/D7).
  *
- * Three pi scopes, union + dedupe, per-source provenance retained:
+ * Bundled defaults (`pi-defaults`, lowest) plus three pi scopes, union + dedupe, per-source provenance retained:
  * `<agentDir>/permissions.json` (user; agentDir honors PI_CODING_AGENT_DIR —
  * fixes FS0's hardcoded-path caveat), `<cwd>/.pi/permissions.json` (project),
  * `<cwd>/.pi/permissions.local.json` (local).
@@ -20,10 +20,11 @@
 
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import type { LoadedConfig, ParsedRule, PiConfigKeys, PiScope, RuleAction, RuleIssue } from "./types.ts";
+import { dirname, join, resolve } from "node:path";
+import type { LoadedConfig, ParsedRule, PiConfigKeys, PiScope, RuleAction, RuleIssue, UseDefaults } from "./types.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
+import { BUNDLED_DEFAULTS, BUNDLED_DEFAULTS_FILE } from "./defaults.ts";
 import { stringOrUndefined } from "./modes.ts";
 
 export type LoaderPaths = {
@@ -53,52 +54,106 @@ type ScopeSpec = {
 	anchorDir: string;
 };
 
-/** Load and merge all three scopes. Never throws for missing/broken files. */
+type ParsedScope = { rules: ParsedRule[]; issues: RuleIssue[]; keys?: PiConfigKeys };
+
+/** A scope file read: its parsed root, or a ready result (unreadable/unparsable), or absent. */
+type ScopeFile =
+	| { kind: "root"; root: Record<string, unknown> }
+	| { kind: "failed"; parsed: ParsedScope }
+	| { kind: "absent" };
+
+const BOTH_ON: UseDefaults = { rules: true, floor: true };
+
+/** Load and merge the bundled defaults plus all three pi scopes. Never throws for missing/broken pi files. */
 export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 	const p = { ...defaultLoaderPaths(paths?.cwd), ...paths } as Required<LoaderPaths>;
+	const ctx = { home: p.home, cwd: p.cwd };
 
-	const scopes: ScopeSpec[] = [
+	const fileScopes: ScopeSpec[] = [
 		{ scope: "pi-user", file: p.piUser, anchorDir: p.home },
 		{ scope: "pi-project", file: p.piProject, anchorDir: p.cwd },
 		{ scope: "pi-local", file: p.piLocal, anchorDir: p.cwd },
 	];
+	const files = new Map<PiScope, ScopeFile>();
+	for (const scopeSpec of fileScopes) files.set(scopeSpec.scope, await readScopeFile(scopeSpec.file));
+
+	// D11: useDefaults comes from the pi-user file alone, resolved before any scope is built.
+	const userFile = files.get("pi-user")!;
+	const resolved = resolveUseDefaults(userFile.kind === "root" ? userFile.root.useDefaults : undefined);
 
 	const rules: ParsedRule[] = [];
 	const issues: RuleIssue[] = [];
 	const sources: Array<{ file: string; scope: PiScope }> = [];
 	const keys: PiConfigKeys = {};
 
-	for (const scopeSpec of scopes) {
-		const parsed = await readScope(scopeSpec, { home: p.home, cwd: p.cwd });
-		if (!parsed) continue;
+	const absorb = (scopeSpec: ScopeSpec, parsed: ParsedScope) => {
 		sources.push({ file: scopeSpec.file, scope: scopeSpec.scope });
 		issues.push(...parsed.issues);
-
 		for (const rule of parsed.rules) {
 			const existing = rules.find((r) => r.action === rule.action && r.spec === rule.spec);
 			if (existing) existing.sources.push(scopeSpec.file);
 			else rules.push({ ...rule, sources: [scopeSpec.file] });
 		}
 		if (parsed.keys) mergeKeys(keys, parsed.keys);
+	};
+
+	if (resolved.useDefaults.rules) {
+		const defaultsScope: ScopeSpec = { scope: "pi-defaults", file: BUNDLED_DEFAULTS_FILE, anchorDir: dirname(BUNDLED_DEFAULTS_FILE) };
+		absorb(defaultsScope, parseRoot(BUNDLED_DEFAULTS, defaultsScope, ctx));
 	}
 
-	return { rules, issues, sources, keys };
+	for (const scopeSpec of fileScopes) {
+		const file = files.get(scopeSpec.scope)!;
+		if (file.kind === "absent") continue;
+		const parsed = file.kind === "failed" ? file.parsed : parseRoot(file.root, scopeSpec, ctx);
+		if (scopeSpec.scope === "pi-user") parsed.issues.push(...resolved.issues.map((issue) => ({ ...issue, file: scopeSpec.file })));
+		else if (file.kind === "root" && file.root.useDefaults !== undefined) {
+			parsed.issues.push({
+				spec: "useDefaults",
+				action: "allow",
+				file: scopeSpec.file,
+				message: `useDefaults is ignored in ${scopeSpec.scope} — set it in the pi-user permissions.json (agent dir)`,
+			});
+		}
+		absorb(scopeSpec, parsed);
+	}
+
+	return { rules, issues, sources, keys, useDefaults: resolved.useDefaults };
 }
 
-async function readScope(
-	scopeSpec: ScopeSpec,
-	ctx: { home: string; cwd: string },
-): Promise<{ rules: ParsedRule[]; issues: RuleIssue[]; keys?: PiConfigKeys } | null> {
+/** D10: `false` = both off; `true`/absent = both on; object = per switch, a missing key is on. */
+function resolveUseDefaults(value: unknown): { useDefaults: UseDefaults; issues: RuleIssue[] } {
+	if (value === undefined || value === true) return { useDefaults: { ...BOTH_ON }, issues: [] };
+	if (value === false) return { useDefaults: { rules: false, floor: false }, issues: [] };
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+		const obj = value as Record<string, unknown>;
+		const valid = Object.entries(obj).every(([key, entry]) => (key === "rules" || key === "floor") && typeof entry === "boolean");
+		if (valid) return { useDefaults: { rules: obj.rules !== false, floor: obj.floor !== false }, issues: [] };
+	}
+	return {
+		useDefaults: { ...BOTH_ON },
+		issues: [{
+			spec: "useDefaults",
+			action: "allow",
+			message: `useDefaults must be a boolean or {"rules"?: boolean, "floor"?: boolean} — defaults stay on`,
+		}],
+	};
+}
+
+async function readScopeFile(file: string): Promise<ScopeFile> {
 	let text: string;
 	try {
-		text = await readFile(scopeSpec.file, "utf-8");
+		text = await readFile(file, "utf-8");
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "ENOENT") return null; // absent scope — the normal case
+		if (code === "ENOENT") return { kind: "absent" }; // absent scope — the normal case
 		// R6 (review): unreadable ≠ absent — surface it, never silently drop.
 		return {
-			rules: [],
-			issues: [{ spec: "<scope>", action: "allow", file: scopeSpec.file, message: `unreadable (${code ?? "error"}) — rules from this file were NOT loaded` }],
+			kind: "failed",
+			parsed: {
+				rules: [],
+				issues: [{ spec: "<scope>", action: "allow", file, message: `unreadable (${code ?? "error"}) — rules from this file were NOT loaded` }],
+			},
 		};
 	}
 	let raw: unknown;
@@ -110,15 +165,27 @@ async function readScope(
 		// vanished. Now it counts as an issue: ⚠N in the status slot + the
 		// 🩺 Invalid-specs section, while the OTHER scopes still load.
 		return {
-			rules: [],
-			issues: [{ spec: "<scope>", action: "allow", file: scopeSpec.file, message: `unparsable JSON (${err instanceof Error ? err.message : String(err)}) — rules from this file were NOT loaded` }],
+			kind: "failed",
+			parsed: {
+				rules: [],
+				issues: [{ spec: "<scope>", action: "allow", file, message: `unparsable JSON (${err instanceof Error ? err.message : String(err)}) — rules from this file were NOT loaded` }],
+			},
 		};
 	}
-	if (!raw || typeof raw !== "object") return null;
-	const root = raw as Record<string, unknown>;
-	const permsBlock = root.permissions && typeof root.permissions === "object"
-		? (root.permissions as Record<string, unknown>)
-		: root; // tolerate top-level arrays
+	if (!raw || typeof raw !== "object") return { kind: "absent" };
+	return { kind: "root", root: raw as Record<string, unknown> };
+}
+
+/** Parse one scope's root object (a pi file or the bundled defaults) into rules, issues and keys. */
+function parseRoot(
+	root: Record<string, unknown>,
+	scopeSpec: ScopeSpec,
+	ctx: { home: string; cwd: string },
+): ParsedScope {
+	const rootRecord = root;
+	const permsBlock = rootRecord.permissions && typeof rootRecord.permissions === "object"
+		? (rootRecord.permissions as Record<string, unknown>)
+		: rootRecord; // tolerate top-level arrays
 
 	const rules: ParsedRule[] = [];
 	const issues: RuleIssue[] = [];
@@ -144,8 +211,7 @@ async function readScope(
 		}
 	}
 
-	const keys = extractPiKeys(root);
-	return { rules, issues, keys };
+	return { rules, issues, keys: extractPiKeys(rootRecord) };
 }
 
 /** Pi-file config keys (D6) — parsed, exposed, not acted on until FS2+. */
