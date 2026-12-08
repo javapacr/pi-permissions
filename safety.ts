@@ -12,6 +12,7 @@
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { normalizePiPath } from "./pi-paths.ts";
 import type { CanonicalTarget, FloorPattern } from "./types.ts";
 
 export type Pattern = FloorPattern;
@@ -21,11 +22,19 @@ export type SafetyVerdict = {
   reason?: string;
 };
 
-/** `~` → home, `~/x` → `<home>/x`, anything else → `resolve(p)`. */
+/**
+ * Pi-normalized (`@`, unicode spaces, `~`, `file://`; see pi-paths.ts) then
+ * `resolve`d; relative paths resolve against the process cwd. Never throws:
+ * this expands config entries (protectedPaths, criticalDeletePaths), and a
+ * throw while building the floor would leave it uninstalled, so a malformed
+ * `file://` entry falls back to a plain `resolve`.
+ */
 export function expandHome(p: string, home: string): string {
-  if (p === "~") return home;
-  if (p.startsWith("~/")) return resolve(home, p.slice(2));
-  return resolve(p);
+  try {
+    return resolve(normalizePiPath(p, home));
+  } catch {
+    return resolve(p);
+  }
 }
 
 export type SafetyFloorOptions = {
