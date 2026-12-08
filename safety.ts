@@ -9,8 +9,9 @@
  * canonicalization.
  */
 
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { CanonicalTarget, FloorPattern } from "./types.ts";
 
 export type Pattern = FloorPattern;
@@ -35,7 +36,9 @@ export type SafetyFloorOptions = {
   blockPatterns: Pattern[];
   /** Critical `rm -rf` targets, `~`-form or absolute (config: `safety.criticalDeletePaths`). */
   criticalDeletePaths: string[];
-  /** Edit/Write of this exact path is blocked (the bundled defaults file, D17). */
+  /** Edit/Write of this file is blocked (the bundled defaults file, D17) — by
+   * realpath, so symlinked and (on a case-insensitive filesystem) case-folded
+   * spellings of it block too (#11). */
   selfProtectedFile?: string;
   /** Session cwd (rm -rf outside-project labeling + relative-target critical-dir detection). */
   cwd?: string;
@@ -67,6 +70,7 @@ export function makeSafetyFloor(
   opts: SafetyFloorOptions,
 ): (target: CanonicalTarget) => SafetyVerdict | undefined {
   const cwd = resolve(opts.cwd ?? process.cwd());
+  const selfProtected = opts.selfProtectedFile === undefined ? undefined : selfProtectedMatcher(opts.selfProtectedFile);
   return (target: CanonicalTarget): SafetyVerdict | undefined => {
     if (target.family === "bash") {
       // R2: reason about the variable-expanded command text so env-var
@@ -92,9 +96,9 @@ export function makeSafetyFloor(
     if (target.family === "path" && target.path !== undefined) {
       const targetPath = target.path;
       if (
-        opts.selfProtectedFile !== undefined &&
-        targetPath === opts.selfProtectedFile &&
-        (target.tool === "Edit" || target.tool === "Write")
+        selfProtected !== undefined &&
+        (target.tool === "Edit" || target.tool === "Write") &&
+        selfProtected(targetPath)
       ) {
         return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
       }
@@ -104,6 +108,97 @@ export function makeSafetyFloor(
 
     return undefined;
   };
+}
+
+/**
+ * realpath of `p`, or — when `p` does not exist yet — the realpath of its
+ * nearest existing ancestor joined with the remaining segments. Never throws.
+ */
+export function realpathLenient(p: string): string {
+  let tail: string[] = [];
+  let current = resolve(p);
+  let hops = 0;
+  for (;;) {
+    try {
+      return join(realpathSync.native(current), ...tail);
+    } catch {
+      // A dangling symlink still decides where a write lands: follow it.
+      const link = readLinkOrUndefined(current);
+      if (link !== undefined && hops++ < 40) {
+        current = resolve(dirname(current), link, ...tail);
+        tail = [];
+        continue;
+      }
+      const parent = dirname(current);
+      if (parent === current) return resolve(p);
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function readLinkOrUndefined(p: string): string | undefined {
+  try {
+    return lstatSync(p).isSymbolicLink() ? readlinkSync(p) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Probe whether the filesystem holding `p` (its nearest existing ancestor)
+ * folds case: stat a case-swapped spelling of the first ancestor whose name
+ * has cased letters and check it names the same inode. Detected, never
+ * assumed from the platform.
+ */
+export function isCaseInsensitiveFs(p: string): boolean {
+  let current = realpathLenient(p);
+  for (;;) {
+    const name = basename(current);
+    const swapped = [...name].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join("");
+    if (swapped !== name) {
+      try {
+        const original = statSync(current);
+        try {
+          const folded = statSync(join(dirname(current), swapped));
+          return folded.ino === original.ino && folded.dev === original.dev;
+        } catch {
+          return false;
+        }
+      } catch {
+        // `current` does not exist (not-yet-created tail): try its parent.
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+/** Matcher for "this path is the self-protected file" (#11): by realpath,
+ * case-folded when the file's filesystem folds case, and by inode so a hard
+ * link to it blocks too. */
+function selfProtectedMatcher(file: string): (targetPath: string) => boolean {
+  const fold = isCaseInsensitiveFs(file);
+  const norm = (p: string) => (fold ? p.toLowerCase() : p);
+  const lexical = resolve(file);
+  const real = norm(realpathLenient(file));
+  const inode = statOrUndefined(file);
+  return (targetPath) => {
+    if (resolve(targetPath) === lexical) return true;
+    if (norm(realpathLenient(targetPath)) === real) return true;
+    if (inode === undefined) return false;
+    const target = statOrUndefined(targetPath);
+    return target !== undefined && target.ino === inode.ino && target.dev === inode.dev;
+  };
+}
+
+function statOrUndefined(p: string): { ino: number; dev: number } | undefined {
+  try {
+    return statSync(p);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Thin standalone entry (the FS3 stub name); see makeSafetyFloor. */
