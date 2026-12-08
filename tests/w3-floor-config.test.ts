@@ -135,7 +135,7 @@ test("W3-07 Edit/Write of the bundled defaults file is blocked unless both switc
 const PACKAGE_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 
 function importCopy(mutate: (bundled: string) => void): { status: number | null; stderr: string } {
-  const copy = mkdtempSync(join(tmpdir(), "piperm-w308-"));
+  const copy = mkdtempSync(join(tmpdir(), "piperm-w3-import-"));
   try {
     const excluded = new Set(["node_modules", ".git", ".pi", ".worktrees"]);
     cpSync(PACKAGE_DIR, copy, {
@@ -154,21 +154,35 @@ function importCopy(mutate: (bundled: string) => void): { status: number | null;
   }
 }
 
+const ENTRY = { pattern: "p", description: "d" };
+/** A complete, valid floor: every key present and non-empty (#12). */
+const fullFloor = () => ({
+  protectedPaths: ["~/a"],
+  safety: { blockPatterns: [ENTRY], criticalDeletePaths: ["/c"], dangerLabels: [ENTRY] },
+});
+
 test("W3-08 the bundled floor is validated strictly; a malformed pi entry is an issue and loading continues", async () => {
-  const entry = { pattern: "p", description: "d" };
-  for (const bad of [
-    { safety: { bogus: [] } },
-    { safety: { blockPatterns: "nope" } },
-    { safety: { blockPatterns: [{ pattern: "x" }] } },
-    { safety: { dangerLabels: [entry, { description: "d" }] } },
-    { safety: { criticalDeletePaths: [""] } },
-    { safety: [] },
-    { protectedPaths: {} },
-  ]) {
-    assert.throws(() => parseFloor(bad, { strict: true }), JSON.stringify(bad));
+  const entry = ENTRY;
+  const withSafety = (safety: Record<string, unknown>) => ({ ...fullFloor(), safety: { ...fullFloor().safety, ...safety } });
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [withSafety({ bogus: [] }), /safety\.bogus: unknown key/],
+    [withSafety({ blockPatterns: "nope" }), /safety\.blockPatterns: is not an array/],
+    [withSafety({ blockPatterns: [{ pattern: "x" }] }), /safety\.blockPatterns: bad entry/],
+    [withSafety({ dangerLabels: [entry, { description: "d" }] }), /safety\.dangerLabels: bad entry/],
+    [withSafety({ criticalDeletePaths: [""] }), /safety\.criticalDeletePaths: bad entry/],
+    [{ ...fullFloor(), safety: [] }, /safety: is not an object/],
+    [{ ...fullFloor(), protectedPaths: {} }, /protectedPaths: is not an array/],
+  ];
+  for (const [bad, reason] of cases) {
+    assert.throws(() => parseFloor(bad, { strict: true }), reason, JSON.stringify(bad));
   }
-  const ok = parseFloor({ protectedPaths: ["~/a"], safety: { blockPatterns: [entry] } }, { strict: true });
-  assert.deepEqual(ok.floor.blockPatterns, [entry]);
+  const ok = parseFloor(fullFloor(), { strict: true });
+  assert.deepEqual(ok.floor, {
+    protectedPaths: ["~/a"],
+    blockPatterns: [entry],
+    criticalDeletePaths: ["/c"],
+    dangerLabels: [entry],
+  });
 
   const shipped = JSON.parse(readFileSync(join(PACKAGE_DIR, "defaults", "permissions.json"), "utf-8"));
   const broken: Array<[string, (f: string) => void]> = [
@@ -206,4 +220,52 @@ test("W3-09 floor opt-out plus a re-listed pi-user entry drops the rest of the f
     await blocked(h, "bash", { command: "sudo ls" });
     assert.equal(await h.toolCall("bash", { command: "dd if=/dev/zero of=x" }), undefined);
   });
+});
+
+test("W3-10 the bundled floor requires every floor key present and non-empty (#12)", () => {
+  const without = (key: string, value?: unknown) => {
+    const floor = fullFloor();
+    if (key === "protectedPaths") {
+      if (value === undefined) delete (floor as Record<string, unknown>).protectedPaths;
+      else floor.protectedPaths = value as string[];
+    } else {
+      const name = key.slice("safety.".length) as keyof typeof floor.safety;
+      if (value === undefined) delete floor.safety[name];
+      else (floor.safety as Record<string, unknown>)[name] = value;
+    }
+    return floor;
+  };
+  const shipped = JSON.parse(readFileSync(join(PACKAGE_DIR, "defaults", "permissions.json"), "utf-8"));
+  const keys = ["protectedPaths", "safety.blockPatterns", "safety.criticalDeletePaths", "safety.dangerLabels"];
+  const escaped = (key: string) => key.replace(/\./g, "\\.");
+
+  assert.doesNotThrow(() => parseFloor(fullFloor(), { strict: true }));
+  for (const key of keys) {
+    const missing = new RegExp(`${escaped(key)}: is missing`);
+    assert.throws(() => parseFloor(without(key), { strict: true }), missing, `${key} deleted`);
+    assert.throws(() => parseFloor(without(key, []), { strict: true }), new RegExp(`${escaped(key)}: is empty`), `${key} empty`);
+    assert.equal(parseFloor(without(key), { strict: false }).issues.length, 0, `${key} non-strict deleted`);
+    assert.equal(parseFloor(without(key, []), { strict: false }).issues.length, 0, `${key} non-strict empty`);
+
+    const run = importCopy((f) => {
+      const mutated = structuredClone(shipped);
+      if (key === "protectedPaths") delete mutated.protectedPaths;
+      else delete mutated.safety[key.slice("safety.".length)];
+      writeFileSync(f, JSON.stringify(mutated));
+    });
+    assert.notEqual(run.status, 0, `${key} import`);
+    assert.match(run.stderr, /invalid bundled defaults/, key);
+    assert.match(run.stderr, missing, key);
+  }
+
+  const noSafety = { protectedPaths: ["~/a"] };
+  assert.throws(() => parseFloor(noSafety, { strict: true }), /safety\.blockPatterns: is missing/);
+  assert.equal(parseFloor(noSafety, { strict: false }).issues.length, 0);
+  assert.equal(parseFloor({}, { strict: false }).issues.length, 0);
+  const run = importCopy((f) => {
+    const { safety: _dropped, ...rest } = shipped;
+    writeFileSync(f, JSON.stringify(rest));
+  });
+  assert.notEqual(run.status, 0, "safety deleted import");
+  assert.match(run.stderr, /invalid bundled defaults.*safety\.blockPatterns: is missing/, "safety deleted import");
 });

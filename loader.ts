@@ -256,8 +256,11 @@ function emptyFloor(): Floor {
 /**
  * Parse the floor keys of one root object (D15): `protectedPaths` and
  * `safety.{blockPatterns,criticalDeletePaths,dangerLabels}`. Strict (bundled
- * defaults) throws on the first problem; non-strict (pi files) records a
- * RuleIssue per bad entry/key, skips it and continues. Holds no module-level
+ * defaults) throws on the first problem and requires every one of the four
+ * floor keys to be present and non-empty (after entry validation), so a
+ * deleted or emptied key cannot load as a silently empty floor; non-strict
+ * (pi files) records a RuleIssue per bad entry/key, skips it, continues, and
+ * accepts absent keys. Holds no module-level
  * state: defaults.ts calls it while loader.ts is still mid-import (cycle).
  */
 export function parseFloor(
@@ -273,13 +276,14 @@ export function parseFloor(
 	};
 
 	const readList = <T>(spec: string, value: unknown, accept: (entry: unknown) => T | undefined, out: T[]) => {
-		if (value === undefined) return;
+		if (value === undefined) return opts.strict ? problem(spec, "is missing") : undefined;
 		if (!Array.isArray(value)) return problem(spec, "is not an array");
 		for (const entry of value) {
 			const accepted = accept(entry);
 			if (accepted === undefined) problem(spec, `bad entry ${JSON.stringify(entry)}`);
 			else out.push(accepted);
 		}
+		if (opts.strict && out.length === 0) problem(spec, "is empty");
 	};
 	const asString = (entry: unknown) => (typeof entry === "string" && entry.length > 0 ? entry : undefined);
 	const asPattern = (entry: unknown): FloorPattern | undefined => {
@@ -293,12 +297,12 @@ export function parseFloor(
 	readList("protectedPaths", root.protectedPaths, asString, floor.protectedPaths);
 
 	const safety = root.safety;
-	if (safety === undefined) return { floor, issues };
-	if (typeof safety !== "object" || safety === null || Array.isArray(safety)) {
+	if (safety === undefined && !opts.strict) return { floor, issues };
+	if (safety !== undefined && (typeof safety !== "object" || safety === null || Array.isArray(safety))) {
 		problem("safety", "is not an object");
 		return { floor, issues };
 	}
-	const block = safety as Record<string, unknown>;
+	const block = (safety ?? {}) as Record<string, unknown>;
 	for (const key of Object.keys(block)) {
 		if (!["blockPatterns", "criticalDeletePaths", "dangerLabels"].includes(key)) problem(`safety.${key}`, "unknown key");
 	}
