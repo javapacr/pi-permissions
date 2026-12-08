@@ -38,6 +38,13 @@ export const DEFAULT_CATASTROPHIC: Pattern[] = [
   { pattern: "sudo dd", description: "sudo raw disk operation" },
 ];
 
+/** `~` → home, `~/x` → `<home>/x`, anything else → `resolve(p)`. */
+export function expandHome(p: string, home: string): string {
+  if (p === "~") return home;
+  if (p.startsWith("~/")) return resolve(home, p.slice(2));
+  return resolve(p);
+}
+
 export const DEFAULT_PROTECTED_PATHS = [
   "~/.ssh", "~/.aws", "~/.gnupg", "~/.gpg", "~/.bashrc", "~/.bash_profile",
   "~/.profile", "~/.zshrc", "~/.zprofile", "~/.config/git/credentials",

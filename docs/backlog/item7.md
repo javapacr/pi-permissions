@@ -1,6 +1,6 @@
 # item7 — `protectedPaths` config must extend, not replace
 
-**Status:** ready (safety-relevant) · **Effort:** S · **Origin:** backlog workspace 2026-09-05 (was plan-protectedpaths-merge.md; finding 2026-09-04 attestation review)
+**Status:** closed — superseded (union shipped in W4; config floor in W3) · **Effort:** S · **Origin:** backlog workspace 2026-09-05 (was plan-protectedpaths-merge.md; finding 2026-09-04 attestation review)
 
 ## Problem
 

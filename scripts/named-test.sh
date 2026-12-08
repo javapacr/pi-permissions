@@ -1,0 +1,1 @@
+f=$(ls tests/w$(echo "$1" | cut -c2)-*.test.ts) || exit 1; out=$(node --test --test-name-pattern="$1" $f 2>&1); rc=$?; if [ $rc -eq 0 ] && echo "$out" | grep -E '^ *✔ ' | grep -vE '^✔ tests/' | grep -Eq -- "$1"; then exit 0; fi; [ $rc -eq 0 ] || echo "$out"; echo "named-test: no passing test: $1" >&2; exit 1

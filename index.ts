@@ -47,7 +47,7 @@ import type { DiagnosticsState, ModeOrigin } from "./diagnostics.ts";
 import { buildDefaultMcpRegistry, canonicalize, getPiAgentDir } from "./canonicalize.ts";
 import { evaluate } from "./evaluator.ts";
 import type { EvaluateOptions } from "./evaluator.ts";
-import { DEFAULT_PROTECTED_PATHS, makeSafetyFloor } from "./safety.ts";
+import { DEFAULT_PROTECTED_PATHS, expandHome, makeSafetyFloor } from "./safety.ts";
 import { AskCache, resolveAsk } from "./ask.ts";
 import {
   CHILD_AGENT_ENV,
@@ -125,9 +125,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     lastLoaded = loaded;
     lastLoadTime = new Date().toISOString();
     registry = buildDefaultMcpRegistry(cwd);
-    const protectedPaths = (loaded.keys.protectedPaths ?? DEFAULT_PROTECTED_PATHS).map((path) =>
-      path.startsWith("~/") ? resolve(home, path.slice(2)) : resolve(path),
-    );
+    const protectedPaths = [
+      ...new Set(
+        [...DEFAULT_PROTECTED_PATHS, ...(loaded.keys.protectedPaths ?? [])].map((path) => expandHome(path, home)),
+      ),
+    ];
     evaluateOpts = { checkSafety: makeSafetyFloor({ home, protectedPaths, cwd }) };
     readOnlyBash = loaded.keys.productionSupport?.readOnlyBash ?? [];
     childrenKeys = loaded.keys.children;
