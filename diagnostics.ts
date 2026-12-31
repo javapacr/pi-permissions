@@ -90,7 +90,7 @@ export function renderModeSection(state: DiagnosticsState): string[] {
   return [
     `Active mode: ${meta.label} (${state.mode})`,
     `How it was set: ${MODE_ORIGIN_LABELS[state.modeOrigin]}`,
-    `Cycle order: default → acceptEdits → production-support → bypass (ctrl+shift+m)`,
+    `Cycle order: default → acceptEdits → bypass (ctrl+shift+m)`,
     `Description: ${meta.description}`,
   ];
 }

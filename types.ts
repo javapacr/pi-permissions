@@ -117,7 +117,6 @@ export type PiScope =
 /** pi-file config keys parsed but not acted on until FS2+ (D6). */
 export type PiConfigKeys = {
 	defaultMode?: string;
-	productionSupport?: { readOnlyBash?: string[] } & Record<string, unknown>;
 	children?: Record<string, unknown>;
 };
 

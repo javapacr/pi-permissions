@@ -5,7 +5,7 @@
  * agent frontmatter permissionMode > inherited snapshot > bypass floor),
  * agent-file matching. Factory: the full inherited-mode × tool matrix via
  * the harness (every prompt-decision path terminates fail-closed, zero
- * dialogs), ask-rule fail-close, allow-rule consultation, readOnlyBash,
+ * dialogs), ask-rule fail-close, allow-rule consultation,
  * and per-agent overrides beating the inherited snapshot.
  */
 
@@ -25,12 +25,12 @@ import { withHarness, type Harness } from "./harness.ts";
 const bash = (command: string) => ({ command });
 const binding = (mode: string) => JSON.stringify({ [BINDINGS_NAMESPACE]: { mode } });
 
-const ALL_MODES = ["default", "acceptEdits", "production-support", "bypassPermissions"] as const;
+const ALL_MODES = ["default", "acceptEdits", "bypassPermissions"] as const;
 
 // ---------------------------------------------------------------- unit
 
 test("readInheritedMode: valid binding decodes", () => {
-  assert.equal(readInheritedMode({ PI_SUBAGENT_EXTENSION_BINDINGS: binding("production-support") }), "production-support");
+  assert.equal(readInheritedMode({ PI_SUBAGENT_EXTENSION_BINDINGS: binding("default") }), "default");
 });
 
 test("readInheritedMode: missing / garbage / wrong-namespace / invalid mode → undefined", () => {
@@ -54,14 +54,14 @@ test("resolveChildMode: config agentModes beats frontmatter beats inherited", ()
     writeFileSync(join(dirA, "worker.md"), `---\nname: worker\npermissionMode: acceptEdits\n---\n`);
     writeFileSync(join(dirB, "worker.md"), `---\nname: worker\npermissionMode: default\n---\n`);
     const base = { agentName: "worker", cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4", extraDirs: [dirA, dirB] };
-    assert.equal(resolveChildMode({ ...base, inherited: "production-support" }), "acceptEdits", "frontmatter beats inherited");
+    assert.equal(resolveChildMode({ ...base, inherited: "default" }), "acceptEdits", "frontmatter beats inherited");
     assert.equal(
-      resolveChildMode({ ...base, children: { agentModes: { worker: "bypassPermissions" } }, inherited: "production-support" }),
+      resolveChildMode({ ...base, children: { agentModes: { worker: "bypassPermissions" } }, inherited: "default" }),
       "bypassPermissions",
       "config beats frontmatter + inherited",
     );
     assert.equal(
-      resolveChildMode({ ...base, children: { agentModes: { other: "default" } }, inherited: "production-support" }),
+      resolveChildMode({ ...base, children: { agentModes: { other: "default" } }, inherited: "default" }),
       "acceptEdits",
       "unrelated config entry does not apply",
     );
@@ -106,17 +106,17 @@ test("frontmatterAgentMode: filename, frontmatter name, and alias matching; inva
   const dirA = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   const dirB = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   try {
-    writeFileSync(join(dirA, "impl.md"), `---\nname: builder\naliases: worker, coder\npermissionMode: production-support\n---\n`);
+    writeFileSync(join(dirA, "impl.md"), `---\nname: builder\naliases: worker, coder\npermissionMode: acceptEdits\n---\n`);
     writeFileSync(join(dirA, "broken.md"), `---\nname: broken\npermissionMode: not-a-mode\n---\n`);
     writeFileSync(join(dirB, "builder.md"), `---\nname: builder\npermissionMode: default\n---\n`);
     const base = { cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4" };
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "impl", extraDirs: [dirA] }), "production-support", "filename-stem match (impl.md)");
+    assert.equal(frontmatterAgentMode({ ...base, agentName: "impl", extraDirs: [dirA] }), "acceptEdits", "filename-stem match (impl.md)");
     assert.equal(frontmatterAgentMode({ ...base, agentName: "ghost", extraDirs: [dirA] }), undefined, "absent agent → no match anywhere");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "builder", extraDirs: [dirA] }), "production-support", "frontmatter name match");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dirA] }), "production-support", "alias match");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "coder", extraDirs: [dirA] }), "production-support", "second alias match");
+    assert.equal(frontmatterAgentMode({ ...base, agentName: "builder", extraDirs: [dirA] }), "acceptEdits", "frontmatter name match");
+    assert.equal(frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dirA] }), "acceptEdits", "alias match");
+    assert.equal(frontmatterAgentMode({ ...base, agentName: "coder", extraDirs: [dirA] }), "acceptEdits", "second alias match");
     assert.equal(frontmatterAgentMode({ ...base, agentName: "broken", extraDirs: [dirA] }), undefined, "invalid mode value ignored");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "builder", extraDirs: [dirA, dirB] }), "production-support", "first dir wins over later");
+    assert.equal(frontmatterAgentMode({ ...base, agentName: "builder", extraDirs: [dirA, dirB] }), "acceptEdits", "first dir wins over later");
   } finally {
     rmSync(dirA, { recursive: true, force: true });
     rmSync(dirB, { recursive: true, force: true });
@@ -194,32 +194,7 @@ test("CHILD matrix: inherited acceptEdits — write/edit pass, bash/mcp fail-clo
   });
 });
 
-test("CHILD matrix: inherited production-support — bash fail-closes w/ PS framing; readOnlyBash frees; reads free", async () => {
-  await withHarness({
-    child: true,
-    env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding("production-support") },
-    projectConfig: { productionSupport: { readOnlyBash: ["Bash(git status)"] } },
-  }, async (h) => {
-    await h.sessionStart();
-    const verdict = await childMatrixCall(h, "production-support", "bash", bash("touch /tmp/x"), true);
-    assert.equal(verdict?.block, true);
-    assert.match(verdict!.reason, /Production Support/);
-    assert.match(verdict!.reason, /Surface this request to the parent session/);
-    assert.equal(await childMatrixCall(h, "production-support", "bash", bash("git status"), true), undefined, "readOnlyBash frees");
-    assert.equal(await childMatrixCall(h, "production-support", "read", { path: `${h.cwd}/a.ts` }, true), undefined, "reads free");
-    assert.equal((await childMatrixCall(h, "production-support", "write", { path: `${h.cwd}/x.txt`, content: "x" }, true))?.block, true);
-  });
-});
-
-test("CHILD matrix: PS ignores allow rules; default consults them", async () => {
-  await withHarness({
-    child: true,
-    env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding("production-support") },
-    projectConfig: { permissions: { allow: ["Bash(curl *)"] } },
-  }, async (h) => {
-    await h.sessionStart();
-    assert.equal((await h.toolCall("bash", bash("curl x"))).block, true, "PS child never consults allow");
-  });
+test("CHILD matrix: default consults allow rules", async () => {
   await withHarness({
     child: true,
     env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding("default") },
@@ -263,17 +238,17 @@ test("CHILD: missing/garbage binding → rules-on-bypass floor (snapshot floor, 
 
 // ------------------------------------------------- factory: per-agent overrides
 
-test("CHILD: config agentModes override beats inherited snapshot (PS parent → bypass worker)", async () => {
+test("CHILD: config agentModes override beats inherited snapshot (default parent → bypass worker)", async () => {
   await withHarness({
     child: true,
     env: {
-      PI_SUBAGENT_EXTENSION_BINDINGS: binding("production-support"),
+      PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"),
       PI_SUBAGENT_CHILD_AGENT: "worker",
     },
     projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
   }, async (h) => {
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("curl x")), undefined, "worker override frees bash despite PS parent");
+    assert.equal(await h.toolCall("bash", bash("curl x")), undefined, "worker override frees bash despite default parent");
     assert.equal(h.dialogs.length, 0);
   });
 });
@@ -300,11 +275,11 @@ test("CHILD: config beats frontmatter when both name a mode", async () => {
       PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"),
       PI_SUBAGENT_CHILD_AGENT: "worker",
     },
-    projectConfig: { children: { agentModes: { worker: "production-support" } } },
+    projectConfig: { children: { agentModes: { worker: "default" } } },
   }, async (h) => {
     h.writeAgentDef("worker.md", { name: "worker", permissionMode: "acceptEdits" });
     await h.sessionStart();
-    assert.equal((await h.toolCall("write", { path: `${h.cwd}/x.txt`, content: "x" })).block, true, "config PS wins: write blocks");
+    assert.equal((await h.toolCall("write", { path: `${h.cwd}/x.txt`, content: "x" })).block, true, "config default wins: write blocks");
   });
 });
 

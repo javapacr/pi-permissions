@@ -4,7 +4,7 @@
  * Pure-render snapshot tests (rules with provenance, issues with file +
  * message, mode + origin, children policy, hot-reload state) and factory
  * tests driving the real command handler through the stub UI (picker keeps
- * the 4 modes primary; Diagnostics is the trailing option; paged select
+ * the 3 modes primary; Diagnostics is the trailing option; paged select
  * navigation with esc = back/exit).
  */
 
@@ -37,7 +37,7 @@ const rule = (action: ParsedRule["action"], spec: string, sources: string[], too
 });
 
 const fixture = (): DiagnosticsState => ({
-  mode: "production-support",
+  mode: "acceptEdits",
   modeOrigin: "shortcut",
   rules: [
     rule("allow", "Bash(git status)", ["/proj/.pi/permissions.json"]),
@@ -93,16 +93,16 @@ test("DIAG: issues listed with file, action, spec, message + count header", () =
 
 test("DIAG: mode section shows active mode, origin, cycle key, description", () => {
   const lines = renderModeSection(fixture());
-  assert.ok(lines[0]!.includes("Production Support"));
+  assert.ok(lines[0]!.includes("Accept Edits"));
   assert.ok(lines[1]!.includes(MODE_ORIGIN_LABELS.shortcut));
   assert.ok(lines[2]!.includes("ctrl+shift+m"));
-  assert.ok(lines[3]!.includes("Investigation mode"));
+  assert.ok(lines[3]!.includes("Allow write/edit silently"));
 });
 
 test("DIAG: children section — inheritance channel, current inheritance, agentModes", () => {
   const lines = renderChildrenSection(fixture());
   assert.ok(lines.some((l) => l.includes("Inheritance channel: ACTIVE")));
-  assert.ok(lines.some((l) => l.includes("Children currently inherit: Production Support")));
+  assert.ok(lines.some((l) => l.includes("Children currently inherit: Accept Edits")));
   const overrides = lines.findIndex((l) => l.includes("Per-agent overrides"));
   assert.ok(overrides >= 0);
   assert.ok(lines.slice(overrides).some((l) => l.includes("worker: bypassPermissions")));
@@ -149,7 +149,7 @@ test("DIAG: sections assembly + All concatenation", () => {
 
 const DIAGNOSTICS_OPTION = "🩺 Diagnostics (mode · rules · issues · children · hot-reload)";
 
-test("PERMS: picker keeps the 4 modes primary with Diagnostics trailing + cycle hint", async () => {
+test("PERMS: picker keeps the 3 modes primary with Diagnostics trailing + cycle hint", async () => {
   await withHarness({}, async (h) => {
     await h.sessionStart();
     h.choices.push("Deny"); // not consumed: picker choice comes first
@@ -159,9 +159,9 @@ test("PERMS: picker keeps the 4 modes primary with Diagnostics trailing + cycle 
     const picker = h.dialogs[0]!;
     assert.match(picker.title, /Select permission mode/);
     assert.match(picker.title, /ctrl\+shift\+m/);
-    assert.equal(picker.options.length, 5);
-    assert.ok(picker.options.slice(0, 4).every((o, i) => o.startsWith(["Default", "Accept Edits", "Production Support", "Bypass Permissions"][i]!)), "4 modes stay first");
-    assert.equal(picker.options[4], DIAGNOSTICS_OPTION, "diagnostics is the trailing option");
+    assert.equal(picker.options.length, 4);
+    assert.ok(picker.options.slice(0, 3).every((o, i) => o.startsWith(["Default", "Accept Edits", "Bypass Permissions"][i]!)), "3 modes stay first");
+    assert.equal(picker.options[3], DIAGNOSTICS_OPTION, "diagnostics is the trailing option");
   });
 });
 

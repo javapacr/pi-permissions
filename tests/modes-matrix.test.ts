@@ -1,6 +1,6 @@
 /**
  * FS2 acceptance: the mode×rule composition matrix (deny > ask > mode
- * baseline > allow), cycle order, flags, production-support specifics, child
+ * baseline > allow), cycle order, flags, child
  * baseline, and the safety floor's mode-independence — all driven through
  * the REAL factory via tests/harness.ts.
  */
@@ -53,9 +53,9 @@ test("MATRIX bypass | ask rule | headless fails closed with instructive reason",
   });
 });
 
-test("MATRIX default | no rule | reads free, bash/edit/webfetch prompt", async () => {
+test("MATRIX default | no rule | reads free, bash/edit/webfetch/mcp prompt", async () => {
   await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
-    h.choices.push("Allow now", "Allow now", "Allow now");
+    h.choices.push("Allow now", "Allow now", "Allow now", "Allow now");
     await h.sessionStart();
     assert.equal(h.statuses.at(-1)?.text, "⏵ Default");
 
@@ -67,8 +67,9 @@ test("MATRIX default | no rule | reads free, bash/edit/webfetch prompt", async (
     assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
     assert.equal(await h.toolCall("edit", { path: `${h.cwd}/a.ts` }), undefined);
     assert.equal(await h.toolCall("web_fetch", { url: "https://example.com/x" }), undefined);
-    assert.equal(h.dialogs.length, 3);
     assert.match(h.dialogs[2]!.title, /WebFetch\(domain:example\.com\)/);
+    assert.equal(await h.toolCall("mcp", { server: "atlassian" }), undefined); // MCP gateway call
+    assert.equal(h.dialogs.length, 4);
   });
 });
 
@@ -94,6 +95,19 @@ test("MATRIX default | deny + ask | deny beats ask beats baseline", async () => 
     assert.equal(denied?.block, true);
     assert.match(denied!.reason, /Bash\(rm \*\)/);
     assert.equal(h.dialogs.length, 0, "deny blocks without prompting");
+  });
+});
+
+test("MATRIX default | ask rule on a read | prompts despite the free baseline", async () => {
+  await withHarness({
+    flags: { "permission-mode": "default" },
+    projectConfig: { permissions: { ask: ["Read(.env)"] } },
+  }, async (h) => {
+    h.choices.push("Deny");
+    await h.sessionStart();
+    const verdict = await h.toolCall("read", { path: `${h.cwd}/.env` });
+    assert.equal(verdict?.block, true);
+    assert.equal(h.dialogs.length, 1);
   });
 });
 
@@ -150,119 +164,16 @@ test("MATRIX acceptEdits | allow for non-edit tools consults", async () => {
   });
 });
 
-test("MATRIX production-support | no rule | reads free, everything else prompts", async () => {
-  await withHarness({ flags: { "permission-mode": "production-support" } }, async (h) => {
-    h.choices.push("Allow now", "Allow now", "Allow now", "Allow now");
-    await h.sessionStart();
-    assert.equal(h.statuses.at(-1)?.text, "🛡 Production Support");
-
-    assert.equal(await h.toolCall("read", { path: `${h.cwd}/a.ts` }), undefined);
-    assert.equal(await h.toolCall("ls", { path: h.cwd }), undefined); // Read-class
-    assert.equal(await h.toolCall("todo", { todos: [] }), undefined); // free-by-nature
-    assert.equal(h.dialogs.length, 0, "reads + todo must not prompt");
-
-    assert.equal(await h.toolCall("bash", bash("ls")), undefined); // bash prompts (no safelist)
-    assert.equal(await h.toolCall("write", { path: `${h.cwd}/b.ts`, content: "b" }), undefined);
-    assert.equal(await h.toolCall("web_fetch", { url: "https://example.com/" }), undefined);
-    assert.equal(await h.toolCall("mcp", { server: "atlassian" }), undefined); // MCP gateway call
-    assert.equal(h.dialogs.length, 4);
-  });
-});
-
-test("MATRIX production-support | allow rule | NOT consulted (still prompts)", async () => {
-  await withHarness({
-    flags: { "permission-mode": "production-support" },
-    projectConfig: { permissions: { allow: ["Bash(ls *)", "Edit(src/**)"] } },
-  }, async (h) => {
-    h.choices.push("Deny", "Deny");
-    await h.sessionStart();
-    const bashVerdict = await h.toolCall("bash", bash("ls -la"));
-    assert.equal(bashVerdict?.block, true);
-    assert.match(bashVerdict!.reason, /User denied Bash\(ls -la\)/);
-    const editVerdict = await h.toolCall("edit", { path: `${h.cwd}/src/a.ts` });
-    assert.equal(editVerdict?.block, true);
-    assert.equal(h.dialogs.length, 2, "allow rules must not preempt the prompt");
-  });
-});
-
-test("MATRIX production-support | readOnlyBash safelist auto-allows (D2)", async () => {
-  await withHarness({
-    flags: { "permission-mode": "production-support" },
-    projectConfig: {
-      productionSupport: { readOnlyBash: ["git status *", "Bash(cat *)", "jq"] },
-    },
-  }, async (h) => {
-    h.choices.push("Deny");
-    await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("git status -s")), undefined);
-    assert.equal(await h.toolCall("bash", bash("cat src/a.ts")), undefined); // Bash(...) wrapper accepted
-    assert.equal(await h.toolCall("bash", bash("jq")), undefined); // exact form
-    assert.equal(h.dialogs.length, 0, "safelisted read-only commands run free");
-    const verdict = await h.toolCall("bash", bash("git push origin main"));
-    assert.equal(verdict?.block, true, "non-safelisted commands still prompt");
-    assert.equal(h.dialogs.length, 1);
-  });
-});
-
-test("MATRIX production-support | deny/ask rules still gate the free set", async () => {
-  await withHarness({
-    flags: { "permission-mode": "production-support" },
-    projectConfig: {
-      productionSupport: { readOnlyBash: ["git *"] },
-      permissions: { deny: ["Bash(git push *)"], ask: ["Read(.env)"] },
-    },
-  }, async (h) => {
-    h.choices.push("Deny");
-    await h.sessionStart();
-    const denied = await h.toolCall("bash", bash("git push origin main"));
-    assert.equal(denied?.block, true);
-    assert.match(denied!.reason, /Bash\(git push \*\)/);
-    const askRead = await h.toolCall("read", { path: `${h.cwd}/.env` });
-    assert.equal(askRead?.block, true, "ask on a read prompts even in production-support");
-    assert.equal(h.dialogs.length, 1);
-  });
-});
-
-test("CYCLE Shift+Tab order default → acceptEdits → production-support → bypass → default", async () => {
+test("CYCLE Shift+Tab order default → acceptEdits → bypass → default", async () => {
   await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
     await h.sessionStart();
     assert.equal(h.statuses.at(-1)?.text, "⏵ Default");
     await h.cycleMode();
     assert.equal(h.statuses.at(-1)?.text, "⏵⏵ Accept Edits");
     await h.cycleMode();
-    assert.equal(h.statuses.at(-1)?.text, "🛡 Production Support");
-    await h.cycleMode();
     assert.equal(h.statuses.at(-1)?.text, "⏭ Bypass Permissions");
     await h.cycleMode();
     assert.equal(h.statuses.at(-1)?.text, "⏵ Default");
-  });
-});
-
-test("CYCLE entering production-support injects investigation framing on next turn", async () => {
-  await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
-    await h.sessionStart();
-    assert.equal(await h.beforeAgentStart(), undefined, "no injection before entering PS");
-    await h.cycleMode(); // → acceptEdits
-    assert.equal(await h.beforeAgentStart(), undefined);
-    await h.cycleMode(); // → production-support
-    const injected = await h.beforeAgentStart();
-    assert.equal(injected?.message?.customType, "production-support-context");
-    assert.match(injected?.message?.content, /investigation mode/i);
-    assert.equal(injected?.message?.display, true);
-    assert.equal(await h.beforeAgentStart(), undefined, "injection is one-shot");
-    await h.cycleMode(); // → bypass (leaving PS)
-    const ended = await h.beforeAgentStart();
-    assert.equal(ended?.message?.customType, "production-support-ended-context");
-  });
-});
-
-test("PS injection fires when the session starts in production-support", async () => {
-  await withHarness({ flags: { "permission-mode": "production-support" } }, async (h) => {
-    await h.sessionStart();
-    const injected = await h.beforeAgentStart();
-    assert.equal(injected?.message?.customType, "production-support-context");
-    assert.match(injected?.message?.content, /report findings before acting/i);
-    assert.equal(await h.beforeAgentStart(), undefined);
   });
 });
 
@@ -302,7 +213,7 @@ test("CHILD baseline (PI_SUBAGENT_CHILD=1): deny blocks, ask fails closed, rest 
   await withHarness({
     child: true,
     flags: { "permission-mode": "default" }, // must be ignored in child
-    userConfig: { defaultMode: "production-support" }, // must be ignored too
+    userConfig: { defaultMode: "default" }, // must be ignored too
     projectConfig: {
       permissions: { deny: ["Bash(echo *)"], ask: ["Bash(cat *)"], allow: ["Bash(ls *)"] },
     },
@@ -410,9 +321,8 @@ test("MCP direct tools: mcp__server__* allow rule passes in default", async () =
 test("/permissions dialog applies the selected mode", async () => {
   await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
     await h.sessionStart();
-    h.choices.push("Production Support — Investigation mode: reads + safelisted read-only bash free; everything else prompts");
+    h.choices.push("Accept Edits — Allow write/edit silently; confirm the rest");
     await h.permissionsCommand();
-    assert.equal(h.statuses.at(-1)?.text, "🛡 Production Support");
-    assert.equal((await h.beforeAgentStart())?.message?.customType, "production-support-context");
+    assert.equal(h.statuses.at(-1)?.text, "⏵⏵ Accept Edits");
   });
 });

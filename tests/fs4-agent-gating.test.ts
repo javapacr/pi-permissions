@@ -74,20 +74,6 @@ test("AGENT allow rule frees the spawn and injects the parent's CURRENT mode (de
   });
 });
 
-test("AGENT PS parent ignores the allow rule (FS2 ignoreAllow) → baseline prompts", async () => {
-  await withHarness({
-    flags: { "permission-mode": "production-support" },
-    projectConfig: { permissions: { allow: ["Agent(worker)"] } },
-  }, async (h) => {
-    await h.sessionStart();
-    h.choices.push("Deny");
-    const input = spawn("worker");
-    assert.equal((await h.toolCall("subagent", input)).block, true);
-    assert.equal(h.dialogs.length, 1);
-    assert.equal(input.extensionBindings, undefined);
-  });
-});
-
 test("AGENT bypass parent, no rule: spawn passes silently with bypass binding", async () => {
   await withHarness({}, async (h) => {
     await h.sessionStart();
@@ -118,17 +104,6 @@ test("AGENT headless default parent: unmatched spawn fail-closes (existing headl
     assert.equal(verdict?.block, true);
     assert.match(verdict!.reason, /no UI available to ask/);
     assert.equal(input.extensionBindings, undefined);
-  });
-});
-
-test("AGENT production-support parent: spawn prompts (all non-free prompt)", async () => {
-  await withHarness({ flags: { "permission-mode": "production-support" } }, async (h) => {
-    await h.sessionStart();
-    h.choices.push("Allow now");
-    const input = spawn("worker");
-    assert.equal(await h.toolCall("subagent", input), undefined);
-    assert.equal(h.dialogs.length, 1);
-    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "production-support" } });
   });
 });
 
@@ -252,20 +227,20 @@ test("R3: default CHILD + Agent allow rule → injection resolves override > chi
     env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding("default") },
     projectConfig: {
       permissions: { allow: ["Agent(worker)"] },
-      children: { agentModes: { worker: "production-support" } },
+      children: { agentModes: { worker: "acceptEdits" } },
     },
   }, async (h) => {
     await h.sessionStart();
     const input = spawn("worker");
     const verdict = await h.toolCall("subagent", input);
     assert.equal(verdict, undefined, "Agent allow rule frees the spawn in a default child");
-    assert.equal(ns(input)?.mode, "production-support",
+    assert.equal(ns(input)?.mode, "acceptEdits",
       "grandchild gets the agentModes override, beating the child's default mode");
     // Foreign namespaces the model wrote are still preserved untouched.
     const foreign = spawn("worker", { extensionBindings: { "other/1": { x: 1 }, [BINDINGS_NAMESPACE]: { mode: "bypassPermissions" } } });
     await h.toolCall("subagent", foreign);
     assert.deepEqual((foreign.extensionBindings as Bindings)["other/1"], { x: 1 });
-    assert.equal(ns(foreign)?.mode, "production-support",
+    assert.equal(ns(foreign)?.mode, "acceptEdits",
       "the model's self-granted namespace is overwritten even in a child");
   });
 });

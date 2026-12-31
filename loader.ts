@@ -9,7 +9,7 @@
  * Evaluation is order-independent (deny anywhere beats allow anywhere; ask
  * beats allow — enforced by the evaluator); scope order below affects display
  * and first-match reporting only. Pi files may carry config keys
- * (defaultMode, protectedPaths, productionSupport, children) —
+ * (defaultMode, protectedPaths, children) —
  * parsed and exposed, not acted on until FS2+.
  *
  * Also hosted the FS0 zackify-legacy config reader until FS2 deleted it
@@ -229,13 +229,6 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 	const keys: PiConfigKeys = {};
 	const mode = stringOrUndefined(root.defaultMode);
 	if (mode) keys.defaultMode = mode;
-	if (root.productionSupport && typeof root.productionSupport === "object") {
-		const ps = root.productionSupport as Record<string, unknown>;
-		const readOnlyBash = Array.isArray(ps.readOnlyBash)
-			? ps.readOnlyBash.filter((s): s is string => typeof s === "string")
-			: undefined;
-		keys.productionSupport = { ...ps, ...(readOnlyBash ? { readOnlyBash } : {}) };
-	}
 	if (root.children && typeof root.children === "object") {
 		keys.children = root.children as Record<string, unknown>;
 	}
@@ -245,7 +238,6 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 /** Later scopes (user → project → local) win per key. */
 function mergeKeys(target: PiConfigKeys, incoming: PiConfigKeys) {
 	if (incoming.defaultMode !== undefined) target.defaultMode = incoming.defaultMode;
-	if (incoming.productionSupport !== undefined) target.productionSupport = incoming.productionSupport;
 	if (incoming.children !== undefined) target.children = incoming.children;
 }
 
