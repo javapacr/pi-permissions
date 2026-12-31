@@ -52,6 +52,8 @@ export const REMOVED_MODE = "production-support";
 /** Prompting mode: falling back to DEFAULT_MODE (bypass) would loosen such a config. */
 export const REMOVED_MODE_FALLBACK: PermissionMode = "default";
 
+export const REMOVED_MODE_MESSAGE = `${REMOVED_MODE} mode was removed — using ${REMOVED_MODE_FALLBACK}`;
+
 export function stringOrUndefined(value: unknown): string | undefined {
  return typeof value === "string" && value.length > 0 ? value : undefined;
 }

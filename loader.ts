@@ -25,7 +25,7 @@ import type { Floor, FloorPattern, LoadedConfig, ParsedRule, PiConfigKeys, PiSco
 import { parseRuleSpec } from "./rules/parse.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
 import { BUNDLED_DEFAULTS, BUNDLED_DEFAULTS_FILE, BUNDLED_FLOOR } from "./defaults.ts";
-import { REMOVED_MODE, REMOVED_MODE_FALLBACK, stringOrUndefined } from "./modes.ts";
+import { REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE, stringOrUndefined } from "./modes.ts";
 
 export type LoaderPaths = {
 	piUser?: string;
@@ -242,11 +242,10 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 function replaceRemovedConfig(root: Record<string, unknown>, keys: PiConfigKeys, file: string): RuleIssue[] {
 	const issues: RuleIssue[] = [];
 	const warn = (spec: string, message: string) => issues.push({ spec, action: "allow", file, message, warn: true });
-	const replaced = `${REMOVED_MODE} mode was removed — using ${REMOVED_MODE_FALLBACK}`;
 
 	if (keys.defaultMode === REMOVED_MODE) {
 		keys.defaultMode = REMOVED_MODE_FALLBACK;
-		warn("defaultMode", replaced);
+		warn("defaultMode", REMOVED_MODE_MESSAGE);
 	}
 	const agentModes = keys.children?.agentModes;
 	if (agentModes && typeof agentModes === "object" && !Array.isArray(agentModes)) {
@@ -254,7 +253,7 @@ function replaceRemovedConfig(root: Record<string, unknown>, keys: PiConfigKeys,
 		for (const [agent, mode] of Object.entries(modes)) {
 			if (mode !== REMOVED_MODE) continue;
 			modes[agent] = REMOVED_MODE_FALLBACK;
-			warn(`children.agentModes.${agent}`, replaced);
+			warn(`children.agentModes.${agent}`, REMOVED_MODE_MESSAGE);
 		}
 		keys.children = { ...keys.children, agentModes: modes };
 	}

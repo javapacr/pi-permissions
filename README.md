@@ -121,9 +121,9 @@ Pi scope files may additionally carry these root-level keys (merged per key in o
 
 ### Configs that still name production-support
 
-The `production-support` mode was removed. Old configs keep loading, each with a warning notification (config-file uses also count as a ⚠ issue):
+The `production-support` mode was removed. Old configs keep loading, each with a warning notification (permissions-file uses also count as a ⚠ issue):
 
-- `defaultMode`, `--permission-mode` or a `children.agentModes` entry naming it runs `default` mode instead.
+- `defaultMode`, `--permission-mode`, a `children.agentModes` entry, an agent's frontmatter `permissionMode` or a mode inherited from an older parent session naming it runs `default` mode instead. A child cannot prompt, so what `default` would ask about is blocked there; the block reason carries the warning.
 - A `productionSupport` key is ignored.
 
 ## Bundled defaults

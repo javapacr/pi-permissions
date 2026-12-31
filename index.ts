@@ -26,6 +26,7 @@ import {
   DEFAULT_MODE,
   REMOVED_MODE,
   REMOVED_MODE_FALLBACK,
+  REMOVED_MODE_MESSAGE,
   SHIFT_TAB_ORDER,
   BUILT_IN_MODES,
   getModeMeta,
@@ -96,6 +97,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const inheritedMode = isChild ? readInheritedMode() : undefined;
   const childAgentName = isChild ? (process.env[CHILD_AGENT_ENV]?.trim() || undefined) : undefined;
   let childMode: PermissionMode = "bypassPermissions"; // floor until resolved
+  let childModeWarning: string | undefined; // children have no UI: added to block reasons
 
   // Session state — loaded at session_start (lazy fallback in tool_call);
   // FS5 hot-reload re-loads on the next tool call after any watched
@@ -143,15 +145,17 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     return loaded;
   };
 
-  /** Notify each `warn` issue once per session (hot-reloads re-read the same files). */
+  /** Warnings shown this session; each shows once (hot-reloads and spawns repeat them). */
   const warned = new Set<string>();
+  const warnOnce = (text: string, ctx: UiContext) => {
+    if (warned.has(text)) return;
+    warned.add(text);
+    ctx.ui.notify(text, "warning");
+  };
   const notifyWarnings = (ctx: UiContext) => {
     for (const issue of lastLoaded?.issues ?? []) {
       if (!issue.warn) continue;
-      const text = `${issue.spec}: ${issue.message} (${issue.file ?? "unknown file"})`;
-      if (warned.has(text)) continue;
-      warned.add(text);
-      ctx.ui.notify(text, "warning");
+      warnOnce(`${issue.spec}: ${issue.message} (${issue.file ?? "unknown file"})`, ctx);
     }
   };
 
@@ -191,7 +195,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
           if (flagMode === REMOVED_MODE) {
             mode = REMOVED_MODE_FALLBACK;
             modeOrigin = "flag";
-            ctx.ui.notify(`--permission-mode: ${REMOVED_MODE} mode was removed — using ${REMOVED_MODE_FALLBACK}`, "warning");
+            ctx.ui.notify(`--permission-mode: ${REMOVED_MODE_MESSAGE}`, "warning");
           } else if (isValidMode(flagMode)) {
             mode = flagMode;
             modeOrigin = "flag";
@@ -213,6 +217,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       // override (children.agentModes config > agent-definition frontmatter
       // permissionMode) beats the inherited snapshot, which beats the
       // rules-on-bypass floor. Flags/defaultMode stay ignored in children.
+      childModeWarning = undefined;
       childMode = resolveChildMode({
         agentName: childAgentName,
         cwd,
@@ -220,6 +225,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         inherited: inheritedMode,
         home,
         agentDir: getPiAgentDir(),
+        onRemoved: (warning) => {
+          childModeWarning = warning;
+        },
       });
     }
 
@@ -346,6 +354,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     input: Record<string, unknown> | undefined,
     target: CanonicalTarget,
     cwd: string,
+    ctx: UiContext,
     inherited: PermissionMode = mode,
   ) => {
     if (target.family !== "agent") return;
@@ -356,6 +365,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       inherited,
       home,
       agentDir: getPiAgentDir(),
+      onRemoved: (warning) => warnOnce(warning, ctx),
     });
     injectModeBinding(input, childSpawnMode);
   };
@@ -392,25 +402,25 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         return { block: true as const, reason: childAskReason(target, verdict.matchedRule) };
       }
       if (verdict.action === "allow") {
-        allowAgentSpawn(event.input, target, cwd, childMode);
+        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
         return;
       }
 
       // No rule matched — the child mode's baseline decides. R3: every allow
       // exit injects the child's effective mode so grandchildren inherit.
       if (childMode === "bypassPermissions") {
-        allowAgentSpawn(event.input, target, cwd, childMode);
+        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
         return;
       }
       if (childMode === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) {
-        allowAgentSpawn(event.input, target, cwd, childMode);
+        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
         return;
       }
       if (isFreeTarget(target)) {
-        allowAgentSpawn(event.input, target, cwd, childMode);
+        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
         return;
       }
-      return { block: true as const, reason: childModeReason(target, childMode) };
+      return { block: true as const, reason: childModeReason(target, childMode, childModeWarning) };
     }
 
     const verdict = evaluate(rules, target, evaluateOpts);
@@ -420,29 +430,29 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     }
     if (verdict.action === "ask") {
       const asked = await askDecision(target, verdict.matchedRule, ctx);
-      if (!asked) allowAgentSpawn(event.input, target, cwd);
+      if (!asked) allowAgentSpawn(event.input, target, cwd, ctx);
       return asked;
     }
     if (verdict.action === "allow") {
-      allowAgentSpawn(event.input, target, cwd);
+      allowAgentSpawn(event.input, target, cwd, ctx);
       return;
     }
 
     // No rule matched — the mode baseline decides.
     if (mode === "bypassPermissions") {
-      allowAgentSpawn(event.input, target, cwd);
+      allowAgentSpawn(event.input, target, cwd, ctx);
       return;
     }
     if (mode === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) {
-      allowAgentSpawn(event.input, target, cwd);
+      allowAgentSpawn(event.input, target, cwd, ctx);
       return;
     }
     if (isFreeTarget(target)) {
-      allowAgentSpawn(event.input, target, cwd);
+      allowAgentSpawn(event.input, target, cwd, ctx);
       return;
     }
     const asked = await askDecision(target, undefined, ctx);
-    if (!asked) allowAgentSpawn(event.input, target, cwd);
+    if (!asked) allowAgentSpawn(event.input, target, cwd, ctx);
     return asked;
   });
 }

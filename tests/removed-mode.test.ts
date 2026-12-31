@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BINDINGS_NAMESPACE } from "../child.ts";
+import { BINDINGS_NAMESPACE, resolveChildMode } from "../child.ts";
 import { withHarness, type Harness } from "./harness.ts";
 
 const OLD = "production-support";
@@ -96,4 +96,53 @@ test("old config: hot-reload warns about a newly added use, once", async () => {
       assert.equal(warnings(h).length, 1);
     }
   });
+});
+
+test("old config: agent frontmatter permissionMode gives the agent default mode and warns once", async () => {
+  await withHarness({}, async (h) => {
+    h.writeAgentDef("worker.md", { name: "worker", permissionMode: OLD });
+    await h.sessionStart();
+    for (let i = 0; i < 2; i++) {
+      const input: Record<string, unknown> = { agent: "worker", task: "x" };
+      assert.equal(await h.toolCall("subagent", input), undefined);
+      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } }, "not the parent's bypass");
+    }
+    assert.deepEqual(warnings(h), ["permissionMode of agent worker: production-support mode was removed — using default"]);
+  });
+});
+
+test("old config: agent frontmatter permissionMode runs default inside the child, reason warns", async () => {
+  await withHarness({ child: true, env: { PI_SUBAGENT_CHILD_AGENT: "worker" } }, async (h) => {
+    h.writeAgentDef("worker.md", { name: "worker", permissionMode: OLD });
+    await h.sessionStart();
+    const verdict = await h.toolCall("bash", curl);
+    assert.equal(verdict?.block, true);
+    assert.match(verdict!.reason, /Default mode .*Note: permissionMode of agent worker: production-support mode was removed — using default\./);
+  });
+});
+
+test("old config: mode inherited from an older parent runs default, reason warns, grandchild gets default", async () => {
+  await withHarness({
+    child: true,
+    env: { PI_SUBAGENT_EXTENSION_BINDINGS: JSON.stringify({ [BINDINGS_NAMESPACE]: { mode: OLD } }) },
+    projectConfig: { permissions: { allow: ["Agent(worker)"] } },
+  }, async (h) => {
+    await h.sessionStart();
+    const verdict = await h.toolCall("bash", curl);
+    assert.equal(verdict?.block, true);
+    assert.match(verdict!.reason, /Default mode .*Note: mode inherited from the parent session: production-support mode was removed — using default\./);
+    const input: Record<string, unknown> = { agent: "worker", task: "x" };
+    assert.equal(await h.toolCall("subagent", input), undefined);
+    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } });
+  });
+});
+
+test("old config: an override that beats the removed inherited mode raises no warning", () => {
+  const seen: string[] = [];
+  const mode = resolveChildMode({
+    agentName: "worker", cwd: "/nonexistent-21", home: "/nonexistent-21", agentDir: "/nonexistent-21",
+    children: { agentModes: { worker: "acceptEdits" } }, inherited: OLD, onRemoved: (w) => seen.push(w),
+  });
+  assert.equal(mode, "acceptEdits");
+  assert.deepEqual(seen, []);
 });
