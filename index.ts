@@ -229,6 +229,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
           childModeWarning = warning;
         },
       });
+      // The loader already replaced an agentModes entry, so the resolver saw nothing to warn about.
+      const configWarning = loaded.issues.find((issue) => issue.warn && issue.spec === `children.agentModes.${childAgentName}`);
+      if (configWarning && childMode === REMOVED_MODE_FALLBACK) childModeWarning ??= `${configWarning.spec}: ${configWarning.message}`;
     }
 
     if (!isChild) {

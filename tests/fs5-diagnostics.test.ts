@@ -95,7 +95,7 @@ test("DIAG: mode section shows active mode, origin, cycle key, description", () 
   const lines = renderModeSection(fixture());
   assert.ok(lines[0]!.includes("Accept Edits"));
   assert.ok(lines[1]!.includes(MODE_ORIGIN_LABELS.shortcut));
-  assert.ok(lines[2]!.includes("ctrl+shift+m"));
+  assert.equal(lines[2], "Cycle order: default → acceptEdits → bypass (ctrl+shift+m)");
   assert.ok(lines[3]!.includes("Allow write/edit silently"));
 });
 
