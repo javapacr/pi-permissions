@@ -11,7 +11,7 @@
 
 import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve, sep } from "node:path";
 import { normalizePiPath } from "./pi-paths.ts";
 import type { CanonicalTarget, FloorPattern } from "./types.ts";
 
@@ -116,6 +116,12 @@ export function makeSafetyFloor(
           return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
         }
         const realTarget = realpathLenient(targetPath);
+        // #24: blocked whatever it names, because the path does not say which file that is.
+        if (isMacAliasPath(targetPath) || isMacAliasPath(realTarget)) {
+          return blocked(
+            `${target.tool.toLowerCase()} through the macOS alias path ${readablePath(targetPath, opts.home)}, which can name any file — use its normal path`,
+          );
+        }
         const hit = opts.protectedPaths.find((p) => isUnderProtected(targetPath, realTarget, p, foldCache));
         if (hit) return blocked(`${target.tool.toLowerCase()} of protected path ${readablePath(hit, opts.home)}`);
         // #18: grep and find walk hidden files below their folder; ls shows one level of names and stays free.
@@ -133,32 +139,80 @@ export function makeSafetyFloor(
   };
 }
 
+/** macOS mounts the writable volume here and shows its folders at `/` too, so
+ * every user file has a second path that realpath keeps as it is (#24). */
+const DATA_VOLUME = "/System/Volumes/Data";
+const DATA_VOLUME_PREFIX = /^\/System\/Volumes\/Data(?=\/|$)/i;
+
+/** The normal path of an absolute path spelled through the macOS data volume:
+ * `/System/Volumes/Data/Users/me` → `/Users/me`, in any case (#24). Any other
+ * path is returned as it is. Apply it to a realpath: a symlink can lead there. */
+export function stripDataVolume(p: string): string {
+  const stripped = p.replace(DATA_VOLUME_PREFIX, "");
+  return stripped === p ? p : resolve("/", stripped);
+}
+
+/** Is this absolute, normalized path in a macOS namespace that opens files by
+ * inode or by lookup flags (`/.vol`, `/.nofollow`, `/.resolve`)? realpath fails
+ * on these or keeps the prefix, so callers must block them (#24). */
+export function isMacAliasPath(p: string): boolean {
+  return /^\/\.(?:vol|nofollow|resolve)(?:\/|$)/i.test(p);
+}
+
 /**
- * realpath of `p`, or — when `p` does not exist yet — the realpath of its
- * nearest existing ancestor joined with the remaining segments. Never throws.
+ * realpath of `p`, or — when `p` does not exist yet — the place a write to it
+ * would land: the realpath of the nearest existing ancestor joined with the
+ * remaining segments, after following dangling symlinks. A path on the macOS
+ * data volume comes back as its normal path. Never throws.
  */
 export function realpathLenient(p: string): string {
+  const start = resolve(p);
   // The kernel rejects paths over PATH_MAX (ENAMETOOLONG), so nothing can land
-  // there; skipping the walk bounds its quadratic cost on agent-supplied input.
-  if (resolve(p).length > 4096) return resolve(p);
-  let tail: string[] = [];
-  let current = resolve(p);
+  // there; skipping the walk bounds its cost on agent-supplied input.
+  if (start.length > 4096) return stripDataVolume(start);
+  try {
+    return stripDataVolume(realpathSync.native(start));
+  } catch {
+    return stripDataVolume(realpathOfNearestAncestor(followLinks(start)));
+  }
+}
+
+/** Resolves every symlink in the absolute path `p` the way the kernel does, one
+ * segment at a time, so a link target and its `..` start from the link's real
+ * folder (#25). Missing segments are kept. */
+function followLinks(p: string): string {
+  let current = parse(p).root;
+  const pending = p.slice(current.length).split(sep).reverse();
   let hops = 0;
-  for (;;) {
+  while (pending.length > 0) {
+    const segment = pending.pop()!;
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      // Above a data-volume folder comes `/`, not the volume's mount point.
+      current = dirname(current.length > DATA_VOLUME.length ? stripDataVolume(current) : current);
+      continue;
+    }
+    const next = join(current, segment);
+    const link = readLinkOrUndefined(next);
+    if (link === undefined || hops++ >= 40) {
+      current = next;
+      continue;
+    }
+    const root = parse(link).root;
+    if (root !== "") current = root;
+    pending.push(...link.slice(root.length).split(sep).reverse());
+  }
+  return current;
+}
+
+function realpathOfNearestAncestor(p: string): string {
+  const tail: string[] = [];
+  for (let current = p; ; current = dirname(current)) {
     try {
       return join(realpathSync.native(current), ...tail);
     } catch {
-      // A dangling symlink still decides where a write lands: follow it.
-      const link = readLinkOrUndefined(current);
-      if (link !== undefined && hops++ < 40) {
-        current = resolve(dirname(current), link, ...tail);
-        tail = [];
-        continue;
-      }
-      const parent = dirname(current);
-      if (parent === current) return resolve(p);
+      if (dirname(current) === current) return p;
       tail.unshift(basename(current));
-      current = parent;
     }
   }
 }
@@ -227,10 +281,14 @@ function isUnderProtected(
 
 /** Does the folder `realTarget` hold the protected `entry` (#18)? Only an entry
  * that exists counts: an absent one has nothing to leak. Real paths suffice,
- * because grep and find do not follow symlinks below their folder. */
+ * because grep and find do not follow symlinks below their folder. A search of
+ * `/System` or `/System/Volumes` walks into the data volume mounted there (#24). */
 function containsProtected(realTarget: string, entry: string, foldCache: Map<string, boolean>): boolean {
   const realEntry = realpathLenient(entry);
-  return isWithin(realTarget, realEntry, foldsCase(realEntry, foldCache)) && existsSync(realEntry);
+  const fold = foldsCase(realEntry, foldCache);
+  if (isWithin(realTarget, realEntry, fold) && existsSync(entry)) return true;
+  const onDataVolume = DATA_VOLUME + realEntry;
+  return isWithin(realTarget, onDataVolume, fold) && existsSync(onDataVolume);
 }
 
 /** Is `child` equal to `parent` or beneath it, folded when the filesystem folds case? */
