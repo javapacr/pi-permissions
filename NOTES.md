@@ -484,7 +484,7 @@ to the same array — handler-order caveat in judgment call 4.
 
 ## Known limitations (FS4 scope)
 
-- **workflowScript children get no injection**: `runs.run` spawns don't
+- **workflowScript children get no injection** (superseded by #23, see spawn.ts): `runs.run` spawns don't
   pass through the `subagent` tool call our hook sees; workflow authors
   can pass `extensionBindings` explicitly per spawn (pi-subagents API
   supports it). Documented; parking lot if it matters.
@@ -826,3 +826,23 @@ Kept for later context injection: pi-core (0.84.4) consumes `before_agent_start`
 custom messages only in `AgentSession.prompt()`. pi-intercom idle delivery goes
 through `sendCustomMessage(..., {triggerTurn:true})` and never emits the event;
 `turn_start` (turnIndex 0) with `pi.sendMessage` reaches those turns.
+
+# #23 build notes (tasks, chain and workflow spawns)
+
+- Reproduced live on pi-subagents 0.91.0, pi 1.12.0: with a bypass parent, an agent pinned to
+  `default` and one denied by `Agent(name)` both ran bash through `tasks` and `subagent_workflow`.
+- Two assumptions had gone stale: pi-subagents no longer sets `PI_SUBAGENT_CHILD_AGENT`, and
+  `tasks` now runs as a workflow whose children start through `subagent_launch`.
+- Why the environment and not a binding: a script can overwrite `extensionBindings` per child, and
+  pi-subagents throws when a workflow with a binding resumes a child. The background runner copies
+  `process.env`, minus the bindings variable.
+- `upstream` in the policy exists because a runner process can host several children: a child
+  publishes its own mode for its children, and a sibling loading later must not inherit that.
+- The agent's name is read in `before_agent_start` from `systemPromptOptions`, append part first:
+  in append mode `customPrompt` is the project's SYSTEM.md.
+- Live check on the final code: `tasks` and `subagent_workflow` children pinned to `default` were blocked
+  (also with a bypass binding forged by the script), the `Agent(name)`-denied and the foreground child did
+  not start, and unpinned children ran.
+- Known limit: an approved `tasks` call that dies before its launches leaves its approvals until the next
+  mode change or reload; a later workflow child with the same agent and task text then does not prompt.
+  Deny rules still apply.

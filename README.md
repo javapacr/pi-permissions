@@ -53,7 +53,7 @@ Rules are Claude-format strings in `allow` / `deny` / `ask` lists. Evaluation is
 | `mcp__mempalace` | the whole MCP server (any tool) | gateway meta actions canonicalize here |
 | `mcp__mempalace__mempalace_search` | one MCP tool — **on both surfaces** | see MCP canonical form |
 | `mcp__mempalace__*` | tool glob within a server | literal-prefix match |
-| `Agent(name)` | spawning the named subagent | bare `Agent` = the whole subagent tool |
+| `Agent(name)` | spawning the named subagent | bare `Agent` = the whole subagent tool; as deny/ask it also covers `subagent_workflow` |
 | `*` / `mcp__*` | whole-tool globs | **deny/ask only** (an allow-everything glob is a foot-gun) |
 
 **Invalid or unknown specs are never silently skipped** — they surface as counted issues (`⚠N` in the status bar, full list in `/permissions` → 🩺 Diagnostics). Examples that count as issues: `Write(/path)` (see below), `Tool(param:value)` parameter matching, `Agent(*)`, specs on unknown tool names.
@@ -129,8 +129,6 @@ The `production-support` mode was removed. Old configs keep loading, each with a
 
 Agent files are also read more fully than before: `permissionMode` now takes effect in files with CRLF line endings and when a ` # comment` follows the value. Both used to be ignored, so a `permissionMode: bypassPermissions` written that way starts to apply, with no warning. Check your agent files for it.
 
-Per-agent modes, old or current, are resolved for single-agent `subagent` calls only; `tasks`, `chain` and `subagent_workflow` spawns skip them, so an old per-agent value there neither applies nor warns at spawn ([#23](https://github.com/javapacr/pi-permissions/issues/23)).
-
 ## Bundled defaults
 
 The package ships `defaults/permissions.json`, loaded as the lowest scope, `pi-defaults` (shown as `pi-defaults (bundled)` in `/permissions`). It holds the seed ask rules and the safety-floor lists (see Safety floor), so a fresh install asks before `gh pr merge *`, `gh release *` and `rm -rf *` even in bypass mode. An allow rule in any pi file does not silence them (ask beats allow).
@@ -181,15 +179,18 @@ Bash titles carry a risk annotation (⚠️ DANGEROUS recursive-delete-outside-p
 
 Children have no TUI, so they can never prompt. Policy (decision D8):
 
-- **Mode inheritance — snapshot at spawn.** When the parent allows a `subagent` spawn, the child's effective mode is injected via pi-subagents' `extensionBindings` channel (`pi-permissions/1` namespace → `PI_SUBAGENT_EXTENSION_BINDINGS` in the child). The snapshot is taken at spawn and never live-tracked.
-- **Resolution order** (same resolver both sides): config `children.agentModes[agent]` > agent-definition frontmatter `permissionMode` > inherited snapshot > **rules-on-bypass floor** (deny + safety floor + ask-as-fail-closed enforced, everything else allowed). Flags and `defaultMode` are ignored in children.
+- **Mode inheritance — snapshot at spawn.** The parent keeps its current mode and its per-agent modes in its own environment (`PI_PERMISSIONS_SPAWN_POLICY`), which every background child inherits, whatever started it: single `subagent`, `tasks`, `chain` or `subagent_workflow`. A `subagent` call also carries the mode in pi-subagents' `extensionBindings` (`pi-permissions/1` namespace). A workflow script can write that binding too, so the child takes the stricter of the two. The child reads both once at startup.
+- **Resolution order** (same resolver both sides): config `children.agentModes[agent]` > agent-definition frontmatter `permissionMode` > inherited snapshot > **rules-on-bypass floor** (deny + safety floor + ask-as-fail-closed enforced, everything else allowed). When an agent has several `agentModes` entries (its name and an alias, or the parent's and the child's own config), the strictest one counts. Flags and `defaultMode` are ignored in children.
+- **Which agent a child is** comes from the `<active_agent>` tag pi-subagents puts at the start of the agent's system prompt. If it is missing, the child takes the strictest of the inherited mode and all `children.agentModes` entries.
 - **Ask degrades to fail-closed**, with a reason directing the model to surface the request:
 
   > `Blocked by child permission policy: Bash(node --version) requires approval under the parent session's Default mode (subagent sessions cannot prompt). Surface this request to the parent session in your final result.`
 
   Deny rules block with the normal rule+source reason — in every child mode, including inherited bypass.
 - **Per-agent overrides keep workers usable** while the parent runs a prompting mode: pin `worker` to `bypassPermissions` via `children.agentModes` or frontmatter `permissionMode: bypassPermissions`; rules still apply (deny survives the override).
-- **Parent-side `Agent(name)` gating**: the parent's hook evaluates the spawn itself — deny blocks the spawn, ask prompts the parent, allowed spawns carry the mode injection. Bare `Agent` rules govern the whole subagent tool (valid under any action, including allow).
+- **Parent-side `Agent(name)` gating**: the parent's hook evaluates the spawn itself — deny blocks the spawn, ask prompts the parent. A `tasks` or `chain` call is checked for every agent it names. Workflow children are checked one by one, when pi-subagents offers each start as a `subagent_launch` call; children of an already approved `tasks` call don't prompt again. Bare `Agent` rules govern the whole subagent tool (valid under any action, including allow); as deny or ask they also cover `subagent_workflow`.
+- **Foreground children** (`async: false` in the call or agent file, or pi-subagents' `asyncByDefault: false`) run inside the parent process, where pi-subagents loads no permission extension. A spawn whose child should run stricter than bypass is therefore blocked, with a reason that says to run it in the background.
+- **Workflows whose starts are not offered** (started inside a child, or in a session whose `--tools` list leaves out `subagent_launch`) are blocked while a deny or ask rule names an agent, because the agents they start cannot be checked. The same goes for a workflow child that resumes an earlier run without naming its agent.
 - **Perf-opted children** (`extensions: []` agent overrides) load the engine child-only via pi-subagents' `subagentOnlyExtensions`:
 
   ```jsonc
@@ -207,12 +208,18 @@ Children have no TUI, so they can never prompt. Policy (decision D8):
   ```
 
   The child then enforces rules + floor even when the parent session runs no permission extension (floor semantics — no inheritance available).
-- Children run **without watchers** — per-spawn processes read fresh state at startup; the mode snapshot stays fixed for the process. `workflowScript`-spawned children receive no automatic injection (pass `extensionBindings` explicitly per spawn if needed).
+- Children run **without watchers** — per-spawn processes read fresh state at startup; the mode snapshot stays fixed for the process.
 
 ### Known gaps
 
-- **Foreground subagents may run without these rules.** Read from the pi-subagents 0.91.0 source, not tested in a live session: only background children load your installed extensions and get `PI_SUBAGENT_CHILD=1`. A foreground child loads pi-permissions only when it is listed for that agent (for example in `subagentOnlyExtensions`). Even then it isn't recognised as a child, so it ignores the inherited mode and starts in `defaultMode`, or in bypass when none is set.
-- **Per-agent modes come from the parent only.** pi-subagents 0.91.0 doesn't set `PI_SUBAGENT_CHILD_AGENT`, so a child can't look up its own `children.agentModes` entry or `permissionMode`. It uses the mode the parent injected.
+- **Children that never load this extension** run without modes, rules or floor: foreground children allowed to start in bypass, agents whose `extensions` list leaves it out (use the recipe above), external CLI and job runners, and children placed on another machine.
+- **Starts with no tool call behind them** (schedule ticks, auto-resume, `/prompt-workflow`, RPC) and `subagent_resume`: background children still get their mode, but `Agent(name)` rules and the foreground check do not apply.
+- **`subagent_refine`** starts the `reviewer` agent in the foreground itself, without an agent or mode check.
+- **Shell commands a spawn carries** (`gate`, `acceptance.verify`) and a script's `runs.host` commands are not matched against `Bash` rules. In a prompting mode, a workflow child with such commands always asks.
+- **`agentScope`** is not considered: when a project and a user agent share a name, the project file's `permissionMode` and `async` count.
+- **A workflow script started inside a child** can run a foreground child (`async: false`) without the foreground check.
+- **`Agent(name)` rules match the name used in the call**, not the agent's aliases.
+- **Frontmatter `permissionMode` and `async` in `subagents.agentScanDirs`** directories or pi-subagents' own package are not read; use `children.agentModes` for those agents.
 - **Aliases must be on one line** (`aliases: helper, hand`). A YAML block list isn't recognised, so spawning by such an alias ignores that file's `permissionMode`.
 - **Unknown mode values are skipped without a warning** in `children.agentModes` and `permissionMode`; the next source in the resolution order applies. Check the spelling of a mode that seems to have no effect.
 - **An agent file with no closing `---` still supplies its `permissionMode`**, although pi-subagents skips the file and may run another agent of the same name.

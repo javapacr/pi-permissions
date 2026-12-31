@@ -31,6 +31,10 @@ export type HarnessOptions = {
   child?: boolean;
   /** Extra env vars for the boot (FS4: PI_SUBAGENT_EXTENSION_BINDINGS, PI_SUBAGENT_CHILD_AGENT). */
   env?: Record<string, string>;
+  /** Tools pi.getAllTools() reports; default: pi-subagents' launch offer is registered. */
+  tools?: string[];
+  /** ctx.getSystemPrompt() result. */
+  systemPrompt?: string;
   /** Fake fs.watch — FS5 hot-reload tests fire events deterministically. */
   fakeWatch?: boolean;
 };
@@ -53,10 +57,11 @@ export function boot(opts: HarnessOptions = {}) {
 
   const savedEnv = {
     HOME: process.env.HOME,
-    AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
-    CHILD: process.env.PI_SUBAGENT_CHILD,
-    BINDINGS: process.env.PI_SUBAGENT_EXTENSION_BINDINGS,
-    CHILD_AGENT: process.env.PI_SUBAGENT_CHILD_AGENT,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+    PI_SUBAGENT_EXTENSION_BINDINGS: process.env.PI_SUBAGENT_EXTENSION_BINDINGS,
+    PI_SUBAGENT_CHILD_AGENT: process.env.PI_SUBAGENT_CHILD_AGENT,
+    PI_PERMISSIONS_SPAWN_POLICY: process.env.PI_PERMISSIONS_SPAWN_POLICY,
     ...Object.fromEntries(Object.keys(opts.env ?? {}).map((key) => [key, process.env[key]])),
   };
   process.env.HOME = home;
@@ -67,6 +72,7 @@ export function boot(opts: HarnessOptions = {}) {
   // (this builder process may itself be a pi-subagents child).
   delete process.env.PI_SUBAGENT_EXTENSION_BINDINGS;
   delete process.env.PI_SUBAGENT_CHILD_AGENT;
+  delete process.env.PI_PERMISSIONS_SPAWN_POLICY;
   for (const [key, value] of Object.entries(opts.env ?? {})) process.env[key] = value;
 
   const dialogs: Dialog[] = [];
@@ -103,6 +109,7 @@ export function boot(opts: HarnessOptions = {}) {
       registrations.flags.push(name);
     },
     getFlag: (name: string) => opts.flags?.[name],
+    getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name })),
     registerCommand: (name: string, def: { handler: (args: any, ctx: any) => Promise<void> }) => {
       registrations.commands.push(name);
       commandHandlers.set(name, def.handler);
@@ -117,7 +124,7 @@ export function boot(opts: HarnessOptions = {}) {
     },
   };
 
-  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd });
+  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, getSystemPrompt: () => opts.systemPrompt ?? "" });
 
   let booted: Promise<void> | undefined;
   const ensureBooted = () => (booted ??= extension(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));
@@ -133,9 +140,18 @@ export function boot(opts: HarnessOptions = {}) {
     choices,
     registrations,
 
+    boot: ensureBooted,
     sessionStart: async () => {
       await ensureBooted();
       return handlers.get("session_start")!({}, makeCtx(true));
+    },
+    shutdown: async () => {
+      await handlers.get("session_shutdown")!({}, makeCtx(false));
+    },
+    /** Fire before_agent_start with the prompt parts pi-subagents launched the child with. */
+    agentStart: async (systemPromptOptions: { customPrompt?: string; appendSystemPrompt?: string }) => {
+      await ensureBooted();
+      await handlers.get("before_agent_start")!({ systemPromptOptions }, makeCtx(false));
     },
     /** Write a pi-subagents agent definition into <cwd>/.pi/agents (project scope). */
     writeAgentDef: (file: string, frontmatter: Record<string, string>) => {

@@ -18,9 +18,9 @@
  * Missing/undecodable inheritance → rules-on-bypass floor (the FS2 baseline).
  */
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { getModeMeta, isValidMode, REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE } from "./modes.ts";
 import type { PermissionMode } from "./modes.ts";
 import type { CanonicalTarget, ParsedRule } from "./types.ts";
@@ -29,7 +29,7 @@ import { askRuleReason } from "./ask.ts";
 
 /** pi-subagents' per-spawn extension-bindings channel (Step-0 verified). */
 export const EXTENSION_BINDINGS_ENV = "PI_SUBAGENT_EXTENSION_BINDINGS";
-/** pi-subagents sets this to the spawning agent's name when one is given. */
+/** Older pi-subagents set this to the agent's name; 0.91 does not (see activeAgentName). */
 export const CHILD_AGENT_ENV = "PI_SUBAGENT_CHILD_AGENT";
 /** Our namespace in the extensionBindings channel (package.name/1 syntax). */
 export const BINDINGS_NAMESPACE = "pi-permissions/1";
@@ -57,7 +57,7 @@ export function readInheritedMode(env: EnvLike = process.env): PermissionMode | 
 }
 
 export interface AgentOverrideInput {
-  /** Agent name from the spawn (input.agent / PI_SUBAGENT_CHILD_AGENT). */
+  /** Agent name from the spawn, or in a child from its system prompt. */
   agentName: string | undefined;
   cwd: string;
   /** pi-permissions `children` config key (loader `keys.children`). */
@@ -69,17 +69,28 @@ export interface AgentOverrideInput {
   extraDirs?: string[];
 }
 
+/** Loosest last; the removed mode ranks with its fallback. */
+const STRICTNESS: PermissionMode[] = [REMOVED_MODE, "default", "acceptEdits", "bypassPermissions"];
+
+/** The strictest of the given modes; undefined when none is given. */
+export function strictestMode(...modes: Array<PermissionMode | undefined>): PermissionMode | undefined {
+  return modes
+    .filter((mode): mode is PermissionMode => mode !== undefined)
+    .sort((a, b) => STRICTNESS.indexOf(a) - STRICTNESS.indexOf(b))[0];
+}
+
 /** Also passes the removed mode (#21): dropping it here would fall through to the bypass floor. */
-function validModeOrUndefined(value: unknown): PermissionMode | undefined {
+export function validModeOrUndefined(value: unknown): PermissionMode | undefined {
   return isValidMode(value) || value === REMOVED_MODE ? value as PermissionMode : undefined;
 }
 
-/** `children.agentModes` map lookup (config beats frontmatter). */
-function configAgentMode(children: Record<string, unknown> | undefined, agentName: string): PermissionMode | undefined {
-  if (!children || typeof children !== "object") return undefined;
-  const map = children["agentModes"];
-  if (!map || typeof map !== "object" || Array.isArray(map)) return undefined;
-  return validModeOrUndefined((map as Record<string, unknown>)[agentName]);
+/** The valid entries of `children.agentModes`. */
+export function configAgentModes(children: Record<string, unknown> | undefined): Record<string, PermissionMode> {
+  const map = children?.["agentModes"];
+  if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+  return Object.fromEntries(
+    Object.entries(map).filter((entry): entry is [string, PermissionMode] => validModeOrUndefined(entry[1]) !== undefined),
+  );
 }
 
 /**
@@ -98,7 +109,7 @@ function parseFrontmatter(content: string): Record<string, string> {
     const match = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (match) {
       const raw = match[2]!.trim();
-      const value = match[1] === "permissionMode" ? raw.replace(/\s+#.*$/, "") : raw;
+      const value = match[1] === "permissionMode" || match[1] === "async" ? raw.replace(/\s+#.*$/, "") : raw;
       // YAML-quoted scalars ("x" / 'x') — strip one matching layer.
       const quoted = value.match(/^(["'])([\s\S]*)\1$/);
       fields[match[1]!] = quoted ? quoted[2]!.trim() : value;
@@ -107,16 +118,12 @@ function parseFrontmatter(content: string): Record<string, string> {
   return fields;
 }
 
-function fileMatchesAgent(filePath: string, content: string, agentName: string): boolean {
+/** Every name a definition file answers to: file name, `name`, `package.name` and aliases. */
+function definitionNames(filePath: string, fm: Record<string, string>): string[] {
   const stem = filePath.split(sep).pop()!.replace(/\.md$/i, "");
-  if (stem === agentName) return true;
-  const fm = parseFrontmatter(content);
-  if (fm["name"] === agentName) return true;
-  const aliases = (fm["aliases"] ?? fm["alias"] ?? "")
-    .split(",")
-    .map((a) => a.trim())
-    .filter(Boolean);
-  return aliases.includes(agentName);
+  const name = fm["name"] || stem;
+  const aliases = (fm["aliases"] ?? fm["alias"] ?? "").split(",").map((a) => a.trim());
+  return [...new Set([stem, name, fm["package"] ? `${fm["package"]}.${name}` : "", ...aliases])].filter(Boolean);
 }
 
 /**
@@ -162,26 +169,34 @@ function getPiAgentDirSafe(explicit: string | undefined): string {
 }
 
 /**
- * `permissionMode` frontmatter override for the named agent: first
- * matching definition file (in precedence order) whose frontmatter carries
- * a valid mode. Unknown keys are inert to pi-subagents itself.
+ * Markdown files under an agent dir, nested ones included, as pi-subagents
+ * finds them. A legacy `.agents` dir also holds `skills/`, which are no agents.
  */
-export function frontmatterAgentMode(input: AgentOverrideInput): PermissionMode | undefined {
+function definitionFiles(dir: string, skipSkills = basename(dir) === ".agents", seen = new Set<string>()): string[] {
+  try {
+    const real = realpathSync(dir);
+    if (seen.has(real)) return [];
+    seen.add(real);
+    return readdirSync(dir).sort().flatMap((entry) => {
+      const full = join(dir, entry);
+      if (/\.md$/i.test(entry)) return entry.endsWith(".chain.md") ? [] : [full];
+      if (entry.startsWith(".") || entry === "node_modules" || (skipSkills && entry === "skills")) return [];
+      return statSync(full, { throwIfNoEntry: false })?.isDirectory() ? definitionFiles(full, false, seen) : [];
+    });
+  } catch {
+    return []; // unreadable dir
+  }
+}
+
+/** The first definition file matching the named agent, in precedence order. */
+export function agentDefinition(
+  input: AgentOverrideInput,
+): { names: string[]; fields: Record<string, string> } | undefined {
   if (!input.agentName) return undefined;
   for (const dir of agentOverrideDirs(input)) {
     // Prefer the canonical <name>.md, then scan the dir (name/aliases may
     // live in a differently-named file). Definition dirs are small.
-    const candidates: string[] = [join(dir, `${input.agentName}.md`)];
-    try {
-      for (const entry of readdirSync(dir)) {
-        if (entry.toLowerCase().endsWith(".md")) {
-          const full = join(dir, entry);
-          if (!candidates.includes(full)) candidates.push(full);
-        }
-      }
-    } catch {
-      // unreadable dir → skip
-    }
+    const candidates = new Set([join(dir, `${input.agentName}.md`), ...definitionFiles(dir)]);
     for (const filePath of candidates) {
       let content: string;
       try {
@@ -189,40 +204,73 @@ export function frontmatterAgentMode(input: AgentOverrideInput): PermissionMode 
       } catch {
         continue;
       }
-      if (!fileMatchesAgent(filePath, content, input.agentName)) continue;
+      const fields = parseFrontmatter(content);
+      const names = definitionNames(filePath, fields);
       // First MATCHING file terminates the scan (pi-subagents name
-      // resolution: a project definition shadows a user one) — its mode is
-      // authoritative, undefined included; lower-precedence files never leak.
-      return validModeOrUndefined(parseFrontmatter(content)["permissionMode"]);
+      // resolution: a project definition shadows a user one); its fields are
+      // authoritative, absent ones included; lower-precedence files never leak.
+      if (names.includes(input.agentName)) return { names, fields };
     }
   }
   return undefined;
 }
 
 /**
- * Effective spawn-mode resolution (identical on parent and child side):
- * config `children.agentModes` > agent frontmatter `permissionMode` >
- * inherited snapshot > rules-on-bypass floor. A winning source that names the
- * removed mode (#21) yields its fallback, and `onRemoved` gets the warning.
+ * `permissionMode` frontmatter override for the named agent. Unknown keys are
+ * inert to pi-subagents itself.
  */
-export function resolveChildMode(
-  input: AgentOverrideInput & {
-    inherited?: PermissionMode | undefined;
-    onRemoved?: (warning: string) => void;
-  },
-): PermissionMode {
-  const current = (mode: PermissionMode, source: string): PermissionMode => {
-    if (mode !== REMOVED_MODE) return mode;
-    input.onRemoved?.(`${source}: ${REMOVED_MODE_MESSAGE}`);
-    return REMOVED_MODE_FALLBACK;
-  };
-  if (input.agentName) {
-    const configured = configAgentMode(input.children, input.agentName);
-    if (configured) return current(configured, `children.agentModes.${input.agentName}`);
-    const frontmatter = frontmatterAgentMode(input);
-    if (frontmatter) return current(frontmatter, `permissionMode of agent ${input.agentName}`);
+export function frontmatterAgentMode(input: AgentOverrideInput): PermissionMode | undefined {
+  return validModeOrUndefined(agentDefinition(input)?.fields["permissionMode"]);
+}
+
+/** The requested name plus every other name of the same agent. */
+export function agentNames(input: AgentOverrideInput): string[] {
+  if (!input.agentName) return [];
+  return [...new Set([input.agentName, ...(agentDefinition(input)?.names ?? [])])];
+}
+
+export type ResolveModeInput = AgentOverrideInput & {
+  /** Per-agent modes handed down by the parent (spawn policy). */
+  policyModes?: Record<string, PermissionMode>;
+  onRemoved?: (warning: string) => void;
+};
+
+/** Replace the removed mode (#21) with its fallback, reporting where it came from. */
+function currentMode(mode: PermissionMode, source: string, onRemoved?: (warning: string) => void): PermissionMode {
+  if (mode !== REMOVED_MODE) return mode;
+  onRemoved?.(`${source}: ${REMOVED_MODE_MESSAGE}`);
+  return REMOVED_MODE_FALLBACK;
+}
+
+/**
+ * The named agent's own mode: config `children.agentModes` (the strictest entry
+ * when several of its names have one) > frontmatter `permissionMode`.
+ */
+export function perAgentMode(input: ResolveModeInput): PermissionMode | undefined {
+  if (!input.agentName) return undefined;
+  const config = configAgentModes(input.children);
+  let winner: { name: string; mode: PermissionMode } | undefined;
+  for (const name of agentNames(input)) {
+    const mode = strictestMode(
+      Object.hasOwn(config, name) ? config[name] : undefined,
+      input.policyModes && Object.hasOwn(input.policyModes, name) ? input.policyModes[name] : undefined,
+    );
+    if (mode && (!winner || strictestMode(mode, winner.mode) !== winner.mode)) winner = { name, mode };
   }
-  return current(input.inherited ?? "bypassPermissions", "mode inherited from the parent session");
+  if (winner) return currentMode(winner.mode, `children.agentModes.${winner.name}`, input.onRemoved);
+  const frontmatter = frontmatterAgentMode(input);
+  return frontmatter && currentMode(frontmatter, `permissionMode of agent ${input.agentName}`, input.onRemoved);
+}
+
+/**
+ * Effective spawn-mode resolution (identical on parent and child side):
+ * the agent's own mode > inherited snapshot > rules-on-bypass floor. A winning
+ * source that names the removed mode (#21) yields its fallback, and
+ * `onRemoved` gets the warning.
+ */
+export function resolveChildMode(input: ResolveModeInput & { inherited?: PermissionMode | undefined }): PermissionMode {
+  return perAgentMode(input)
+    ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);
 }
 
 /** Reason when an ask-rule (or ask decision) fail-closes in a child. */

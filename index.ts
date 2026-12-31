@@ -1,6 +1,7 @@
 /**
  * pi-permissions — Claude-Code-parity permission engine for pi.
  *
+ * #23: spawn coverage for tasks, chain and workflows lives in spawn.ts.
  * FS4: pi-subagents enforcement — child mode inheritance (D8 snapshot via
  * input.extensionBindings → PI_SUBAGENT_EXTENSION_BINDINGS, Step-0-verified),
  * per-agent permissionMode overrides, Agent(name) spawn gating in the parent,
@@ -54,10 +55,30 @@ import {
   CHILD_AGENT_ENV,
   childAskReason,
   childModeReason,
+  agentNames,
+  configAgentModes,
   injectModeBinding,
+  perAgentMode,
   readInheritedMode,
   resolveChildMode,
+  strictestMode,
 } from "./child.ts";
+import {
+  LAUNCH_TOOL,
+  WORKFLOW_TOOL,
+  activeAgentName,
+  batchAgents,
+  clearSpawnPolicy,
+  foregroundReason,
+  handedMode,
+  mentionsActiveAgent,
+  namedAgentRule,
+  publishSpawnPolicy,
+  readSpawnPolicy,
+  runsForeground,
+  spawnTargets,
+  unseenAgentsReason,
+} from "./spawn.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 
 type UiContext = {
@@ -88,14 +109,19 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   });
 
   const home = homedir();
-  const isChild = process.env.PI_SUBAGENT_CHILD === "1";
+  // A foreground child that loads this extension itself is found at session_start:
+  // it runs in the parent's process, without the env marker.
+  let isChild = process.env.PI_SUBAGENT_CHILD === "1";
 
   // FS4 child-side inheritance inputs, read once at load (snapshot at child
-  // startup — never live-tracked). The parent's tool_call hook injected the
-  // mode snapshot via input.extensionBindings; pi-subagents carried it into
-  // this process's env (Step-0-verified channel).
-  const inheritedMode = isChild ? readInheritedMode() : undefined;
-  const childAgentName = isChild ? (process.env[CHILD_AGENT_ENV]?.trim() || undefined) : undefined;
+  // startup — never live-tracked): the parent's binding on this spawn, which a
+  // workflow script can also write, and the parent's spawn policy, which it
+  // cannot. The stricter one counts.
+  const spawnPolicy = readSpawnPolicy();
+  const inheritedMode = strictestMode(readInheritedMode(), handedMode(spawnPolicy));
+  // Strict until session_start: pi-subagents can auto-resume a workflow before our handler has run.
+  if (!isChild && spawnPolicy?.pid !== process.pid) publishSpawnPolicy({ mode: "default", agentModes: {} });
+  let childAgentName = process.env[CHILD_AGENT_ENV]?.trim() || undefined;
   let childMode: PermissionMode = "bypassPermissions"; // floor until resolved
   let childModeWarning: string | undefined; // children have no UI: added to block reasons
 
@@ -116,6 +142,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let mode: PermissionMode = DEFAULT_MODE;
   let modeOrigin: ModeOrigin = "hard-default";
   const cache = new AskCache();
+  /** Children of an approved `tasks` call, by agent and task: their launch offers don't prompt again. */
+  const approvedLaunches = new Map<string, number>();
+  const launchKey = (agent: unknown, task: unknown) => JSON.stringify([agent, task]);
 
   const reloadState = async (cwd: string) => {
     const loaded = await loadRules({ cwd });
@@ -143,6 +172,50 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     dangerLists = { blockPatterns: loaded.floor.blockPatterns, dangerLabels: loaded.floor.dangerLabels };
     childrenKeys = loaded.keys.children;
     return loaded;
+  };
+
+  /**
+   * Mode of each agent started since the last mode change or reload, frontmatter
+   * included, for children that cannot see this project. One name can mean
+   * different agents in different directories, so the strictest one stays.
+   */
+  let spawnedModes: Record<string, PermissionMode> = {};
+  const publishParentPolicy = () => {
+    publishSpawnPolicy({ mode, agentModes: { ...configAgentModes(childrenKeys), ...spawnedModes } });
+  };
+
+  /**
+   * FS4 (D8): a child's own per-agent mode beats the inherited snapshot, which
+   * beats the rules-on-bypass floor; flags and defaultMode stay ignored. A child
+   * whose agent is unknown might be any agent, so it takes the strictest mode
+   * configured for one.
+   */
+  const setChildMode = (cwd: string) => {
+    childModeWarning = undefined;
+    const pins = Object.values({ ...configAgentModes(childrenKeys), ...spawnPolicy?.agentModes });
+    childMode = resolveChildMode({
+      agentName: childAgentName,
+      cwd,
+      children: childrenKeys,
+      policyModes: spawnPolicy?.agentModes,
+      inherited: childAgentName ? inheritedMode : strictestMode(inheritedMode, ...pins),
+      home,
+      agentDir: getPiAgentDir(),
+      onRemoved: (warning) => {
+        childModeWarning = warning;
+      },
+    });
+  };
+
+  /** Hand this child's mode to its own children; siblings sharing the runner share the stricter one. */
+  const publishChildPolicy = () => {
+    const published = readSpawnPolicy();
+    const shared = published?.pid === process.pid ? published.mode : undefined;
+    publishSpawnPolicy({
+      mode: strictestMode(childMode, shared)!,
+      agentModes: { ...configAgentModes(childrenKeys), ...spawnPolicy?.agentModes },
+      upstream: handedMode(spawnPolicy) ?? null,
+    });
   };
 
   /** Warnings shown this session; each shows once (hot-reloads and spawns repeat them). */
@@ -175,6 +248,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     mode = nextMode;
     modeOrigin = origin;
     cache.clear();
+    approvedLaunches.clear();
+    spawnedModes = {};
+    publishParentPolicy();
 
     ctx.ui.notify(`Permission mode: ${getModeMeta(mode).label}`, "info");
     updateStatus(ctx);
@@ -185,6 +261,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const loaded = await reloadState(cwd);
     cache.clear();
 
+    if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(ctx.getSystemPrompt?.())) isChild = true;
     if (!isChild) {
       // Flags/config resolve the startup mode (no persistence across
       // restarts; D4 hard default bypassPermissions, defaultMode honored).
@@ -215,22 +292,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         }
       }
     } else {
-      // FS4 (D8): children resolve their mode once at startup — per-agent
-      // override (children.agentModes config > agent-definition frontmatter
-      // permissionMode) beats the inherited snapshot, which beats the
-      // rules-on-bypass floor. Flags/defaultMode stay ignored in children.
-      childModeWarning = undefined;
-      childMode = resolveChildMode({
-        agentName: childAgentName,
-        cwd,
-        children: loaded.keys.children,
-        inherited: inheritedMode,
-        home,
-        agentDir: getPiAgentDir(),
-        onRemoved: (warning) => {
-          childModeWarning = warning;
-        },
-      });
+      setChildMode(cwd);
     }
 
     if (!isChild) {
@@ -240,11 +302,21 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       warned.clear();
       notifyWarnings(ctx);
       updateStatus(ctx);
+      publishParentPolicy();
     }
+  });
+
+  // The agent's name comes with the prompt, so this runs before any tool call.
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!isChild) return;
+    childAgentName = activeAgentName(event.systemPromptOptions) ?? childAgentName;
+    setChildMode(resolve(ctx.cwd ?? process.cwd()));
+    publishChildPolicy();
   });
 
   pi.on("session_shutdown", async () => {
     watcher.stop();
+    if (!isChild) clearSpawnPolicy();
   });
 
   if (!isChild) {
@@ -341,35 +413,114 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     return result.allow ? undefined : { block: true as const, reason: result.reason };
   };
 
+  /** Resolver input for an agent this session starts; a child also applies the modes it was handed. */
+  const agentInput = (agentName: string | undefined, cwd: string) => ({
+    agentName,
+    cwd,
+    children: childrenKeys,
+    ...(isChild && spawnPolicy ? { policyModes: spawnPolicy.agentModes } : {}),
+    home,
+    agentDir: getPiAgentDir(),
+  });
+  /** pi-subagents looks the agent up in the child's own directory. */
+  const spawnCwd = (cwd: string, own: unknown) => (typeof own === "string" ? resolve(cwd, own) : cwd);
+
+  /** Whether each workflow child will come back as a `subagent_launch` call; never inside a child. */
+  const launchesOffered = () => !isChild && (pi.getAllTools?.() ?? []).some((tool) => tool.name === LAUNCH_TOOL);
+
+  /**
+   * FS4/#23 spawn gate, run before any prompt: refuse a spawn whose mode or
+   * Agent(name) rules cannot reach the child, and record the per-agent modes of
+   * the ones that go ahead.
+   */
+  const checkSpawn = (
+    toolName: string,
+    input: Record<string, unknown> | undefined,
+    targets: CanonicalTarget[],
+    cwd: string,
+    ctx: UiContext,
+  ): string | undefined => {
+    if (toolName !== WORKFLOW_TOOL && !targets.some((target) => target.family === "agent")) return undefined;
+    const offered = launchesOffered();
+    const resumed = toolName === LAUNCH_TOOL && typeof input?.resume === "string";
+    if ((toolName === WORKFLOW_TOOL && !offered) || (resumed && !input?.agent)) {
+      const rule = namedAgentRule(rules);
+      if (rule) return unseenAgentsReason(rule);
+    }
+    if (toolName === WORKFLOW_TOOL) return undefined;
+
+    // The children of a batch take no `async` from the call; where they are offered, the offer decides.
+    const batch = toolName === "subagent" ? batchAgents(input) : [];
+    const spawns = batch.length > 0
+      ? batch.map(({ agent, cwd: own }) => ({ agent, cwd: own ?? input?.cwd, async: undefined }))
+      : [{ agent: targets[0]!.agent, cwd: input?.cwd, async: input?.async }];
+    for (const spawn of spawns) {
+      const agent = agentInput(spawn.agent, spawnCwd(cwd, spawn.cwd));
+      const childSpawnMode = perAgentMode({ ...agent, onRemoved: (warning) => warnOnce(warning, ctx) }) ?? (isChild ? childMode : mode);
+      for (const name of agentNames(agent)) spawnedModes[name] = strictestMode(spawnedModes[name], childSpawnMode)!;
+      // A resumed child always runs in the background.
+      if (childSpawnMode === "bypassPermissions" || resumed || (batch.length > 0 && offered)) continue;
+      if (runsForeground(spawn.async, agent, agent.agentDir)) {
+        return foregroundReason(targets.find((target) => target.agent === spawn.agent) ?? targets[0]!, getModeMeta(childSpawnMode).label);
+      }
+    }
+    if (!isChild) publishParentPolicy();
+    return undefined;
+  };
+
   /**
    * FS4 Agent(name) spawn support: after a `subagent` call is allowed, merge
    * the child's resolved mode snapshot into input.extensionBindings under our
    * namespace (config agentModes > agent frontmatter permissionMode > the
-   * spawning session's CURRENT effective mode — the D8 snapshot). Non-agent
-   * calls pass through untouched. Best-effort: a frozen input never breaks
-   * the spawn itself. R3 (review): children propagate their OWN effective
-   * mode (`inherited` param) so grandchildren inherit through the chain —
-   * previously children never injected, handing the grandchild a model-written
-   * (or absent) binding and the fail-open bypass floor.
+   * spawning session's CURRENT effective mode — the D8 snapshot; a child's own
+   * childMode, so grandchildren inherit through the chain). A batch carries the
+   * inherited mode only: its children apply their own agent's mode themselves.
+   * Best-effort: a frozen input never breaks the spawn itself. Workflows get no
+   * binding (pi-subagents refuses one on a workflow that resumes a child); the
+   * spawn policy covers them.
    */
-  const allowAgentSpawn = (
-    input: Record<string, unknown> | undefined,
-    target: CanonicalTarget,
-    cwd: string,
-    ctx: UiContext,
-    inherited: PermissionMode = mode,
-  ) => {
-    if (target.family !== "agent") return;
-    const childSpawnMode = resolveChildMode({
-      agentName: target.agent,
-      cwd,
-      children: childrenKeys,
-      inherited,
-      home,
-      agentDir: getPiAgentDir(),
+  const allowAgentSpawn = (input: Record<string, unknown> | undefined, target: CanonicalTarget, cwd: string, ctx: UiContext) => {
+    if (target.piTool !== "subagent") return;
+    const batch = batchAgents(input);
+    injectModeBinding(input, resolveChildMode({
+      ...agentInput(batch.length > 0 ? undefined : target.agent, spawnCwd(cwd, input?.cwd)),
+      inherited: isChild ? childMode : mode,
       onRemoved: (warning) => warnOnce(warning, ctx),
-    });
-    injectModeBinding(input, childSpawnMode);
+    }));
+    if (!launchesOffered()) return;
+    for (const { agent, task } of batch) {
+      const key = launchKey(agent, task);
+      approvedLaunches.set(key, (approvedLaunches.get(key) ?? 0) + 1);
+    }
+  };
+
+  /** Take one approval given on the `tasks` call that started this workflow child. */
+  const takeApproval = (toolName: string, input: Record<string, unknown> | undefined): boolean => {
+    if (toolName !== LAUNCH_TOOL) return false;
+    const key = launchKey(input?.agent, input?.task);
+    const left = approvedLaunches.get(key) ?? 0;
+    if (left > 1) approvedLaunches.set(key, left - 1);
+    else approvedLaunches.delete(key);
+    return left > 0;
+  };
+
+  /** Ask rules, allow rules and the mode baseline for one target that no deny rule matched. */
+  const settle = async (target: CanonicalTarget, verdict: EvalResult, ctx: UiContext) => {
+    const effective = isChild ? childMode : mode;
+    if (verdict.action === "ask") {
+      // FS4 child baseline: every decision that would prompt in the parent
+      // fail-closes with a surface-to-parent reason (children have no TUI).
+      if (isChild) return { block: true as const, reason: childAskReason(target, verdict.matchedRule) };
+      return askDecision(target, verdict.matchedRule, ctx);
+    }
+    if (verdict.action === "allow") return undefined;
+
+    // No rule matched — the mode baseline decides.
+    if (effective === "bypassPermissions") return undefined;
+    if (effective === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) return undefined;
+    if (isFreeTarget(target)) return undefined;
+    if (isChild) return { block: true as const, reason: childModeReason(target, childMode, childModeWarning) };
+    return askDecision(target, undefined, ctx);
   };
 
   pi.on("tool_call", async (event, ctx) => {
@@ -385,76 +536,31 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       watcher.clearDirty();
       await reloadState(cwd);
       cache.clear();
+      approvedLaunches.clear();
+      spawnedModes = {};
+      publishParentPolicy();
       watcher.sync(watchedConfigFiles(cwd));
       notifyWarnings(ctx);
       updateStatus(ctx);
     }
 
     const target = canonicalize(event.toolName, event.input, { cwd, home, registry });
+    const targets = spawnTargets(target, event.input);
+    const verdicts = targets.map((each) => evaluate(rules, each, evaluateOpts));
 
-    if (isChild) {
-      // FS4 child baseline: the inherited (or overridden) mode's baseline
-      // applies verbatim; every decision that would prompt in the parent
-      // fail-closes with a surface-to-parent reason (children have no TUI).
-      const verdict = evaluate(rules, target, evaluateOpts);
-      if (verdict.action === "deny") {
-        return { block: true as const, reason: verdict.safetyReason ?? denyReason(verdict) };
-      }
-      if (verdict.action === "ask") {
-        return { block: true as const, reason: childAskReason(target, verdict.matchedRule) };
-      }
-      if (verdict.action === "allow") {
-        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
-        return;
-      }
+    const denied = verdicts.find((verdict) => verdict.action === "deny");
+    if (denied) return { block: true as const, reason: denied.safetyReason ?? denyReason(denied) };
 
-      // No rule matched — the child mode's baseline decides. R3: every allow
-      // exit injects the child's effective mode so grandchildren inherit.
-      if (childMode === "bypassPermissions") {
-        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
-        return;
-      }
-      if (childMode === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) {
-        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
-        return;
-      }
-      if (isFreeTarget(target)) {
-        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
-        return;
-      }
-      return { block: true as const, reason: childModeReason(target, childMode, childModeWarning) };
-    }
+    const refused = checkSpawn(event.toolName, event.input, targets, cwd, ctx);
+    if (refused) return { block: true as const, reason: refused };
 
-    const verdict = evaluate(rules, target, evaluateOpts);
-
-    if (verdict.action === "deny") {
-      return { block: true as const, reason: verdict.safetyReason ?? denyReason(verdict) };
+    const approved = takeApproval(event.toolName, event.input);
+    for (const [index, each] of targets.entries()) {
+      if (approved && each.family === "agent") continue;
+      const blocked = await settle(each, verdicts[index]!, ctx);
+      if (blocked) return blocked;
     }
-    if (verdict.action === "ask") {
-      const asked = await askDecision(target, verdict.matchedRule, ctx);
-      if (!asked) allowAgentSpawn(event.input, target, cwd, ctx);
-      return asked;
-    }
-    if (verdict.action === "allow") {
-      allowAgentSpawn(event.input, target, cwd, ctx);
-      return;
-    }
-
-    // No rule matched — the mode baseline decides.
-    if (mode === "bypassPermissions") {
-      allowAgentSpawn(event.input, target, cwd, ctx);
-      return;
-    }
-    if (mode === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) {
-      allowAgentSpawn(event.input, target, cwd, ctx);
-      return;
-    }
-    if (isFreeTarget(target)) {
-      allowAgentSpawn(event.input, target, cwd, ctx);
-      return;
-    }
-    const asked = await askDecision(target, undefined, ctx);
-    if (!asked) allowAgentSpawn(event.input, target, cwd, ctx);
-    return asked;
+    allowAgentSpawn(event.input, target, cwd, ctx);
+    return undefined;
   });
 }
