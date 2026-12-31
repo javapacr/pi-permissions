@@ -102,6 +102,20 @@ test("#24 a protected entry spelled through the data volume guards the normal pa
   });
 });
 
+test("#24 /.vol, /.nofollow and /.resolve block for an unprotected file too, also through an absolute link", onMac, async () => {
+  await withHarness({}, async (h) => {
+    const cwd = realpathSync.native(h.cwd);
+    writeFileSync(join(cwd, "notes.txt"), "hi");
+    symlinkSync(join(cwd, "notes.txt"), join(cwd, "link"));
+    const { dev, ino } = statSync(cwd);
+    const viaInode = `/.vol/${dev}/${ino}/link`;
+    assert.equal(readFileSync(viaInode, "utf8"), "hi", "fixture");
+    for (const path of [viaInode, `/.nofollow${cwd}/notes.txt`, `/.resolve/1${cwd}/notes.txt`]) {
+      for (const tool of PATH_TOOLS) await assertBlocked(h, tool, path, /macOS alias path/);
+    }
+  });
+});
+
 test("#24 a search above an entry only the data volume has blocks when the entry exists", onMac, async () => {
   await withHarness({}, async (h) => {
     h.write(".pi/permissions.json", JSON.stringify({ protectedPaths: [`${DATA}/definitely-missing-piperm`] }));

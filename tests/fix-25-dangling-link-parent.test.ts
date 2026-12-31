@@ -102,9 +102,10 @@ test("#25 link loops and long link chains end quickly", () => {
     symlinkSync("b", join(root, "a"));
     symlinkSync("a", join(root, "b"));
     symlinkSync(`${"x/../".repeat(180)}self`, join(root, "self"));
+    for (let i = 0; i < 15; i++) symlinkSync(`${"x/".repeat(190)}${"../".repeat(190)}deep${i + 1}`, join(root, `deep${i}`));
     const start = performance.now();
-    for (const name of ["a", "a/x", "self"]) assert.ok(realpathLenient(join(root, name)).startsWith("/"), name);
-    assert.ok(performance.now() - start < 1000, "bounded walk");
+    for (const name of ["a", "a/x", "self", "deep0"]) assert.ok(realpathLenient(join(root, name)).startsWith("/"), name);
+    assert.ok(performance.now() - start < 1500, "bounded walk");
   });
 });
 

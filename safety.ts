@@ -115,6 +115,11 @@ export function makeSafetyFloor(
         ) {
           return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
         }
+        if (isTooDeepToResolve(targetPath)) {
+          return blocked(
+            `${target.tool.toLowerCase()} of ${readablePath(targetPath, opts.home)}, which leads to a path too long to check for protected files`,
+          );
+        }
         const realTarget = realpathLenient(targetPath);
         // #24: blocked whatever it names, because the path does not say which file that is.
         if (isMacAliasPath(targetPath) || isMacAliasPath(realTarget)) {
@@ -173,14 +178,24 @@ export function realpathLenient(p: string): string {
   try {
     return stripDataVolume(realpathSync.native(start));
   } catch {
-    return stripDataVolume(realpathOfNearestAncestor(followLinks(start)));
+    return stripDataVolume(realpathOfNearestAncestor(followLinks(start) ?? start));
   }
+}
+
+/** Does `p` lead somewhere whose own path is over the kernel's limit? A short path
+ * can, through links, and a link in there cannot be read to see where it goes.
+ * `realpathLenient` cannot answer for such a path, so callers must block it (#25). */
+export function isTooDeepToResolve(p: string): boolean {
+  const start = resolve(p);
+  if (start.length > 4096 || realpathOrUndefined(start) !== undefined) return false;
+  return followLinks(start) === undefined;
 }
 
 /** Resolves every symlink in the absolute path `p` the way the kernel does, one
  * segment at a time, so a link target and its `..` start from the link's real
- * folder (#25). Missing segments are kept. */
-function followLinks(p: string): string {
+ * folder (#25). Missing segments are kept. Undefined when the way there passes
+ * a path too long to look up. */
+function followLinks(p: string): string | undefined {
   let current = parse(p).root;
   const pending = p.slice(current.length).split(sep).reverse();
   let hops = 0;
@@ -192,7 +207,8 @@ function followLinks(p: string): string {
       continue;
     }
     const next = join(current, segment);
-    const link = readLinkOrUndefined(next);
+    const link = readLink(next);
+    if (link === TOO_LONG) return undefined;
     if (link === undefined || hops++ >= 40) {
       current = next;
       continue;
@@ -209,9 +225,18 @@ function followLinks(p: string): string {
  * others (`usr`) stay on the volume. realpath gets this wrong: it cuts text. */
 function parentOf(dir: string): string {
   // The on-disk spelling, because APFS folds letters the prefix check does not (`ſystem`).
-  const onDisk = realpathOfNearestAncestor(dir);
+  const onDisk = realpathOrUndefined(dir);
+  if (onDisk === undefined) return dirname(dir); // missing: the kernel opens nothing through it
   const normal = stripDataVolume(onDisk);
   return dirname(normal !== onDisk && isSameFile(statOrUndefined(normal), statOrUndefined(onDisk)) ? normal : onDisk);
+}
+
+function realpathOrUndefined(p: string): string | undefined {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return undefined;
+  }
 }
 
 function realpathOfNearestAncestor(p: string): string {
@@ -226,11 +251,14 @@ function realpathOfNearestAncestor(p: string): string {
   }
 }
 
-function readLinkOrUndefined(p: string): string | undefined {
+const TOO_LONG = Symbol("path over the kernel's limit");
+
+/** The target of the symlink `p`; undefined when it is not a symlink or is missing. */
+function readLink(p: string): string | typeof TOO_LONG | undefined {
   try {
     return lstatSync(p).isSymbolicLink() ? readlinkSync(p) : undefined;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENAMETOOLONG" ? TOO_LONG : undefined;
   }
 }
 
