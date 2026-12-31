@@ -9,7 +9,7 @@
  * canonicalization.
  */
 
-import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { normalizePiPath } from "./pi-paths.ts";
@@ -106,17 +106,27 @@ export function makeSafetyFloor(
     }
 
     if (target.family === "path" && target.path !== undefined) {
-      const targetPath = target.path;
-      if (
-        selfProtected !== undefined &&
-        (target.tool === "Edit" || target.tool === "Write") &&
-        selfProtected(targetPath)
-      ) {
-        return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
+      // #18: pi may open any of these spellings, so each one is checked.
+      for (const targetPath of target.pathCandidates ?? [target.path]) {
+        if (
+          selfProtected !== undefined &&
+          (target.tool === "Edit" || target.tool === "Write") &&
+          selfProtected(targetPath)
+        ) {
+          return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
+        }
+        const realTarget = realpathLenient(targetPath);
+        const hit = opts.protectedPaths.find((p) => isUnderProtected(targetPath, realTarget, p, foldCache));
+        if (hit) return blocked(`${target.tool.toLowerCase()} of protected path ${readablePath(hit, opts.home)}`);
+        // #18: grep and find walk hidden files below their folder; ls shows one level of names and stays free.
+        if (target.piTool !== "grep" && target.piTool !== "find") continue;
+        const inside = opts.protectedPaths.find((p) => containsProtected(realTarget, p, foldCache));
+        if (inside) {
+          return blocked(
+            `${target.piTool} of ${readablePath(targetPath, opts.home)}, which contains protected path ${readablePath(inside, opts.home)} — search a folder that does not contain it`,
+          );
+        }
       }
-      const realTarget = realpathLenient(targetPath);
-      const hit = opts.protectedPaths.find((p) => isUnderProtected(targetPath, realTarget, p, foldCache));
-      if (hit) return blocked(`${target.tool.toLowerCase()} of protected path ${readablePath(hit, opts.home)}`);
     }
 
     return undefined;
@@ -201,9 +211,9 @@ export function isCaseInsensitiveFs(p: string): boolean {
 const foldName = (p: string): string => p.normalize("NFKD").toUpperCase().toLowerCase();
 
 /** Is `target` the protected `entry` or beneath it (#16)? Lexical match, or
- * realpath match (`realTarget` is computed once per floor call), folded when
- * the entry's filesystem folds case. The entry is resolved per call so
- * re-pointed symlinks are honoured; only the fold decision is memoized. */
+ * realpath match (`realTarget` is computed once per checked path). The entry is
+ * resolved per call so re-pointed symlinks are honoured; only the fold decision
+ * is memoized. */
 function isUnderProtected(
   target: string,
   realTarget: string,
@@ -212,15 +222,31 @@ function isUnderProtected(
 ): boolean {
   if (target === entry || target.startsWith(entry + "/")) return true;
   const realEntry = realpathLenient(entry);
+  return isWithin(realEntry, realTarget, foldsCase(realEntry, foldCache));
+}
+
+/** Does the folder `realTarget` hold the protected `entry` (#18)? Only an entry
+ * that exists counts: an absent one has nothing to leak. Real paths suffice,
+ * because grep and find do not follow symlinks below their folder. */
+function containsProtected(realTarget: string, entry: string, foldCache: Map<string, boolean>): boolean {
+  const realEntry = realpathLenient(entry);
+  return isWithin(realTarget, realEntry, foldsCase(realEntry, foldCache)) && existsSync(realEntry);
+}
+
+/** Is `child` equal to `parent` or beneath it, folded when the filesystem folds case? */
+function isWithin(parent: string, child: string, fold: boolean): boolean {
+  const p = fold ? foldName(parent) : parent;
+  const c = fold ? foldName(child) : child;
+  return c === p || c.startsWith(p.endsWith("/") ? p : p + "/");
+}
+
+function foldsCase(realEntry: string, foldCache: Map<string, boolean>): boolean {
   let fold = foldCache.get(realEntry);
   if (fold === undefined) {
     fold = isCaseInsensitiveFs(realEntry);
     foldCache.set(realEntry, fold);
   }
-  const norm = (p: string) => (fold ? foldName(p) : p);
-  const t = norm(realTarget);
-  const e = norm(realEntry);
-  return t === e || t.startsWith(e.endsWith("/") ? e : e + "/");
+  return fold;
 }
 
 /** Matcher for "this path is the self-protected file" (#11): by realpath,
