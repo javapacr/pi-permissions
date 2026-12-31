@@ -82,16 +82,22 @@ function configAgentMode(children: Record<string, unknown> | undefined, agentNam
   return validModeOrUndefined((map as Record<string, unknown>)[agentName]);
 }
 
-/** Minimal frontmatter block parse → Record of top-level scalar keys. */
+/**
+ * Minimal frontmatter block parse → Record of top-level scalar keys.
+ * CRLF files parse like LF ones. A trailing ` # comment` is dropped from
+ * permissionMode only: pi-subagents keeps it in names and aliases, and those
+ * must match the names it spawns.
+ */
 function parseFrontmatter(content: string): Record<string, string> {
   if (!content.startsWith("---")) return {};
   const end = content.indexOf("\n---", 3);
   const block = end === -1 ? content.slice(3) : content.slice(3, end);
   const fields: Record<string, string> = {};
-  for (const line of block.split("\n")) {
+  for (const line of block.split(/\r?\n/)) {
     const match = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (match) {
-      const value = match[2]!.trim();
+      const raw = match[2]!.trim();
+      const value = match[1] === "permissionMode" ? raw.replace(/\s+#.*$/, "") : raw;
       // YAML-quoted scalars ("x" / 'x') — strip one matching layer.
       const quoted = value.match(/^(["'])([\s\S]*)\1$/);
       fields[match[1]!] = quoted ? quoted[2]!.trim() : value;

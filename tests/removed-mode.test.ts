@@ -55,6 +55,7 @@ test("old config: children.agentModes gives the agent default mode and warns", a
       assert.equal(await h.toolCall("subagent", input), undefined);
       assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode } });
     }
+    assert.equal(warnings(h).length, 1, "the spawn does not repeat the load warning");
   });
 });
 
@@ -116,6 +117,46 @@ test("old config: agent frontmatter permissionMode gives the agent default mode 
       assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } }, "not the parent's bypass");
     }
     assert.deepEqual(warnings(h), ["permissionMode of agent worker: production-support mode was removed — treated as default"]);
+  });
+});
+
+test("agent frontmatter: CRLF files and trailing comments keep their permissionMode, name and aliases", async () => {
+  const warning = "permissionMode of agent worker: production-support mode was removed — treated as default";
+  const lf = (mode: string) => `---\nname: worker\naliases: helper, hand\npermissionMode: ${mode}\ndescription: x\n---\n\nBody.\n`;
+  const crlf = (mode: string) => lf(mode).replaceAll("\n", "\r\n");
+  const cases: [string, string, string, string[]][] = [
+    // [file, content, agent spawned, warnings]
+    ["worker.md", crlf(OLD), "worker", [warning]],
+    ["worker.md", crlf("default"), "worker", []],
+    ["other.md", crlf("default"), "worker", []],
+    ["other.md", crlf("default"), "hand", []],
+    ["worker.md", lf(`${OLD} # old`), "worker", [warning]],
+    ["worker.md", lf(`"${OLD}" # old`), "worker", [warning]],
+    ["worker.md", crlf(`${OLD}\t# old`), "worker", [warning]],
+    ["worker.md", lf("default # prompts"), "worker", []],
+  ];
+  for (const [file, content, agent, expected] of cases) {
+    const label = JSON.stringify([file, content, agent]);
+    await withHarness({}, async (h) => {
+      h.write(`.pi/agents/${file}`, content);
+      await h.sessionStart();
+      const input: Record<string, unknown> = { agent, task: "x" };
+      assert.equal(await h.toolCall("subagent", input), undefined);
+      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } }, label);
+      assert.deepEqual(warnings(h), expected, label);
+    });
+  }
+});
+
+test("agent frontmatter: a # in a name stays part of it, as in pi-subagents", async () => {
+  await withHarness({}, async (h) => {
+    h.writeAgentDef("other.md", { name: "worker # 2", permissionMode: "default" });
+    await h.sessionStart();
+    for (const [agent, mode] of [["worker # 2", "default"], ["worker", "bypassPermissions"]] as const) {
+      const input: Record<string, unknown> = { agent, task: "x" };
+      assert.equal(await h.toolCall("subagent", input), undefined);
+      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode } }, agent);
+    }
   });
 });
 

@@ -155,7 +155,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const notifyWarnings = (ctx: UiContext) => {
     for (const issue of lastLoaded?.issues ?? []) {
       if (!issue.warn) continue;
-      warnOnce(`${issue.spec}: ${issue.message} (${issue.file ?? "unknown file"})`, ctx);
+      const text = `${issue.spec}: ${issue.message}`;
+      warnOnce(`${text} (${issue.file ?? "unknown file"})`, ctx);
+      warned.add(text); // a spawn reports the same entry without its file
     }
   };
 
