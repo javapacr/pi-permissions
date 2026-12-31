@@ -68,3 +68,15 @@ test("#25 ordinary, missing and looping paths are not too deep", async () => {
     assert.equal(await h.toolCall("ls", { path: "a" }), undefined);
   });
 });
+
+test("#25 a plain file stays free when only another spelling of its path is over the limit", async () => {
+  await withHarness({}, async (h) => {
+    let dir = realpathSync.native(h.cwd);
+    while (Buffer.byteLength(dir) < 480) dir = join(dir, "\uD55C\uAE00\uD3F4\uB354".repeat(4)); // Hangul: about 2.5 times longer in NFD
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "notes.txt");
+    writeFileSync(file, "hi");
+    assert.ok(Buffer.byteLength(file.normalize("NFD")) > 1024, "fixture");
+    for (const tool of ["read", "grep", "ls"]) assert.equal(await h.toolCall(tool, { pattern: "x", path: file }), undefined, tool);
+  });
+});

@@ -149,8 +149,9 @@ export function makeSafetyFloor(
 const DATA_VOLUME = "/System/Volumes/Data";
 
 /** The normal path of an absolute path spelled through the macOS data volume:
- * `/System/Volumes/Data/Users/me` → `/Users/me`, in any spelling APFS folds to that name (#24). Any other
- * path is returned as it is. Apply it to a realpath: a symlink can lead there. */
+ * `/System/Volumes/Data/Users/me` → `/Users/me`, in any spelling APFS folds to
+ * that name (#24). Any other path is returned as it is. Apply it to a realpath:
+ * a symlink can lead there. */
 export function stripDataVolume(p: string): string {
   const segments = p.split("/");
   const onVolume = DATA_VOLUME.split("/").every((name, i) => segments[i] !== undefined && foldName(segments[i]) === foldName(name));
@@ -188,6 +189,8 @@ export function realpathLenient(p: string): string {
 export function isTooDeepToResolve(p: string): boolean {
   const start = resolve(p);
   if (start.length > 4096 || realpathOrUndefined(start) !== undefined) return false;
+  // Refused as given: nothing opens through it, so it is not a way in.
+  if (readLink(start) === TOO_LONG) return false;
   return followLinks(start).tooDeep;
 }
 
