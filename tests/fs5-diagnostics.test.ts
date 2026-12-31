@@ -25,7 +25,7 @@ import {
   rulesStatusText,
 } from "../diagnostics.ts";
 import type { DiagnosticsState } from "../diagnostics.ts";
-import type { ParsedRule, RuleIssue } from "../types.ts";
+import type { ParsedRule } from "../types.ts";
 import { withHarness } from "./harness.ts";
 
 const rule = (action: ParsedRule["action"], spec: string, sources: string[], tool = "Bash", family: ParsedRule["family"] = "bash"): ParsedRule => ({
