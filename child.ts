@@ -89,11 +89,12 @@ function configAgentMode(children: Record<string, unknown> | undefined, agentNam
  * must match the names it spawns.
  */
 function parseFrontmatter(content: string): Record<string, string> {
-  if (!content.startsWith("---")) return {};
-  const end = content.indexOf("\n---", 3);
-  const block = end === -1 ? content.slice(3) : content.slice(3, end);
+  const text = content.replace(/\r\n/g, "\n");
+  if (!text.startsWith("---")) return {};
+  const end = text.indexOf("\n---", 3);
+  const block = end === -1 ? text.slice(3) : text.slice(3, end);
   const fields: Record<string, string> = {};
-  for (const line of block.split(/\r?\n/)) {
+  for (const line of block.split("\n")) {
     const match = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (match) {
       const raw = match[2]!.trim();
