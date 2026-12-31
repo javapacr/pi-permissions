@@ -126,6 +126,8 @@ The `production-support` mode was removed. Old configs keep loading, each with a
 - `defaultMode`, `--permission-mode`, a `children.agentModes` entry, an agent's frontmatter `permissionMode` or a mode inherited from an older parent session naming it is treated as `default`; the usual precedence still applies, so another scope or `--dangerously-skip-permissions` can win. A child cannot prompt, so what `default` would ask about is blocked there; the block reason carries the warning.
 - A `productionSupport` key is ignored.
 
+Per-agent modes, old or current, are resolved for single-agent `subagent` calls only; `tasks`, `chain` and `subagent_workflow` spawns skip them, so an old per-agent value there neither applies nor warns at spawn.
+
 ## Bundled defaults
 
 The package ships `defaults/permissions.json`, loaded as the lowest scope, `pi-defaults` (shown as `pi-defaults (bundled)` in `/permissions`). It holds the seed ask rules and the safety-floor lists (see Safety floor), so a fresh install asks before `gh pr merge *`, `gh release *` and `rm -rf *` even in bypass mode. An allow rule in any pi file does not silence them (ask beats allow).

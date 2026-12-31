@@ -238,7 +238,7 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 	return Object.keys(keys).length > 0 ? keys : {};
 }
 
-/** Old configs (#21): the removed mode becomes the fallback mode, its key is ignored; each use warns. */
+/** Old configs (#21): defaultMode becomes the fallback mode, the mode's key is ignored; each use warns. */
 function replaceRemovedConfig(root: Record<string, unknown>, keys: PiConfigKeys, file: string): RuleIssue[] {
 	const issues: RuleIssue[] = [];
 	const warn = (spec: string, message: string) => issues.push({ spec, action: "allow", file, message, warn: true });
@@ -249,13 +249,10 @@ function replaceRemovedConfig(root: Record<string, unknown>, keys: PiConfigKeys,
 	}
 	const agentModes = keys.children?.agentModes;
 	if (agentModes && typeof agentModes === "object" && !Array.isArray(agentModes)) {
-		const modes = { ...(agentModes as Record<string, unknown>) };
-		for (const [agent, mode] of Object.entries(modes)) {
-			if (mode !== REMOVED_MODE) continue;
-			modes[agent] = REMOVED_MODE_FALLBACK;
-			warn(`children.agentModes.${agent}`, REMOVED_MODE_MESSAGE);
+		// Warned here, replaced by resolveChildMode when the entry decides a spawn's mode.
+		for (const [agent, mode] of Object.entries(agentModes)) {
+			if (mode === REMOVED_MODE) warn(`children.agentModes.${agent}`, REMOVED_MODE_MESSAGE);
 		}
-		keys.children = { ...keys.children, agentModes: modes };
 	}
 	if (root.productionSupport !== undefined) {
 		warn("productionSupport", `key ignored — ${REMOVED_MODE} mode was removed`);

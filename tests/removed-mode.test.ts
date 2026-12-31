@@ -7,7 +7,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BINDINGS_NAMESPACE, resolveChildMode } from "../child.ts";
-import { loadRules } from "../loader.ts";
 import { withHarness, type Harness } from "./harness.ts";
 
 const OLD = "production-support";
@@ -161,10 +160,27 @@ test("old config: a later scope and --dangerously-skip-permissions still win ove
   }
 });
 
-test("old config: replacing an agentModes entry keeps the other children keys", async () => {
-  await withHarness({}, async (h) => {
-    h.write(".pi/permissions.json", JSON.stringify({ children: { policy: "inherit", agentModes: { worker: OLD } } }));
-    const loaded = await loadRules({ cwd: h.cwd });
-    assert.deepEqual(loaded.keys.children, { policy: "inherit", agentModes: { worker: "default" } });
+test("old config: a block reason does not blame an agentModes entry a later scope overrode", async () => {
+  await withHarness({
+    child: true,
+    env: {
+      PI_SUBAGENT_CHILD_AGENT: "worker",
+      PI_SUBAGENT_EXTENSION_BINDINGS: JSON.stringify({ [BINDINGS_NAMESPACE]: { mode: "default" } }),
+    },
+    userConfig: { children: { agentModes: { worker: OLD } } },
+    projectConfig: { children: { agentModes: { oracle: "acceptEdits" } } },
+  }, async (h) => {
+    await h.sessionStart();
+    const verdict = await h.toolCall("bash", curl);
+    assert.equal(verdict?.block, true);
+    assert.doesNotMatch(verdict!.reason, /Note:/);
+  });
+});
+
+test("ordinary config issues are counted but raise no warning notification", async () => {
+  await withHarness({ projectConfig: { permissions: { allow: ["Write(/x)"] } } }, async (h) => {
+    await h.sessionStart();
+    assert.match(h.statuses.find((s) => s.key === "permissions-rules")!.text!, /⚠1$/);
+    assert.deepEqual(warnings(h), []);
   });
 });
