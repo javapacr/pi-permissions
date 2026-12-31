@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BINDINGS_NAMESPACE, resolveChildMode } from "../child.ts";
+import { renderChildrenSection, type DiagnosticsState } from "../diagnostics.ts";
 import { withHarness, type Harness } from "./harness.ts";
 
 const OLD = "production-support";
@@ -71,6 +72,13 @@ test("old config: children.agentModes resolves to default inside the child too",
     assert.equal(verdict?.block, true);
     assert.match(verdict!.reason, /Default mode .*Note: children\.agentModes\.worker: production-support mode was removed — treated as default\./);
   });
+});
+
+test("old config: diagnostics shows the mode an old children.agentModes entry runs", () => {
+  const state = { mode: "default", childrenKeys: { agentModes: { worker: OLD, oracle: "acceptEdits" } } };
+  const lines = renderChildrenSection(state as unknown as DiagnosticsState);
+  assert.ok(lines.includes("  worker: default (was production-support)"));
+  assert.ok(lines.includes("  oracle: acceptEdits"));
 });
 
 test("old config: productionSupport key is ignored and warns", async () => {
