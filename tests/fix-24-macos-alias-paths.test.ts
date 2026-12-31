@@ -6,7 +6,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isMacAliasPath, realpathLenient, stripDataVolume } from "../safety.ts";
 import { withHarness, type Harness } from "./harness.ts";
@@ -62,6 +62,13 @@ test("#24 a new file under a protected folder blocks through every alias", async
   });
 });
 
+test("#24 a new file spelled with a letter APFS folds to the data volume's name blocks", onMac, async () => {
+  await withHarness({}, async (h) => {
+    const created = join(plantSecret(h), "..", "new_key");
+    await assertBlocked(h, "write", `/\u017Fystem/Volumes/Data${created}`, /of protected path/);
+  });
+});
+
 test("#24 a symlink into an alias path blocks, existing target or not", onMac, async () => {
   await withHarness({}, async (h) => {
     const file = plantSecret(h);
@@ -92,6 +99,19 @@ test("#24 a protected entry spelled through the data volume guards the normal pa
     h.write(".pi/permissions.json", JSON.stringify({ protectedPaths: [DATA + file] }));
     for (const path of ["secrets.txt", file, DATA + file]) await assertBlocked(h, "read", path);
     await assertBlocked(h, "grep", ".", /contains protected path/);
+  });
+});
+
+test("#24 a search above an entry only the data volume has blocks when the entry exists", onMac, async () => {
+  await withHarness({}, async (h) => {
+    h.write(".pi/permissions.json", JSON.stringify({ protectedPaths: [`${DATA}/definitely-missing-piperm`] }));
+    for (const path of [DATA, "/System"]) assert.equal(await call(h, "grep", path), undefined, `absent entry: ${path}`);
+  });
+  await withHarness({}, async (h) => {
+    const entry = `${DATA}/.fseventsd`; // on every volume, and not shown at `/`
+    assert.ok(existsSync(entry) && !existsSync("/.fseventsd"), "fixture");
+    h.write(".pi/permissions.json", JSON.stringify({ protectedPaths: [entry] }));
+    for (const path of [DATA, "/System"]) await assertBlocked(h, "grep", path, /contains protected path/);
   });
 });
 

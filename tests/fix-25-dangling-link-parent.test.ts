@@ -83,6 +83,20 @@ test("#25 a protected entry that is such a link guards its real target", () => {
   });
 });
 
+test("#25 the self-protected file blocks when it is reached through such a link", () => {
+  withRoot((root) => {
+    for (const dir of ["real", "far/x/dir", "cwd"]) mkdirSync(join(root, dir), { recursive: true });
+    symlinkSync("../far/x/dir", join(root, "cwd", "folder"));
+    symlinkSync("../../../real/defaults.json", join(root, "far", "x", "dir", "link"));
+    const floor = makeSafetyFloor({
+      home: root, protectedPaths: [], blockPatterns: [], criticalDeletePaths: [], cwd: root,
+      selfProtectedFile: join(root, "real", "defaults.json"),
+    });
+    const path = join(root, "cwd", "folder", "link");
+    assert.match(String(floor({ spec: "", family: "path", tool: "Write", piTool: "write", path })?.reason), /bundled defaults file/);
+  });
+});
+
 test("#25 link loops and long link chains end quickly", () => {
   withRoot((root) => {
     symlinkSync("b", join(root, "a"));
@@ -97,7 +111,8 @@ test("#25 link loops and long link chains end quickly", () => {
 test("#25 a dangling link up out of the data volume lands where the kernel puts it", { skip: process.platform !== "darwin" && "macOS only" }, () => {
   withRoot((root) => {
     // Users is also shown at `/`, so its parent is `/`; usr exists only on the volume, so its parent is the volume.
-    const ups = ["/System/Volumes/Data/Users/../..", "/System/Volumes/Data/usr/..", "/System/Volumes/Data/usr/../../Data", "/System/Volumes/Data/usr/local/../..", "/System/Volumes/Data/usr/local/../../.."];
+    const ups = ["/System/Volumes/Data/Users/../..", "/System/Volumes/Data/usr/..", "/System/Volumes/Data/usr/../../Data", "/System/Volumes/Data/usr/local/../..", "/System/Volumes/Data/usr/local/../../..",
+      "/\u017Fystem/Volumes/Data/Users/../System/Volumes/Data"];
     for (const [i, up] of ups.entries()) {
       const link = join(root, `up${i}`);
       symlinkSync(`${up}${root}/made`, link);

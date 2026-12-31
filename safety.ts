@@ -208,8 +208,10 @@ function followLinks(p: string): string {
  * `/` too (`Users`, `usr/local`), and the kernel then goes up on that side; the
  * others (`usr`) stay on the volume. realpath gets this wrong: it cuts text. */
 function parentOf(dir: string): string {
-  const normal = stripDataVolume(dir);
-  return dirname(normal !== dir && isSameFile(statOrUndefined(normal), statOrUndefined(dir)) ? normal : dir);
+  // The on-disk spelling, because APFS folds letters the prefix check does not (`ſystem`).
+  const onDisk = realpathOfNearestAncestor(dir);
+  const normal = stripDataVolume(onDisk);
+  return dirname(normal !== onDisk && isSameFile(statOrUndefined(normal), statOrUndefined(onDisk)) ? normal : onDisk);
 }
 
 function realpathOfNearestAncestor(p: string): string {
@@ -267,9 +269,10 @@ export function isCaseInsensitiveFs(p: string): boolean {
  * filesystems (#16). APFS folds with full Unicode case folding and ignores
  * NFC/NFD, so `.baſh_profile` (U+017F) and `.proﬁle` (U+FB01) name the same
  * file as `.bash_profile`/`.profile`, even when the name does not exist yet.
- * NFKD + upper + lower over-folds; that only errs toward blocking.
+ * NFKD + case mapping over-folds; that only errs toward blocking. Lowering
+ * first takes `ẞ` (U+1E9E) to `ß`, which then uppercases to `SS`.
  */
-const foldName = (p: string): string => p.normalize("NFKD").toUpperCase().toLowerCase();
+const foldName = (p: string): string => p.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase();
 
 /** Is `target` the protected `entry` or beneath it (#16)? Lexical match, or
  * realpath match (`realTarget` is computed once per checked path). The entry is
