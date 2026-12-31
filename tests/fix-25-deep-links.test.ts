@@ -46,6 +46,19 @@ test("#25 every path tool blocks a link that leads past the kernel's path limit"
   });
 });
 
+test("#25 grep and find above a protected folder that lies past the limit block", { skip: process.platform !== "darwin" && "macOS path limit" }, async () => {
+  await withHarness({}, async (h) => {
+    plant(h);
+    h.write(".pi/permissions.json", JSON.stringify({ protectedPaths: [join(h.cwd, "docs")] }));
+    for (const tool of ["grep", "find"]) {
+      for (const path of [".", "d".repeat(240), "half"]) {
+        const verdict = await h.toolCall(tool, { pattern: "x", path });
+        assert.match(String(verdict?.reason), /contains protected path/, `${tool} ${path}`);
+      }
+    }
+  });
+});
+
 test("#25 ordinary, missing and looping paths are not too deep", async () => {
   await withHarness({}, async (h) => {
     mkdirSync(join(h.cwd, "a"));

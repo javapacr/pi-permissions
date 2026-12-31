@@ -147,14 +147,14 @@ export function makeSafetyFloor(
 /** macOS mounts the writable volume here and shows its folders at `/` too, so
  * every user file has a second path that realpath keeps as it is (#24). */
 const DATA_VOLUME = "/System/Volumes/Data";
-const DATA_VOLUME_PREFIX = /^\/System\/Volumes\/Data(?=\/|$)/i;
 
 /** The normal path of an absolute path spelled through the macOS data volume:
- * `/System/Volumes/Data/Users/me` → `/Users/me`, in any case (#24). Any other
+ * `/System/Volumes/Data/Users/me` → `/Users/me`, in any spelling APFS folds to that name (#24). Any other
  * path is returned as it is. Apply it to a realpath: a symlink can lead there. */
 export function stripDataVolume(p: string): string {
-  const stripped = p.replace(DATA_VOLUME_PREFIX, "");
-  return stripped === p ? p : resolve("/", stripped);
+  const segments = p.split("/");
+  const onVolume = DATA_VOLUME.split("/").every((name, i) => segments[i] !== undefined && foldName(segments[i]) === foldName(name));
+  return onVolume ? resolve("/", ...segments.slice(4)) : p;
 }
 
 /** Is this absolute, normalized path in a macOS namespace that opens files by
@@ -178,27 +178,28 @@ export function realpathLenient(p: string): string {
   try {
     return stripDataVolume(realpathSync.native(start));
   } catch {
-    return stripDataVolume(realpathOfNearestAncestor(followLinks(start) ?? start));
+    return stripDataVolume(realpathOfNearestAncestor(followLinks(start).path));
   }
 }
 
 /** Does `p` lead somewhere whose own path is over the kernel's limit? A short path
  * can, through links, and a link in there cannot be read to see where it goes.
- * `realpathLenient` cannot answer for such a path, so callers must block it (#25). */
+ * `realpathLenient` can only guess for such a path, so callers must block it (#25). */
 export function isTooDeepToResolve(p: string): boolean {
   const start = resolve(p);
   if (start.length > 4096 || realpathOrUndefined(start) !== undefined) return false;
-  return followLinks(start) === undefined;
+  return followLinks(start).tooDeep;
 }
 
 /** Resolves every symlink in the absolute path `p` the way the kernel does, one
  * segment at a time, so a link target and its `..` start from the link's real
- * folder (#25). Missing segments are kept. Undefined when the way there passes
- * a path too long to look up. */
-function followLinks(p: string): string | undefined {
+ * folder (#25). Missing segments are kept. `tooDeep` when the way there passes a
+ * path too long to look up; its segments are then kept as if they were no links. */
+function followLinks(p: string): { path: string; tooDeep: boolean } {
   let current = parse(p).root;
   const pending = p.slice(current.length).split(sep).reverse();
   let hops = 0;
+  let tooDeep = false;
   while (pending.length > 0) {
     const segment = pending.pop()!;
     if (segment === "" || segment === ".") continue;
@@ -208,8 +209,8 @@ function followLinks(p: string): string | undefined {
     }
     const next = join(current, segment);
     const link = readLink(next);
-    if (link === TOO_LONG) return undefined;
-    if (link === undefined || hops++ >= 40) {
+    if (link === TOO_LONG) tooDeep = true;
+    if (link === undefined || link === TOO_LONG || hops++ >= 40) {
       current = next;
       continue;
     }
@@ -217,18 +218,15 @@ function followLinks(p: string): string | undefined {
     if (root !== "") current = root;
     pending.push(...link.slice(root.length).split(sep).reverse());
   }
-  return current;
+  return { path: current, tooDeep };
 }
 
 /** The folder `..` leads to from `dir`. macOS shows some data-volume folders at
  * `/` too (`Users`, `usr/local`), and the kernel then goes up on that side; the
  * others (`usr`) stay on the volume. realpath gets this wrong: it cuts text. */
 function parentOf(dir: string): string {
-  // The on-disk spelling, because APFS folds letters the prefix check does not (`ſystem`).
-  const onDisk = realpathOrUndefined(dir);
-  if (onDisk === undefined) return dirname(dir); // missing: the kernel opens nothing through it
-  const normal = stripDataVolume(onDisk);
-  return dirname(normal !== onDisk && isSameFile(statOrUndefined(normal), statOrUndefined(onDisk)) ? normal : onDisk);
+  const normal = stripDataVolume(dir);
+  return dirname(normal !== dir && isSameFile(statOrUndefined(normal), statOrUndefined(dir)) ? normal : dir);
 }
 
 function realpathOrUndefined(p: string): string | undefined {
