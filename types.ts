@@ -59,6 +59,8 @@ export type RuleIssue = {
 	/** Config file the spec came from (if known at parse time). */
 	file?: string;
 	message: string;
+	/** Also shown as a warning notification, not only counted. */
+	warn?: true;
 };
 
 /** Compiled gitignore-style path pattern (family "path"). */

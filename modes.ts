@@ -47,6 +47,11 @@ export const SHIFT_TAB_ORDER: PermissionMode[] = [
  "bypassPermissions",
 ];
 
+/** Removed mode (#21); old configs naming it get REMOVED_MODE_FALLBACK plus a warning. */
+export const REMOVED_MODE = "production-support";
+/** Prompting mode: falling back to DEFAULT_MODE (bypass) would loosen such a config. */
+export const REMOVED_MODE_FALLBACK: PermissionMode = "default";
+
 export function stringOrUndefined(value: unknown): string | undefined {
  return typeof value === "string" && value.length > 0 ? value : undefined;
 }

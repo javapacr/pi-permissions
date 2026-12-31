@@ -119,6 +119,13 @@ Pi scope files may additionally carry these root-level keys (merged per key in o
 }
 ```
 
+### Configs that still name production-support
+
+The `production-support` mode was removed. Old configs keep loading, each with a warning notification (config-file uses also count as a ⚠ issue):
+
+- `defaultMode`, `--permission-mode` or a `children.agentModes` entry naming it runs `default` mode instead.
+- A `productionSupport` key is ignored.
+
 ## Bundled defaults
 
 The package ships `defaults/permissions.json`, loaded as the lowest scope, `pi-defaults` (shown as `pi-defaults (bundled)` in `/permissions`). It holds the seed ask rules and the safety-floor lists (see Safety floor), so a fresh install asks before `gh pr merge *`, `gh release *` and `rm -rf *` even in bypass mode. An allow rule in any pi file does not silence them (ask beats allow).

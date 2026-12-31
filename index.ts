@@ -24,6 +24,8 @@ import { resolve } from "node:path";
 import type { CanonicalTarget, EvalResult, McpRegistry, ParsedRule } from "./types.ts";
 import {
   DEFAULT_MODE,
+  REMOVED_MODE,
+  REMOVED_MODE_FALLBACK,
   SHIFT_TAB_ORDER,
   BUILT_IN_MODES,
   getModeMeta,
@@ -141,6 +143,18 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     return loaded;
   };
 
+  /** Notify each `warn` issue once per session (hot-reloads re-read the same files). */
+  const warned = new Set<string>();
+  const notifyWarnings = (ctx: UiContext) => {
+    for (const issue of lastLoaded?.issues ?? []) {
+      if (!issue.warn) continue;
+      const text = `${issue.spec}: ${issue.message} (${issue.file ?? "unknown file"})`;
+      if (warned.has(text)) continue;
+      warned.add(text);
+      ctx.ui.notify(text, "warning");
+    }
+  };
+
   const updateStatus = (ctx: UiContext) => {
     // Rule counts first, mode second — the mode entry stays the LAST status
     // write (existing consumers assert on it; counts are a separate footer slot).
@@ -174,7 +188,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       } else {
         const flagMode = pi.getFlag("permission-mode");
         if (typeof flagMode === "string" && flagMode) {
-          if (isValidMode(flagMode)) {
+          if (flagMode === REMOVED_MODE) {
+            mode = REMOVED_MODE_FALLBACK;
+            modeOrigin = "flag";
+            ctx.ui.notify(`--permission-mode: ${REMOVED_MODE} mode was removed — using ${REMOVED_MODE_FALLBACK}`, "warning");
+          } else if (isValidMode(flagMode)) {
             mode = flagMode;
             modeOrigin = "flag";
           } else {
@@ -209,6 +227,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       // FS5: watch the three pi rule/config scopes + the MCP registry inputs;
       // changes mark the watcher dirty and apply from the next tool call.
       watcher.sync(watchedConfigFiles(cwd));
+      warned.clear();
+      notifyWarnings(ctx);
       updateStatus(ctx);
     }
   });
@@ -354,6 +374,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       await reloadState(cwd);
       cache.clear();
       watcher.sync(watchedConfigFiles(cwd));
+      notifyWarnings(ctx);
       updateStatus(ctx);
     }
 
