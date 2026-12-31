@@ -96,8 +96,13 @@ test("#25 link loops and long link chains end quickly", () => {
 
 test("#25 a dangling link up out of the data volume lands where the kernel puts it", { skip: process.platform !== "darwin" && "macOS only" }, () => {
   withRoot((root) => {
-    symlinkSync(`/System/Volumes/Data/Users/../..${root}/made`, join(root, "up"));
-    assert.ok(writeLands(join(root, "up"), join(root, "made")), "fixture");
-    assert.equal(realpathLenient(join(root, "up")), join(root, "made"));
+    // Users is also shown at `/`, so its parent is `/`; usr exists only on the volume, so its parent is the volume.
+    const ups = ["/System/Volumes/Data/Users/../..", "/System/Volumes/Data/usr/..", "/System/Volumes/Data/usr/../../Data", "/System/Volumes/Data/usr/local/../..", "/System/Volumes/Data/usr/local/../../.."];
+    for (const [i, up] of ups.entries()) {
+      const link = join(root, `up${i}`);
+      symlinkSync(`${up}${root}/made`, link);
+      assert.ok(writeLands(link, join(root, "made")), `fixture: ${up}`);
+      assert.equal(realpathLenient(link), join(root, "made"), up);
+    }
   });
 });

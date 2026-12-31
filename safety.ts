@@ -188,8 +188,7 @@ function followLinks(p: string): string {
     const segment = pending.pop()!;
     if (segment === "" || segment === ".") continue;
     if (segment === "..") {
-      // Above a data-volume folder comes `/`, not the volume's mount point.
-      current = dirname(current.length > DATA_VOLUME.length ? stripDataVolume(current) : current);
+      current = parentOf(current);
       continue;
     }
     const next = join(current, segment);
@@ -203,6 +202,14 @@ function followLinks(p: string): string {
     pending.push(...link.slice(root.length).split(sep).reverse());
   }
   return current;
+}
+
+/** The folder `..` leads to from `dir`. macOS shows some data-volume folders at
+ * `/` too (`Users`, `usr/local`), and the kernel then goes up on that side; the
+ * others (`usr`) stay on the volume. realpath gets this wrong: it cuts text. */
+function parentOf(dir: string): string {
+  const normal = stripDataVolume(dir);
+  return dirname(normal !== dir && isSameFile(statOrUndefined(normal), statOrUndefined(dir)) ? normal : dir);
 }
 
 function realpathOfNearestAncestor(p: string): string {
@@ -319,15 +326,20 @@ function selfProtectedMatcher(file: string): (targetPath: string) => boolean {
   return (targetPath) => {
     if (resolve(targetPath) === lexical) return true;
     if (norm(realpathLenient(targetPath)) === real) return true;
-    if (inode === undefined) return false;
-    const target = statOrUndefined(targetPath);
-    return target !== undefined && target.ino === inode.ino && target.dev === inode.dev;
+    return isSameFile(inode, statOrUndefined(targetPath));
   };
 }
 
-function statOrUndefined(p: string): { ino: number; dev: number } | undefined {
+type FileId = { ino: bigint; dev: bigint };
+
+function isSameFile(a: FileId | undefined, b: FileId | undefined): boolean {
+  return a !== undefined && b !== undefined && a.ino === b.ino && a.dev === b.dev;
+}
+
+function statOrUndefined(p: string): FileId | undefined {
   try {
-    return statSync(p);
+    // Bigint: system folders have inodes past 2^53, where different ones round to the same number.
+    return statSync(p, { bigint: true });
   } catch {
     return undefined;
   }

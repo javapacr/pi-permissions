@@ -250,7 +250,7 @@ What stays uncovered:
 
 - **Deny and ask path rules** compare the path as written. A rule for `~/notes/**` does not match `/System/Volumes/Data/Users/me/notes/…`. The other three forms never get that far, because the floor blocks them.
 - **Bash** is matched as text. A command that contains the protected path after an alias prefix is blocked (`cat /System/Volumes/Data/Users/me/.ssh/id_rsa`). One that does not contain it is not, such as `/.vol/<dev>/<inode>`.
-- **`protectedPaths` entries** must use the normal or the `/System/Volumes/Data` form. An entry written as `/.vol/…`, `/.nofollow/…` or `/.resolve/…` protects nothing under its normal path.
+- **`protectedPaths` entries** should use the normal path. The `/System/Volumes/Data` form guards path tools, but bash only where the command contains that exact text. An entry written as `/.vol/…`, `/.nofollow/…` or `/.resolve/…` does not guard the file's normal path.
 
 ### Dropping one floor entry
 
