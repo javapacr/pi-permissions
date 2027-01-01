@@ -23,8 +23,10 @@ import {
   hasGlob,
   inFolder,
   mask,
+  programIndex,
   readShell,
   unmask,
+  type Cwds,
   type ShellWord,
   type SimpleCommand,
 } from "./shell-words.ts";
@@ -713,7 +715,7 @@ function checkShellWords(
       critical ??= opts.criticalDeletePaths.map((p) => floorEntry(trimTrailingSlashes(expandHome(p, opts.home)), foldCache, entryRealpath));
       for (const at of cmd.cwds) {
         const hit = criticalTarget(inFolder(target, at), at, critical, realpath);
-        if (hit !== undefined) return `critical rm -rf — rm -rf ${hit} — recursive delete of a critical path`;
+        if (hit !== undefined) return `critical rm -rf — rm -rf ${hit} — recursive delete of a critical path${assumedFolder(", ", target, at, cmd.cwds, opts.home)}`;
       }
     }
     const text = cmd.words.map((w) => (w.redirect ? `${w.redirect[0]} ` : "") + unmask(w.text)).join(" ");
@@ -731,12 +733,18 @@ function checkShellWords(
         const key = `${at ?? ""}\0${role}\0${text}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const reason = wordReason(inFolder(text, at), role, at, entries, realpath, opts.home);
+        const reason = wordReason(inFolder(text, at), role, at, entries, realpath, opts.home, assumedFolder(" ", text, at, cmd.cwds, opts.home));
         if (reason !== undefined) return reason;
       }
     }
   }
   return undefined;
+}
+
+/** Names the folder `at` a word was resolved in, where the command may run in several. */
+function assumedFolder(before: string, word: string, at: string | undefined, cwds: Cwds, home: string): string {
+  if (cwds.length < 2 || at === undefined || word.startsWith("/")) return "";
+  return `${before}if the command runs in ${readablePath(unmask(at), home)}`;
 }
 
 /** Why `text` blocks when the command runs in `cwd`, if it does. */
@@ -747,6 +755,7 @@ function wordReason(
   entries: FloorEntry[],
   realpath: Realpath,
   home: string,
+  assumed: string,
 ): string | undefined {
   const hit = protectedWord(text, role, cwd, entries, realpath);
   const word = JSON.stringify(contextSnippet(unmask(text).replaceAll(DYNAMIC, "…"), 0, 100));
@@ -754,7 +763,7 @@ function wordReason(
   if (realpath.tooDeep !== undefined) {
     return `bash command uses ${readablePath(realpath.tooDeep, home)}, which leads to a path too long to check for protected files`;
   }
-  return hit && `bash command references protected path ${readablePath(hit, home)} (word ${word} resolves to it)`;
+  return hit && `bash command references protected path ${readablePath(hit, home)} (word ${word} resolves to it${assumed})`;
 }
 
 /** How a command uses a word: a path it may open; `text`, where a relative path
@@ -800,6 +809,7 @@ const MESSAGE = /^--(?:message|title|body|subject|notes)$/;
  * skip option could itself be a value (`fd . -e -E .ssh`). */
 const SHORT_SKIPS = new Map([
   ["fd", { skip: "-E", flags: /^(?:-[HIusiagLpl]+|--hidden|--no-ignore)$/ }],
+  ["eza", { skip: "-I", flags: /^(?:-[1lGxRTFXaAdDfrhioHbBSgnmuUOZM@]+|--(?:tree|all|long|git|icons|group-directories-first))$/ }],
   ["tree", { skip: "-I", flags: /^-[adfiCDFghlprstu]+$/ }],
   ["zip", { skip: "-x", flags: /^-[rqyj0-9]+$/ }],
 ]);
@@ -810,7 +820,7 @@ const COMPARES = /^(?:=|==|!=)$/;
 /** May the shell turn `text` into several words, or into an option? */
 const unknownWords = (text: string): boolean => text.includes(DYNAMIC) || hasGlob(text);
 
-/** Indexes of the words that `fd -E`, `tree -I` and `zip -x` skip. */
+/** Indexes of the words that `fd -E`, `eza -I`, `tree -I` and `zip -x` skip. */
 function skippedNames(words: ShellWord[], start: number, name: string): number[] {
   const known = SHORT_SKIPS.get(name);
   if (known === undefined) return [];
@@ -832,25 +842,6 @@ function skippedNames(words: ShellWord[], start: number, name: string): number[]
     } while (name === "zip");
   }
   return skipped;
-}
-
-/** Index of the command word, past the prefixes that run the rest unchanged:
- * `rtk`, `rtk proxy` and `mise exec --`. -1 when there is none. */
-function programIndex(words: ShellWord[]): number {
-  let at = commandIndex(words);
-  const word = (i: number): string | undefined => (words[i]?.redirect === undefined ? words[i]?.text : undefined);
-  for (;;) {
-    let next = at;
-    if (word(at) === "rtk" && word(at + 1) === "test") return at; // runs a test command
-    if (word(at) === "rtk") next = /^(?:proxy|bypass)$/.test(word(at + 1) ?? "") ? at + 2 : at + 1;
-    else if (word(at) === "mise" && /^(?:exec|x)$/.test(word(at + 1) ?? "")) {
-      next = at + 2;
-      while (/^\w[\w.:/-]*@[\w.:/-]*$/.test(word(next) ?? "")) next++; // `node@22`
-      next = word(next) === "--" ? next + 1 : at;
-    }
-    if (next === at || word(next) === undefined || word(next)!.startsWith("-")) return at;
-    at = next;
-  }
 }
 
 /** The role of each word of a command. A floor block cannot be overridden, so
@@ -885,7 +876,8 @@ function wordRoles(words: ShellWord[]): (i: number) => WordRole {
   }
 
   return (i) => {
-    const { text, redirect } = words[i]!;
+    const { text, redirect, regex } = words[i]!;
+    if (regex) return "text";
     if (redirect !== undefined) return redirect === "<<<" ? "text" : "path";
     if (i >= first && i < at && text.includes("@")) return "path"; // `mise exec node@22 --`
     if (i >= first && i <= at) return text.includes("/") ? "path" : "text";

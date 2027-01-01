@@ -571,3 +571,89 @@ test("#18: words under a macOS automount root are never looked up", { skip: proc
   assert.ok(looked.includes("/tmp"), "the spy sees lookups");
   assert.deepEqual(looked.filter((p) => /^(\/System\/Volumes\/Data)?\/(home|net|Network)\//i.test(p)), []);
 });
+
+// The second council's findings on PR #28.
+const MISE = 'eval "$(/opt/homebrew/bin/mise activate bash 2>/dev/null)" 2>/dev/null || true && ';
+const heredoc = (command: string, body: string) => `${command} <<'EOF'\n${body}\nEOF`;
+
+test("#18: a heredoc is shell code only where it feeds a shell (RC-ee59855c27dd)", () => {
+  const ifs = (line: string) => Array.from({ length: 40 }, (_, i) => line.replaceAll("N", `${i}`)).join("\n");
+  const files = [
+    heredoc("cat > src/a.ts", ifs("if (k === N) {\n  run(N);\n}")), heredoc("python3 -", ifs("if k == N:\n    run(N)")), heredoc("cat > a.py", ifs("if k == N:\n    run(N)")),
+    heredoc("cat > Dockerfile", "FROM node\nRUN rm -r /tmp\nRUN cat ../.netrc"), heredoc("git commit -F -", "Read ../.zshrc once"),
+    heredoc("cat > a.ts", ifs("if (k === N) {")) + "\nbash test.sh", heredoc("{ cat > a.ts; }", ifs("if (k === N) {")), heredoc("cat x - | tee a.ts", ifs("if (k === N) {")),
+  ];
+  for (const prefix of ["", MISE, "bash scripts/gen.sh && ", "trap 'rm -f /tmp/x1' EXIT; ", "npm run watch & ", "git add watch && ", "eval 'x=1'; ", "ls | sh x.sh; ", "{ bash x.sh; }; ", "f() { bash x.sh; }; "]) passes(files.map((c) => prefix + c));
+  passes([heredoc("cat > a.ts", ifs("if (k === N) {")).replace("\n", " && bash test.sh\n"), heredoc('cat > "$(sh name.sh)"', ifs("if (k === N) {"))]);
+  passes([`${MISE}${heredoc("git commit -F -", "Read .zshrc once")}`, heredoc("eval 'x=1'; cat > a", "cat .netrc")], floorFor(HOME, HOME));
+
+  const body = "cat ../.netrc";
+  const fed = [
+    "bash", "sudo bash -s", "bash x.sh", "cat | bash", "cat | tee x | sudo sh", "! bash", "time bash", "eval bash", 'eval "$X"', "exec bash", "exec", "cat > >(bash)", "tee >(bash)", "cat | tee >(sh)", "coproc bash",
+    "{ bash; }", "(bash)", "{ cat; } | bash", "(cat) | bash", "{ cat | bash; }", "{ x; (bash); }", "if true; then bash; fi", "while read -r l; do bash -c \"$l\"; done", "cat | while read -r l; do eval \"$l\"; done", "cat | (bash)", "cat | { x; bash; }",
+    "f() { bash; }; f", "f() { bash; }; cat | f", "function f { bash; }; f", "f() { bash; }; g() { f; }; g", "{ cat; } > >(bash)", "case x in x) bash;; esac",
+  ];
+  const forms = fed.flatMap((command) => [
+    heredoc(command, body), `${MISE}${heredoc(command, body)}`, heredoc(command, body).replaceAll("'EOF'", "EOF"),
+  ]);
+  blocks(forms, PROTECTED);
+  blocks([
+    // The heredoc is given to the first command, not to the group.
+    ...["{ cat <<E; } | bash", "(cat <<E) | bash", "cat <<E | bash", "{ cat <<E | bash; }", "if x; then cat <<E; fi | sh", "{ cat <<E; } > >(bash)", "while x; do cat <<E; done | bash", "cat <<E 2>&1 |& bash", "cat <<E | echo `bash`", "cat <<E | echo $(bash)", "tee >(bash) <<E | cat", "f() { bash; }; cat <<E | f", "cat <<E | cat | sudo sh | cat"].map((c) => `${c}\n${body}\nE`),
+    // The body comes before the shell.
+    ...[`{ cat <<E; } | {\n${body}\nE\nbash; }`, `cat <<E |\n${body}\nE\nbash`, `{\ncat <<E\n${body}\nE\n} | bash`, `(\ncat <<E\n${body}\nE\n) | sudo bash`, `cat <<E | while read -r l\n${body}\nE\ndo bash -c "$l"; done`, `echo "$(cat <<E\n${body}\nE\n)" | bash`],
+    `cat <<A | cat - /dev/fd/3 3<<B | bash\nls\nA\n${body}\nB`, `cat <<A; bash <<B\nx\nA\n${body}\nB`, `{ cat <<A; cat <<B; } | bash\nls\nA\n${body}\nB`,
+    // No body before the `)`: bash 3.2 runs the lines after it. Nor a line end in the substitution.
+    `echo "$(cat <<E)"\n${body}\nE`, `cat <(cat <<E); cat <<F\n${body}\nE\nx\nF`, `cat <<E > "$(\n${body}\nE\n)"`, `f() { cat <<E; }; echo "$(cat <<F)"\n${body}\nE\nF`,
+  ].flatMap((c) => [c, MISE + c]), PROTECTED);
+  blocks(["bash", "cat | bash", "{ cat; } | bash"].map((c) => MISE + heredoc(c, 'rm -rf "$HOME"')), RM);
+  passes([`cat <<A; bash <<B\n${body}\nA\nls\nB`, `{ bash <<A; cat > x <<B; }\nls\nA\n${body}\nB`]);
+});
+
+test("#18: a non-breaking space can hide an exit (RC-e7957bba411c)", () => {
+  blocks(["\u00a0", "\f", "\v", "\u3000", "\u2028"].flatMap((space) => [
+    `if cd x; then\n  :\nelse${space}\n  exit 1\nfi\nrm -rf *`, `cd x || case 1 in *${space}) exit 1;; esac\nrm -rf *`, `cd x || case 1 in ${space}*) exit 1;; esac\nrm -rf *`,
+  ]), RM, atHome);
+});
+
+test("#18: only real uses of alias and enable make an exit untrusted (RC-96f25bc9ab58)", () => {
+  passes([
+    "mkdir -p build && cd build || exit 1\n../configure --enable-shared\nmake\ncd ..\ncat .npmrc", "mkdir -p build && cd build || exit 1\n../configure --enable-shared\nmake\ncd ..\nrm -rf ./*",
+    "corepack enable\ncd web || exit 1\nnpm ci\ncd ..\ngit add .npmrc", "git config alias.co checkout\ncd web || exit 1\ncd ..\ngit add .npmrc", "cd web || exit 1\nnode build.js --alias x\ncd ..\ncat .npmrc",
+    heredoc("cat > vite.config.ts", "export default { resolve: { alias: { a: 'b' } } }") + "\ncd web || exit 1\ncd ..\ncat .npmrc", "cd web || exit 1\nunalias ls\ncd ..\ncat .npmrc",
+  ]);
+  blocks(["enable -n exit", '"enable" -n exit', "builtin enable -n exit", "enable -n $X", "alias exit=true", "alias r='exit() { :; }'\nr", "command alias exit=:", "x=alias; $x exit=true", "BASH_ALIASES[exit]=true"].map((c) => `${c}\ncd nope || exit 1\nrm -rf *`), RM, atHome);
+});
+
+test("#18: the regex of =~ is text (RC-6a3cc03c97d9)", () => {
+  passes([
+    'while read -r l; do [[ $l =~ ^([a-z]+):(.*)$ ]] && echo "${BASH_REMATCH[2]}"; done < f', "[[ $v =~ ^v?([0-9]+)\\.([0-9]+)(.*)$ ]]", "[[ $d =~ ^(.ssh|.aws)$ ]]", "[[ $d =~ (a|.ssh .aws) && -n $d ]]", "if [[ $f =~ .netrc ]]; then echo no; fi", "[[ $f =~ .*|.netrc || $f == x ]]", "[[ ! $f =~ (.*) ]]",
+  ], atHome);
+  blocks([
+    "[[ $l =~ ^(.*)$ && -f .netrc ]]", "[[ $l =~ x || -f .netrc ]]", "[[ $l =~ (a|b)&&-f .netrc ]]", '[[ $l =~ "(" && -f .netrc ]]', "[[ $l =~ \\( && -f .netrc ]]", "[[ $l =~ $(cat .netrc) ]]", "[[ $l =~ (a$(cat .netrc)) ]]", "[[ $l =~ (.*) ]] && cat .netrc", "[[ $l =~ (.*) ]] < .netrc", "[[ -f .netrc && $l =~ x ]]", '[[ -f "=~" && -f .netrc ]]',
+  ], PROTECTED, atHome);
+});
+
+test("#18: an eval that stops is trusted unless it has a redirect (RC-76bfd3203557)", () => {
+  passes(["eval 'cd build || exit 1'; rm -rf *", "eval 'cd build || exit 1'\nrm -rf *"], atHome);
+  passes(["eval 'cd app || exit 1'; make; cd ..; cat .npmrc"]);
+  blocks(["eval 'cd build || exit 1' >log; rm -rf *", "echo eval 'cd nope || exit 1'; rm -rf *", "f() { cd nope || eval 'return 1'; rm -rf *; }; f", "X=1 eval 'cd build || exit 1'; rm -rf *", "sudo eval 'cd build || exit 1'; rm -rf *"], RM, atHome);
+});
+
+test("#18: eza -I takes a name to skip (RC-d3d525c20f5b)", () => {
+  passes(["eza -T -I .ssh", "eza -la -I .ssh", "eza -I .ssh", "eza --tree -I .ssh src", "eza -I '.ssh|.aws' -a"], atHome);
+  blocks(["eza -I x .ssh", "eza -L -I .ssh", "eza -s -I .ssh", "eza --sort -I .ssh", "eza -lI x .ssh", "eza -- -I .ssh", "eza -I $X .ssh"], PROTECTED, atHome);
+});
+
+test("#18: git clone and mkdir are assumed to work behind rtk and mise exec too (RC-b8a3f4c039d2)", () => {
+  passes(["rtk git clone u ~/app && cd ~/app\nrm -rf *", "rtk git clone u app && cd app\ncat .npmrc", "mise exec -- git clone u app && cd app\ncat .npmrc", "rtk mkdir -p app && cd app\nrm -rf *"], atHome);
+  blocks(["rtk git status && cd app\nrm -rf *", "rtk test git clone u app && cd app\nrm -rf *"], RM, atHome);
+});
+
+test("#18: a block names the folder it assumed (RC-a78ca6afc944)", () => {
+  blocks(["cd ~/app || exit $?\ncat .npmrc"], /protected path ~\/\.npmrc \(word "\.npmrc" resolves to it if the command runs in ~\)/, atHome);
+  blocks(["cd ~/app || exit $?\nrm -rf *"], /recursive delete of a critical path, if the command runs in ~\./, atHome);
+  blocks(["cd app || exit $?; cd ..\ncat $PWD/.npmrc"], /if the command runs in ~\)/);
+  blocks(["cat .npmrc", "cd ~/app || exit $?\ncat ~/'.npmrc'"], /resolves to it\)/, atHome); // one folder, or any
+  blocks(["rm -rf *", "cd app || true; rm -r '/etc'"], /critical path\./, atHome);
+});

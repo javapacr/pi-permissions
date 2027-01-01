@@ -27,6 +27,8 @@ export type ShellWord = {
   text: string;
   /** The redirect operator this word is the target of. */
   redirect?: "<" | ">" | "<<<";
+  /** Part of the regex after `=~`. */
+  regex?: true;
 };
 
 export type SimpleCommand = {
@@ -68,8 +70,9 @@ const SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "csh", "tcsh"
 /** Commands that leave a shell, function or loop, and the numbers they surely take. */
 const JUMPS = new Map([["exit", /^\d{1,3}$/], ["return", /^\d{1,3}$/], ["break", /^[1-9]$/], ["continue", /^[1-9]$/]]);
 /** With one of these anywhere in the command, no jump is trusted: it may be redefined or
- * skipped, or bash may read its name as another (`return\r`, `ret\<newline>urn`). */
-const DISTRUST_JUMPS = /\r|\S\\\n|alias|enable|BASH_FUNC_/i;
+ * skipped, or bash may read a word as another (`return\r`, `ret\<newline>urn`, `else` and a
+ * non-breaking space). `enable` is looked for in {@link Reader.effect}. */
+const DISTRUST_JUMPS = /[^\S \t\n]|\S\\\n|(?<![\w./-])alias(?![\w.:-])|BASH_ALIASES|BASH_FUNC_/i;
 const distrustsJumps = (command: string): boolean =>
   DISTRUST_JUMPS.test(command) || (/trap/.test(command) && /DEBUG/i.test(command));
 /** Words that may precede the command word of a simple command. */
@@ -101,6 +104,25 @@ export function commandIndex(words: ShellWord[]): number {
   return -1;
 }
 
+/** Index of the command word, past the prefixes that run the rest unchanged:
+ * `rtk`, `rtk proxy` and `mise exec --`. -1 when there is none. */
+export function programIndex(words: ShellWord[]): number {
+  let at = commandIndex(words);
+  const word = (i: number): string | undefined => (words[i]?.redirect === undefined ? words[i]?.text : undefined);
+  for (;;) {
+    let next = at;
+    if (word(at) === "rtk" && word(at + 1) === "test") return at; // runs a test command
+    if (word(at) === "rtk") next = /^(?:proxy|bypass)$/.test(word(at + 1) ?? "") ? at + 2 : at + 1;
+    else if (word(at) === "mise" && /^(?:exec|x)$/.test(word(at + 1) ?? "")) {
+      next = at + 2;
+      while (/^\w[\w.:/-]*@[\w.:/-]*$/.test(word(next) ?? "")) next++; // `node@22`
+      next = word(next) === "--" ? next + 1 : at;
+    }
+    if (next === at || word(next) === undefined || word(next)!.startsWith("-")) return at;
+    at = next;
+  }
+}
+
 /** Every simple command in `command`, including those in substitutions,
  * subshells, `bash -c`/`eval` strings and heredocs fed to a shell. */
 export function readShell(command: string, home: string, cwd: string | undefined): SimpleCommand[] {
@@ -113,6 +135,7 @@ export function readShell(command: string, home: string, cwd: string | undefined
       steps: 10_000 + STEPS_PER_CHAR * command.length,
       folderChecks: MAX_FOLDER_CHECKS,
       redefined,
+      shellFunctions: new Set(),
     }, 0).list(
       [cwd === undefined ? undefined : mask(cwd)],
     );
@@ -149,6 +172,8 @@ type Budget = {
   /** The {@link JUMPS} not to trust anywhere, because the command redefines them or
    * because of {@link Reader.ranInSubshell}. */
   readonly redefined: Set<string>;
+  /** Functions that run shell code. */
+  readonly shellFunctions: Set<string>;
 };
 
 /** How many {@link JUMPS} were read, how many of them may not run, and how many are
@@ -156,7 +181,8 @@ type Budget = {
 type JumpCount = { all: number; unsure: number; ofLoop: number };
 const noJumps = (): JumpCount => ({ all: 0, unsure: 0, ofLoop: 0 });
 
-type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds };
+/** `isCode` when it feeds a shell, which may show only after its `body` was passed. */
+type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds; isCode: boolean; body?: string };
 
 class Reader {
   private i = 0;
@@ -171,9 +197,9 @@ class Reader {
   private ignoreParameters = false;
   /** A `[[` without its `]]` was found: later ones are read as plain words. */
   private openTests = false;
-  /** Heredocs opened on the current line, and whether a shell runs on it. */
+  /** Heredocs opened so far, and those whose body starts after the current line. */
+  private readonly heredocs: Heredoc[] = [];
   private pending: Heredoc[] = [];
-  private lineHasShell = false;
   private dirs: Dirs;
   /** Where `break` and `continue` left the loop being read, where `break 2` left
    * the ones around it, and where `return` left the function. */
@@ -311,6 +337,7 @@ class Reader {
     const dirs = this.dirs;
     const before = this.jumpCount();
     const saved = [{ ...this.jumps }, { ...this.loopJumps }] as const;
+    let piped = this.heredocs.length;
     let flow = this.command(cwds);
     if (inverted) flow = this.ifSkipped(flow, before, cwds);
     this.blanks();
@@ -323,7 +350,13 @@ class Reader {
       this.i += this.s[this.i + 1] === "&" ? 2 : 1;
       this.lines();
       this.dirs = dirs;
+      const { shells } = this;
+      const fed = this.heredocs.length;
       this.outsideLoops(() => this.command(cwds));
+      if (this.shells > shells) {
+        this.readAsCode(piped, fed);
+        piped = fed;
+      }
       this.blanks();
       this.dirs = dirs;
       flow = stay(cwds);
@@ -334,6 +367,7 @@ class Reader {
   private command(cwds: Cwds): Flow {
     if (++this.compounds > MAX_COMPOUNDS) throw tooDeep();
     const { shells } = this;
+    const first = this.heredocs.length;
     const before = this.jumpCount();
     this.blanks();
     const compound = this.compound(cwds);
@@ -344,8 +378,11 @@ class Reader {
     this.blanks();
     GROUP_REDIRECT.lastIndex = this.i;
     if (GROUP_REDIRECT.test(this.s)) {
+      const inside = { shells: this.shells, heredocs: this.heredocs.length };
       this.simple(this.union(cwds, compound.next, compound.inside ?? []));
-      if (this.shells > shells) this.lineHasShell = true;
+      // `{ … bash; } <<EOF`, and `{ cat <<EOF; } > >(bash)`.
+      if (this.shells > inside.shells) this.readAsCode(first);
+      else if (this.shells > shells) this.readAsCode(inside.heredocs);
       // When a redirect fails, nothing in the group runs. Any redirect may fail.
       return this.ifSkipped(compound, before, cwds);
     }
@@ -448,12 +485,13 @@ class Reader {
       case "function": {
         this.i += word.length;
         this.blanks();
-        const name = this.i;
+        const from = this.i;
         this.skipWord();
-        this.redefines(s.slice(name, this.i).replace(/[\\'"\n]/g, ""));
+        const name = s.slice(from, this.i).replace(/[\\'"\n]/g, "");
+        this.redefines(name);
         this.blanks();
         this.emptyParentheses();
-        return this.functionBody(cwds);
+        return this.functionBody(cwds, name);
       }
       default:
         return undefined;
@@ -467,8 +505,20 @@ class Reader {
     const start = this.i;
     if (this.openTests) return undefined;
     const words: ShellWord[] = [{ text: "[[" }];
-    const endWord = (): void => {
-      if (this.open) words.push({ text: this.expandTilde(this.word) });
+    // Reading the operand of `=~`: whether any of it was read, and how many `(` are open.
+    // Inside those, blanks and `&&` belong to it.
+    let regex: { begun: boolean; parentheses: number } | undefined;
+    const endWord = (c: string): void => {
+      const text = this.expandTilde(this.word);
+      if (this.open) words.push(regex === undefined ? { text } : { text, regex: true });
+      if (regex !== undefined) {
+        regex.begun ||= this.open || /[()|]/.test(c);
+        if (c === "(") regex.parentheses++;
+        else if (c === ")") regex.parentheses--;
+        else if (regex.begun && regex.parentheses <= 0 && c !== "|") regex = undefined;
+      } else if (this.word === "=~") {
+        regex = { begun: c === "(", parentheses: c === "(" ? 1 : 0 };
+      }
       this.word = "";
       this.open = false;
     };
@@ -481,7 +531,7 @@ class Reader {
         return stay(cwds);
       }
       if (/[\s()|&<>;]/.test(s[this.i]!)) {
-        endWord();
+        endWord(s[this.i]!);
         this.i++;
       } else {
         this.wordPart(cwds);
@@ -543,6 +593,22 @@ class Reader {
     return next;
   }
 
+  /** `$(…)`, `<(…)` or `>(…)`. Bash versions differ on which lines are the body of a heredoc
+   * that has none before the `)`, and of one from before the substitution when a line ends in
+   * it. Bash 3.2 may run those lines, so they count as code. */
+  private substitution(cwds: Cwds, arithmetic: boolean): void {
+    const outer = this.pending;
+    const before = outer.length;
+    this.subshell(cwds, arithmetic);
+    let unclear: Heredoc[] = [];
+    if (this.pending !== outer) unclear = [...outer.slice(0, before), ...this.pending];
+    else if (outer.length > before) unclear = outer;
+    for (const doc of unclear) {
+      this.step();
+      this.readHeredoc(doc, true);
+    }
+  }
+
   /** After `if` or `elif`, up to `fi`. */
   private ifBranches(cwds: Cwds): Flow {
     if (++this.compounds > MAX_COMPOUNDS) throw tooDeep();
@@ -600,8 +666,9 @@ class Reader {
   }
 
   /** A function may be called later, so a `cd` in it may or may not have run. */
-  private functionBody(cwds: Cwds): Flow {
+  private functionBody(cwds: Cwds, name: string): Flow {
     this.lines();
+    const { shells } = this;
     const outer = this.returns;
     this.returns = [];
     this.functions++;
@@ -612,6 +679,7 @@ class Reader {
       return next;
     });
     this.functions--;
+    if (this.shells > shells) this.budget.shellFunctions.add(name);
     if (this.loops > 0 || this.functions > 0) this.farBreaks = this.union(this.farBreaks, far);
     const after = this.union(cwds, ends, this.returns);
     this.returns = outer;
@@ -627,11 +695,16 @@ class Reader {
     let redirect: ShellWord["redirect"];
     let heredoc: { stripTabs: boolean; from: number } | undefined;
     let redirected = false;
+    const own: Heredoc[] = [];
+    let feedsShell = false; // `> >(bash)`
     const endWord = (): void => {
       if (!this.open) return;
       if (heredoc !== undefined) {
         const quoted = /['"\\]/.test(s.slice(heredoc.from, this.i).replace(/\\\n/g, ""));
-        this.pending.push({ delimiter: unmask(this.word), quoted, stripTabs: heredoc.stripTabs, cwds });
+        const doc = { delimiter: unmask(this.word), quoted, stripTabs: heredoc.stripTabs, cwds, isCode: false };
+        this.pending.push(doc);
+        this.heredocs.push(doc);
+        own.push(doc);
       } else {
         for (const text of this.expandBraces(this.word)) words.push({ text: this.expandTilde(text), redirect });
       }
@@ -660,7 +733,7 @@ class Reader {
         if (header === "case" && words.length > 2 && words.at(-1)!.text === "in") break;
         if (!array && header === undefined && words.length === 1 && this.emptyParentheses()) {
           this.redefines(words[0]!.text);
-          return this.functionBody(cwds);
+          return this.functionBody(cwds, unmask(words[0]!.text));
         }
         this.i++;
         if (array) this.arrayItems(cwds);
@@ -668,7 +741,9 @@ class Reader {
         if (/[^\s;&|)]/.test(s[this.i] ?? ")")) this.append(DYNAMIC); // the word goes on: `(a|b)#c`
       } else if ((c === "<" || c === ">") && next === "(") {
         this.i += 2;
-        this.subshell(cwds, false);
+        const { shells } = this;
+        this.substitution(cwds, false);
+        if (c === ">" && this.shells > shells) feedsShell = true;
         this.append(DYNAMIC);
       } else if (c === "<" || c === ">") {
         // A bare number glued to the operator is a file descriptor.
@@ -694,7 +769,11 @@ class Reader {
     endWord();
     if (words.length === 0) return stay(cwds);
     this.emit(words, cwds);
-    return header === undefined ? this.effect(words, cwds, redirected) : stay(cwds);
+    if (header !== undefined) return stay(cwds);
+    const { shells } = this;
+    const flow = this.effect(words, cwds, redirected);
+    if (feedsShell || this.shells > shells) for (const doc of own) this.readHeredoc(doc, true);
+    return flow;
   }
 
   private emit(words: ShellWord[], cwds: Cwds): void {
@@ -759,13 +838,19 @@ class Reader {
     if (JUMPS.has(first)) return this.jump(first, words, cwds, redirected);
     // Spelled in a way that DISTRUST_JUMPS missed.
     if (words.some((w) => w.text === "alias" || w.text === "enable")) for (const { text } of words) this.redefines(text.split("=")[0]!);
-    if (first === "mkdir" || (first === "git" && words[commandIndex(words) + 1]?.text === "clone")) return { ...stay(cwds), assumed: true };
+    const program = programIndex(words);
+    if (words[program]?.text === "mkdir" || (words[program]?.text === "git" && words[program + 1]?.text === "clone")) return { ...stay(cwds), assumed: true };
     for (const { text } of words) {
       const imported = /^BASH_FUNC_(\w+)/.exec(text)?.[1]; // how bash exports a function
       if (imported !== undefined) this.redefines(imported);
     }
+    // What these read from a heredoc may be shell code.
+    const execOnly = first === "exec" && /^(?:$|[{-])/.test(words.slice(at + 1).find((w) => w.redirect === undefined)?.text ?? "");
+    if (execOnly || this.budget.shellFunctions.has(unmask(first))) this.shells++;
     const before = this.jumpCount();
-    return this.ifSkipped(this.nestedShell(words, cwds), before, cwds); // `eval 'exit 1' >log`
+    const flow = this.nestedShell(words, cwds);
+    const certain = words[0]?.text === "eval" && !redirected;
+    return certain ? flow : this.ifSkipped(flow, before, cwds); // `eval 'exit 1' >log`
   }
 
   /** `exit`, `return`, `break` and `continue`. Only the plain command, with a number
@@ -857,10 +942,16 @@ class Reader {
   private newline(): void {
     this.i++;
     const docs = this.pending;
-    const isCode = this.lineHasShell;
     this.pending = [];
-    this.lineHasShell = false;
-    for (const doc of docs) this.heredocBody(doc, isCode, doc.cwds);
+    for (const doc of docs) this.heredocBody(doc);
+  }
+
+  /** The heredocs opened from number `from` up to `to` feed a shell. */
+  private readAsCode(from: number, to = this.heredocs.length): void {
+    for (const doc of this.heredocs.slice(from, to)) {
+      this.step();
+      this.readHeredoc(doc, true);
+    }
   }
 
   private step(): void {
@@ -939,7 +1030,7 @@ class Reader {
     const next = s[this.i + 1];
     if (next === "(") {
       this.i += 2;
-      this.subshell(cwds, s[this.i] === "(");
+      this.substitution(cwds, s[this.i] === "(");
       this.append(DYNAMIC);
     } else if (next === "{" && this.ignoreParameters) {
       this.i += 2;
@@ -1029,11 +1120,16 @@ class Reader {
    * loops and functions. */
   private nested(script: string, cwds: Cwds, sameShell = false): Flow {
     const reader = new Reader(script, this.home, this.out, this.budget, this.depth);
-    if (!sameShell) return reader.list(cwds);
+    if (!sameShell) {
+      const flow = reader.list(cwds);
+      this.shells += reader.shells;
+      return flow;
+    }
     reader.dirs = this.dirs;
     reader.loops = reader.outerLoops = this.loops;
     reader.functions = reader.outerFunctions = this.functions;
     const flow = reader.list(cwds);
+    this.shells += reader.shells;
     this.dirs = reader.dirs;
     this.breaks = this.union(this.breaks, reader.breaks);
     this.farBreaks = this.union(this.farBreaks, reader.farBreaks);
@@ -1063,22 +1159,22 @@ class Reader {
       return w.redirect === undefined && (name === "eval" || SHELLS.has(name));
     });
     if (at < 0) return stay(cwds);
-    this.lineHasShell = true;
-    this.shells++;
     if (commandName(words[at]!.text) === "eval") {
       const args = words.slice(at + 1).filter((w) => w.redirect === undefined);
+      // `eval` does not read its input, but what only the shell knows may be `bash`.
+      if (args.some((w) => w.text.includes(DYNAMIC))) this.shells++;
       if (args[0]?.text === "--") args.shift();
       return args.length > 0 ? this.nestedCode(args.map((w) => w.text).join(" "), cwds, true) : stay(cwds);
     }
+    this.shells++;
     for (const { text, redirect } of words) {
       if ((redirect === undefined || redirect === "<<<") && /[\s<>{;&|$`(]/.test(unmask(text))) this.nestedCode(text, cwds);
     }
     return stay(cwds);
   }
 
-  /** Skip a heredoc body. Fed to a shell it is code; otherwise only the
-   * substitutions of an unquoted one run. */
-  private heredocBody(doc: Heredoc, isCode: boolean, cwds: Cwds): void {
+  /** Pass a heredoc body. */
+  private heredocBody(doc: Heredoc): void {
     const key = `${doc.stripTabs}${doc.delimiter}`;
     if (this.unclosed.has(key)) return;
     const s = this.s;
@@ -1091,7 +1187,8 @@ class Reader {
       const end = newline < 0 ? s.length : newline;
       const line = doc.stripTabs ? s.slice(at, end).replace(/^\t+/, "") : s.slice(at, end);
       if (line === doc.delimiter) {
-        this.readHeredoc(s.slice(start, at), doc.quoted, isCode, cwds);
+        doc.body = s.slice(start, at);
+        this.readHeredoc(doc, doc.isCode);
         this.i = Math.min(end + 1, s.length);
         return;
       }
@@ -1100,7 +1197,8 @@ class Reader {
     }
     if (beforeParen !== undefined) {
       // `EOF)`: bash 5 ends the heredoc here when no line holds the delimiter alone.
-      this.readHeredoc(s.slice(start, beforeParen), doc.quoted, isCode, cwds);
+      doc.body = s.slice(start, beforeParen);
+      this.readHeredoc(doc, doc.isCode);
       this.i = s.indexOf(")", beforeParen + doc.delimiter.length);
       return;
     }
@@ -1109,7 +1207,13 @@ class Reader {
     if (this.unclosed.size > MAX_OPEN_HEREDOCS) throw new TooComplexError("too many unclosed heredocs");
   }
 
-  private readHeredoc(body: string, quoted: boolean, isCode: boolean, cwds: Cwds): void {
+  /** Read a heredoc body, if it was passed already. Fed to a shell it is code; otherwise
+   * only the substitutions of an unquoted one run. */
+  private readHeredoc(doc: Heredoc, isCode: boolean): void {
+    const { body, quoted, cwds } = doc;
+    doc.isCode = isCode;
+    if (body === undefined) return;
+    if (isCode) doc.body = undefined; // read it as code only once
     if (isCode && quoted) this.nested(body, cwds);
     else if (isCode) {
       // The outer shell fills in `$PWD` and removes one level of escapes.
