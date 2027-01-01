@@ -299,6 +299,7 @@ UX; Claude Code parity).
 4. **`rm -rf /var/*` (globbed critical dir) is NOT floor-blocked** — the
    zackify port matches exact critical dirs only (`/var` yes, `/var/*` no).
    Faithful port; listed as a known limitation, not "fixed" silently.
+   CLOSED by #18: see `docs/domain/safety-floor-bash-checks.md`.
 5. **sudo-prefix detection only fires when the base rm patterns miss** (e.g.
    patterns that match only after stripping sudo); `sudo rm -rf /bin` is
    caught by the base pattern without the prefix. Verbatim port behavior.
@@ -809,6 +810,9 @@ R2/R8 at proposes/review-findings.md). REMAINING parked: glob support in
 protected-path matching; command-substitution/`..`-in-text normalization (both
 pinned OPEN in tests/safety.test.ts); R5 config-self-modification protection =
 accepted follow-up (post-rollout design decision, parity-with-today noted)."
+
+`..` in bash text was CLOSED by #18: see `docs/domain/safety-floor-bash-checks.md`.
+The commands inside a substitution are read too; its output stays unknown.
 
 ## Investigation mode removed (#21)
 

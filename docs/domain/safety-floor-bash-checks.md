@@ -39,7 +39,13 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 
 - `readShell` returns each simple command with its words and every folder it may run in (`cwds`).
 - It handles quoting, `$'…'`, redirects, heredocs, braces, `~`, subshells, substitutions, and code given to a shell or `eval`.
-- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. `exit`, `return`, `break` and `continue` stop a flow only when they are certain to run (`jump`): the plain command with a number at most, no redirect, not redefined in the command (`redefines`; the text is read again when one is found), and none of the words in `distrustsJumps` in the raw text. All others count as both run and not run. Any redirect on a compound command may fail and skip it (`ifSkipped`); nobody tries to work out which ones can. `break` and `continue` count only inside a loop of the same subshell or function: elsewhere bash 5 ignores them and bash 3.2 stops, so the reader goes on. A plain `cd`, `mkdir` or `git clone` is assumed to work unless `||`, `if` or `!` asks.
+- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. `exit`, `return`, `break` and `continue` stop a flow only when they are certain to run (`jump`): the plain command with a number at most, no redirect, not redefined in the command (`redefines`; the text is read again when one is found), and nothing that `distrustsJumps` finds in the raw text. `enable` is looked for in the words instead, so `--enable-shared` is harmless. All others count as both run and not run. Any redirect on a compound command may fail and skip it (`ifSkipped`); nobody tries to work out which ones can. `break` and `continue` count only inside a loop of the same subshell or function: elsewhere bash 5 ignores them and bash 3.2 stops, so the reader goes on. A plain `cd`, `mkdir` or `git clone` is assumed to work unless `||`, `if` or `!` asks.
+
+### Heredocs
+
+- A heredoc is shell code only if it feeds a shell: through its own command, a later part of its pipeline, a group it is given to or is in, or `>(…)`. An `eval`, `bash x.sh` or `trap` elsewhere on the line does not count. pi-mise puts an `eval` before every command, so a per-line rule blocked ordinary file writes.
+- The shell may come after the body (`{ cat <<E … E } | bash`), so the body is kept and read again as code when one is found (`readAsCode`).
+- When it is unclear, the body counts as code: `eval` with unknown text, `exec` without a command, a function that runs a shell, and a heredoc whose body does not come before the `)` of its substitution (bash 3.2 runs those lines as commands).
 
 ### What it does not evaluate
 
@@ -69,7 +75,7 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 
 | Role | Words | Effect |
 |---|---|---|
-| `text` | here-strings, a command word without `/`, `echo`/`printf` words, search patterns and programs, skip names (`fd -E`, `tree -I` and `zip -x` too), strings compared in `[`, `[[` and `test`, `find -name` values, `git`/`gh` messages, `ssh` operands | a relative path does not count |
+| `text` | here-strings, a command word without `/`, `echo`/`printf` words, search patterns and programs, skip names (`fd -E`, `eza -I`, `tree -I` and `zip -x` too), strings compared in `[`, `[[` and `test`, the regex after `=~`, `find -name` values, `git`/`gh` messages, `ssh` operands | a relative path does not count |
 | `listed` | words of `ls`, `eza`, `du`, `stat` | a glob does not count |
 | `remote` | words of `scp`, `rsync`, `sftp` | what follows `:` is not split off |
 | `path` | everything else, and file redirect targets | all checks |
