@@ -171,6 +171,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const agentCache = new AskCache();
   /** Children of an approved `tasks` call, by agent and task: an `Agent` ask rule doesn't prompt again at their launch. */
   const approvedLaunches = new Map<string, number>();
+  /**
+   * The limit of the last `tasks` or `chain` call that named an agent. Its launch
+   * offer shows neither that nor always the same task, so until the user changes
+   * the mode any offer of that agent is held to it in the foreground check.
+   */
+  const batchLimits = new Map<string, PermissionMode>();
   const launchKey = (agent: unknown, task: unknown) => JSON.stringify([agent, task]);
 
   const reloadState = async (cwd: string) => {
@@ -344,6 +350,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     cache.clear();
     agentCache.clear();
     approvedLaunches.clear();
+    batchLimits.clear();
     publishParentPolicy();
 
     ctx.ui.notify(`Permission mode: ${getModeMeta(mode).label}`, "info");
@@ -558,10 +565,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     }
     if (toolName === WORKFLOW_TOOL) return undefined;
 
-    // The children of a batch take no `async` from the call.
+    // The children of a batch take no `async` from the call; where they are offered, the offer decides.
     const batch = toolName === "subagent" ? batchAgents(input) : [];
     const spawns = batch.length > 0
-      ? batch.map(({ agent, cwd: own, async: ownAsync }) => ({ agent, cwd: own ?? input?.cwd, async: ownAsync }))
+      ? batch.map(({ agent, cwd: own }) => ({ agent, cwd: own ?? input?.cwd, async: undefined }))
       : [{ agent: targets[0]!.agent, cwd: input?.cwd, async: input?.async }];
     for (const spawn of spawns) {
       const agent = agentInput(spawn.agent, spawnCwd(cwd, spawn.cwd));
@@ -569,11 +576,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       const start = spawn.agent ? { agentName: spawn.agent, cwd: agent.cwd, from: cwd } : undefined;
       const own = start ? startMode(start, onRemoved).mode : agent.inherited;
       if (start) starts.push(start);
-      const childSpawnMode = start && toolName !== LAUNCH_TOOL ? limitedMode(start, batch.length > 0) : own;
+      const childSpawnMode = !start ? own
+        : toolName === LAUNCH_TOOL ? strictestMode(own, batchLimits.get(start.agentName))!
+        : limitedMode(start, batch.length > 0);
       // A resumed child always runs in the background.
-      if (childSpawnMode === "bypassPermissions" || resumed) continue;
-      // The launch offer decides for a batch child's own mode, but doesn't show the batch's limit.
-      if (batch.length > 0 && offered && own !== "bypassPermissions") continue;
+      if (childSpawnMode === "bypassPermissions" || resumed || (batch.length > 0 && offered)) continue;
       if (runsForeground(spawn.async, agent, agent.agentDir, !isChild)) {
         return foregroundReason(targets.find((target) => target.agent === spawn.agent) ?? targets[0]!, getModeMeta(childSpawnMode).label);
       }
@@ -598,6 +605,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const batch = batchAgents(input);
     const isBatch = batch.length > 0;
     const agents = modesOf(starts, (start) => limitedMode(start, isBatch));
+    if (isBatch) for (const { agentName } of starts) batchLimits.delete(agentName);
+    if (isBatch) for (const start of starts) batchLimits.set(start.agentName, strictestMode(batchLimits.get(start.agentName), limitedMode(start, true))!);
     const limit = strictestMode(isChild ? childMode : mode, earlierPin(agentInput(target.agent, cwd)))!;
     injectModeBinding(input, isBatch || !starts[0] ? limit : limitedMode(starts[0], false), agents);
     if (!launchesOffered()) return;

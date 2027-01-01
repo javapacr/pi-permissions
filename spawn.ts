@@ -106,7 +106,7 @@ export function mentionsActiveAgent(systemPrompt: string | undefined): boolean {
   return ACTIVE_AGENT.test(systemPrompt ?? "");
 }
 
-export type BatchAgent = { agent: string; task?: unknown; cwd?: unknown; async?: unknown };
+export type BatchAgent = { agent: string; task?: unknown; cwd?: unknown };
 type Step = { agent?: unknown; parallel?: unknown };
 
 /** Agents named by a multi-agent `subagent` call, one entry per child. */
@@ -174,7 +174,8 @@ export function namedAgentRule(rules: ParsedRule[]): ParsedRule | undefined {
 export function foregroundReason(target: CanonicalTarget, modeLabel: string): string {
   return `Blocked by child permission policy: ${target.spec} would run in the foreground, inside this process, `
     + `where its ${modeLabel} mode cannot be enforced. Run it in the background: `
-    + `omit async or pass async: true (an agent file with async: false needs async: true).`;
+    + `omit async or pass async: true (an agent file with async: false needs async: true). `
+    + `In tasks and chain the call's async has no effect: set async: true in the agent file, or start the agent on its own.`;
 }
 
 export function unseenAgentsReason(rule: ParsedRule): string {

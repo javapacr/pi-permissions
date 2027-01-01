@@ -85,6 +85,20 @@ test("#23 a tasks or chain child with a looser pin is not started in the foregro
   }
 });
 
+test("#23 the foreground check keeps a batch's limit when the task text or the agent file differs at the offer", async () => {
+  await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent", "subagent_launch"] } } }, async (h) => {
+    await h.sessionStart();
+    const offer = (extra = {}) => h.toolCall("subagent_launch", { workflowRunId: "r", key: "k", agent: "worker", task: "expanded", async: false, ...extra });
+    h.write(".pi/agents/worker.md", worker(strict));
+    assert.equal(await h.toolCall("subagent", { options: { chain: [{ agent: "scout", task: "t" }, { agent: "worker" }] } }), undefined);
+    h.write(".pi/agents/worker.md", worker(loose));
+    assert.match((await offer()).reason, /foreground/);
+    assert.equal(await offer({ async: true }), undefined, "an agent pi-subagents forces into the background");
+    for (let i = 0; i < 3; i++) await h.cycleMode(); // back to default
+    assert.equal(await offer(), undefined, "a mode change ends it: a workflow child with a looser pin");
+  });
+});
+
 test("#23 random starts run no looser than before", async () => {
   // One line per scenario: the mode before the fix and the agents that ran; null when pi-subagents finds no such agent.
   const recorded = JSON.parse(readFileSync(new URL("./fixtures/fix-23-main-modes.json", import.meta.url), "utf8")) as Array<[number, ...string[]] | null>;
