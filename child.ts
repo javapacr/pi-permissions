@@ -314,6 +314,8 @@ export type ResolveModeInput = AgentOverrideInput & {
   recorded?: PermissionMode | undefined;
   /** In a child: the parent's own mode; a record that differs from it came from a mode set for the agent. */
   parentMode?: PermissionMode | undefined;
+  /** Short names and aliases the parent started agents by (spawn policy). */
+  startedAs?: string[];
   /** The mode an agent without its own one gets. */
   inherited?: PermissionMode | undefined;
   onRemoved?: (warning: string) => void;
@@ -343,9 +345,8 @@ function configuredMode(input: ResolveModeInput, names: Array<string | undefined
  * `onRemoved` gets the warning.
  *
  * An entry for the agent's short name or an alias may be meant for another
- * agent, so it only tightens. In a child it also sets the mode when the parent
- * recorded that very mode for this agent: the parent then started it by that
- * name.
+ * agent, so it only tightens. In a child that name counts as the one used when
+ * the parent started an agent by it.
  *
  * A child may see other files than its parent did (a worktree, another
  * project), so the mode the parent recorded for it also counts: the stricter of
@@ -356,10 +357,10 @@ export function resolveChildMode(input: ResolveModeInput): PermissionMode {
   const definition = agentDefinition(input);
   const [full, ...others] = definition?.names ?? [];
   const recorded = input.recorded !== input.parentMode ? input.recorded : undefined;
-  const byOtherName = configuredMode(input, others.filter((name) => name !== input.agentName));
+  const used = [input.agentName, full, ...others.filter((name) => input.startedAs?.includes(name))];
+  const byOtherName = configuredMode(input, others.filter((name) => !used.includes(name)));
   const frontmatter = validModeOrUndefined(definition?.fields["permissionMode"]);
-  const own = configuredMode(input, [input.agentName, full])
-    ?? (byOtherName === recorded ? recorded : undefined)
+  const own = configuredMode(input, used)
     ?? (frontmatter && currentMode(frontmatter, `permissionMode of agent ${input.agentName}`, input.onRemoved));
   if (recorded && !own && !definition) return recorded;
   const mode = own ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);

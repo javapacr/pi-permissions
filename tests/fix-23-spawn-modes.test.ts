@@ -607,6 +607,33 @@ test("#23 a looping symlink does not hide the other agent files", async () => {
   });
 });
 
+test("#23 a child's mode stays as it was when its agent file is edited while it runs", async () => {
+  await withHarness({ child: true, env: { PI_SUBAGENT_CHILD_AGENT: "worker", PI_SUBAGENT_EXTENSION_BINDINGS: binding("bypassPermissions") } }, async (h) => {
+    h.writeAgentDef("worker.md", { name: "worker", permissionMode: "acceptEdits" });
+    await h.sessionStart();
+    for (const pin of ["acceptEdits", "bypassPermissions"]) {
+      h.writeAgentDef("worker.md", { name: "worker", permissionMode: pin });
+      await h.agentStart({ customPrompt: tag("worker") });
+      assert.equal(await bashBlocked(h), true, pin);
+    }
+  });
+});
+
+test("#23 a foreground child that loads the extension follows config edits", async () => {
+  await withHarness({}, async (h) => {
+    await h.sessionStart();
+    await withHarness({ fakeWatch: true, projectConfig: {}, env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! }, systemPrompt: tag("lead") }, async (child) => {
+      await child.sessionStart();
+      await child.agentStart({ customPrompt: tag("lead") });
+      assert.equal(await bashBlocked(child), false);
+      child.write(".pi/permissions.json", JSON.stringify({ permissions: { deny: ["Bash(touch *)"] }, children: { agentModes: { worker: "default" } } }));
+      child.fireWatchEvent(join(child.cwd, ".pi"), "permissions.json");
+      assert.equal(await bashBlocked(child), true);
+      assert.equal(await spawnMode(child, "worker"), "default");
+    });
+  });
+});
+
 test("#23 a mode change and a config reload drop approvals and keep the records", async () => {
   for (const change of ["mode", "config"]) {
     await withHarness({ fakeWatch: true, flags: { "permission-mode": "default" } }, async (h) => {

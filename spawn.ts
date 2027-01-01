@@ -30,6 +30,8 @@ export type SpawnPolicy = {
   agentModes: Record<string, PermissionMode>;
   /** The mode of every agent the publisher itself started, by full name; see resolveChildMode. */
   spawnedModes?: Record<string, PermissionMode>;
+  /** Short names and aliases it used for them. */
+  startedAs?: string[];
   /** Set by a child: what it was itself handed, for siblings in the same runner. */
   upstream?: Handed | null;
 };
@@ -42,6 +44,7 @@ function validHanded(raw: Partial<Handed> | null | undefined): Handed | undefine
     mode,
     agentModes: configAgentModes({ agentModes: raw.agentModes }),
     spawnedModes: configAgentModes({ agentModes: raw.spawnedModes }),
+    ...(Array.isArray(raw.startedAs) ? { startedAs: raw.startedAs.filter((name) => typeof name === "string") } : {}),
   };
 }
 

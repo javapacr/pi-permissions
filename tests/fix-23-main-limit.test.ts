@@ -69,6 +69,15 @@ test("#23 a single start still gets a looser mode set for the name it uses", asy
   assert.equal(await outcome(withHarness, { mode: "default", files: { [`${PROJECT}worker.md`]: worker(loose) }, call: single("worker") }, () => "worker"), 2);
 });
 
+test("#23 a mode set for the alias used beats the agent file in the child too, whatever the session's mode", async () => {
+  for (const mode of ["default", "acceptEdits", bypass]) {
+    for (const form of ["single", "workflow"] as const) {
+      const files = { [`${PROJECT}worker.md`]: worker(`aliases: w\n${strict}`), ...config({ w: bypass }) };
+      assert.equal(await outcome(withHarness, { mode, files, call: { form, agent: "w" } }, () => "worker"), 2, `${mode} ${form}`);
+    }
+  }
+});
+
 test("#23 a tasks or chain child with a looser pin is not started in the foreground of a stricter session", async () => {
   for (const form of ["tasks", "chain"] as const) {
     assert.equal(await outcome(withHarness, { mode: "default", files: config({ worker: bypass }), call: { form, agent: "worker", async: false } }, () => "worker"), -1, form);
