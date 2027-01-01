@@ -740,6 +740,40 @@ for (const [form, call] of [["tasks", { tasks: [task("worker")] }], ["chain", { 
   }
 }
 
+test("#23 a session approval given for an agent inside a call answers no prompt about a later call", async () => {
+  const batch = { tasks: [task("worker")] };
+  const cases: Array<[string, Array<[string, Record<string, unknown>]>, string]> = [
+    ["Agent", [["subagent_launch", { workflowRunId: "r", key: "a", resume: "id" }], ["subagent", batch]], "🔒 Agent"],
+    ["Agent(worker)", [["subagent", batch], ["subagent", task("worker")]], "🔒 Agent(worker)"],
+    ["Agent(worker)", [["subagent_launch", launch("worker")], ["subagent", task("worker")]], "🔒 Agent(worker)"],
+  ];
+  for (const [rule, [first, second], title] of cases) {
+    await withHarness({ projectConfig: { permissions: { ask: [rule] } } }, async (h) => {
+      await h.sessionStart();
+      h.choices.push("Allow for this session");
+      assert.equal(await h.toolCall(first![0], structuredClone(first![1])), undefined, first![0]);
+      assert.equal(h.dialogs.length, 1);
+      assert.equal(await h.toolCall(first![0], structuredClone(first![1])), undefined, "the same agent again");
+      assert.equal(h.dialogs.length, 1);
+      assert.equal((await h.toolCall(second![0], structuredClone(second![1]))).block, true, `${first![0]} then ${second![0]}`);
+      assert.equal(h.dialogs[1]!.title, title);
+    });
+  }
+});
+
+test("#23 bare Agent rules hold for a launch, and ask once for a tasks call", async () => {
+  await withHarness({ projectConfig: { permissions: { deny: ["Agent"] } } }, async (h) => {
+    await h.sessionStart();
+    assert.match((await h.toolCall("subagent_launch", launch("worker"))).reason, /Denied by rule Agent /);
+  });
+  await withHarness({ projectConfig: { permissions: { ask: ["Agent"] } } }, async (h) => {
+    await h.sessionStart();
+    h.choices.push("Allow now");
+    assert.equal(await h.toolCall("subagent", { tasks: [task("worker"), task("scout")] }), undefined);
+    assert.deepEqual(h.dialogs.map(({ title }) => title), ["🔒 Agent"]);
+  });
+});
+
 test("#23 approvals: a tasks call answers an Agent ask rule for its children once, and not the launch itself", async () => {
   const ask = { projectConfig: { permissions: { ask: ["Agent(worker)"] } } };
   await withHarness(ask, async (h) => {

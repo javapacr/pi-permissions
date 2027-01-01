@@ -151,6 +151,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let mode: PermissionMode = DEFAULT_MODE;
   let modeOrigin: ModeOrigin = "hard-default";
   const cache = new AskCache();
+  /** Session approvals given for an agent inside another call: they answer no prompt about a call itself. */
+  const agentCache = new AskCache();
   /** Children of an approved `tasks` call, by agent and task: an `Agent` ask rule doesn't prompt again at their launch. */
   const approvedLaunches = new Map<string, number>();
   const launchKey = (agent: unknown, task: unknown) => JSON.stringify([agent, task]);
@@ -291,6 +293,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     mode = nextMode;
     modeOrigin = origin;
     cache.clear();
+    agentCache.clear();
     approvedLaunches.clear();
     publishParentPolicy();
 
@@ -302,6 +305,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const cwd = resolve(ctx.cwd ?? process.cwd());
     const loaded = await reloadState(cwd);
     cache.clear();
+    agentCache.clear();
 
     if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(ctx.getSystemPrompt?.())) isChild = true;
     if (!isChild) {
@@ -436,13 +440,14 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     target: CanonicalTarget,
     matchedRule: ParsedRule | undefined,
     ctx: UiContext,
+    approvals: AskCache,
   ) => {
     const result = await resolveAsk({
       target,
       matchedRule,
       ctx,
       mode,
-      cache,
+      cache: approvals,
       home,
       riskLists: dangerLists,
       onPersist: (spec, file) => {
@@ -548,13 +553,13 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   };
 
   /** Ask rules, allow rules and the mode baseline for one target that no deny rule matched. */
-  const settle = async (target: CanonicalTarget, verdict: EvalResult, ctx: UiContext) => {
+  const settle = async (target: CanonicalTarget, verdict: EvalResult, ctx: UiContext, approvals = cache) => {
     const effective = isChild ? childMode : mode;
     if (verdict.action === "ask") {
       // FS4 child baseline: every decision that would prompt in the parent
       // fail-closes with a surface-to-parent reason (children have no TUI).
       if (isChild) return { block: true as const, reason: childAskReason(target, verdict.matchedRule) };
-      return askDecision(target, verdict.matchedRule, ctx);
+      return askDecision(target, verdict.matchedRule, ctx, approvals);
     }
     if (verdict.action === "allow") return undefined;
 
@@ -563,7 +568,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     if (effective === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) return undefined;
     if (isFreeTarget(target)) return undefined;
     if (isChild) return { block: true as const, reason: childModeReason(target, childMode, childModeWarning) };
-    return askDecision(target, undefined, ctx);
+    return askDecision(target, undefined, ctx, approvals);
   };
 
   pi.on("tool_call", async (event, ctx) => {
@@ -579,6 +584,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       watcher.clearDirty();
       await reloadState(cwd);
       cache.clear();
+      agentCache.clear();
       approvedLaunches.clear();
       publishParentPolicy();
       watcher.sync(watchedConfigFiles(cwd));
@@ -601,7 +607,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const approved = takeApproval(event.toolName, event.input);
     for (const each of named) {
       if (each.verdict.action !== "ask" || approved) continue;
-      const blocked = await settle(each.agent, each.verdict, ctx);
+      const blocked = await settle(each.agent, each.verdict, ctx, agentCache);
       if (blocked) return blocked;
     }
     const blocked = await settle(call, verdict, ctx);
