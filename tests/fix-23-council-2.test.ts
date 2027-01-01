@@ -67,6 +67,41 @@ test("#23 a looser entry for a built-in alias works on a single start, wherever 
   });
 });
 
+test("#23 a built-in agent's name or alias is left alone where settings can give it to another agent", async () => {
+  await withPackage(async (toolsPath) => {
+    // `coder` is an agent of its own here, in a directory this extension does not read.
+    for (const subagents of [{ disableBuiltins: true }, { agentScanDirs: ["/elsewhere"] }]) {
+      let env: Record<string, string> = {};
+      const parent = withModes("default", { coder: bypass, worker: "default" }, toolsPath);
+      await withHarness(parent, async (h) => {
+        writeFileSync(join(h.agentDir, "settings.json"), JSON.stringify({ subagents }));
+        await h.sessionStart();
+        const input: Record<string, unknown> = task("coder");
+        assert.equal(await h.toolCall("subagent", input), undefined);
+        assert.deepEqual(readSpawnPolicy()?.spawnedModes, { coder: bypass });
+        env = { PI_SUBAGENT_EXTENSION_BINDINGS: JSON.stringify(input.extensionBindings) };
+      });
+      await withHarness({ child: true, userConfig: parent.userConfig, env }, async (h) => {
+        await h.sessionStart();
+        await h.agentStart({ customPrompt: tag("coder") });
+        assert.equal(await bashBlocked(h), false, JSON.stringify(subagents));
+      });
+    }
+  });
+});
+
+test("#23 a project that turns the built-in agents back on gets their aliases", async () => {
+  await withPackage(async (toolsPath) => {
+    await withHarness(withModes("default", { coder: bypass }, toolsPath), async (h) => {
+      writeFileSync(join(h.agentDir, "settings.json"), JSON.stringify({ subagents: { disableBuiltins: true } }));
+      h.write(".pi/settings.json", JSON.stringify({ subagents: { disableBuiltins: false } }));
+      await h.sessionStart();
+      assert.equal(await h.toolCall("subagent", task("coder")), undefined);
+      assert.deepEqual(readSpawnPolicy()?.spawnedModes, { worker: bypass });
+    });
+  });
+});
+
 test("#23 tools of another package name no built-in agents", async () => {
   await withPackage(async (toolsPath) => {
     assert.equal(await singleStart(withModes("default", { coder: bypass }, toolsPath), "coder", "worker"), true);

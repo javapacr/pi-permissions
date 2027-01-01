@@ -214,6 +214,29 @@ function definitionNames(fm: Record<string, string>): { full: string; local: str
   return { full: packageName ? `${packageName}.${local}` : local, local, aliases };
 }
 
+type SubagentSettings = { projectRootResolution?: unknown; disableBuiltins?: unknown; agentScanDirs?: unknown };
+
+/** The `subagents` part of a settings.json. */
+function subagentSettings(filePath: string): SubagentSettings | undefined {
+  try {
+    return (JSON.parse(readFileSync(filePath, "utf8")) as { subagents?: SubagentSettings } | null)?.subagents;
+  } catch {
+    return undefined; // no or unreadable settings
+  }
+}
+
+/**
+ * Whether a built-in agent's name or alias can be trusted to start that agent:
+ * not when the built-in agents are turned off, nor when `agentScanDirs`, which
+ * are not read here, can hold another agent of that name.
+ */
+function builtinsDecide(root: string | undefined, agentDir: string): boolean {
+  const user = subagentSettings(join(agentDir, "settings.json"));
+  const project = root ? subagentSettings(join(root, ".pi", "settings.json")) : undefined;
+  const scanned = [user, project].some((settings) => Array.isArray(settings?.agentScanDirs) && settings.agentScanDirs.length > 0);
+  return !scanned && (project?.disableBuiltins ?? user?.disableBuiltins) !== true;
+}
+
 /**
  * pi-subagents' project root (findConfiguredProjectRoot): the nearest directory
  * with a `.pi` or `.agents`, or the git root when a project's settings ask for
@@ -226,14 +249,7 @@ function projectRoot(cwd: string, home: string): string | undefined {
     if (dirname(dir) === dir) break;
   }
   const roots = parents.filter((dir) => isDirectory(join(dir, ".pi")) || isDirectory(join(dir, ".agents")));
-  const policies = roots.map((root) => {
-    try {
-      const settings = JSON.parse(readFileSync(join(root, ".pi", "settings.json"), "utf8")) as { subagents?: { projectRootResolution?: unknown } } | null;
-      return settings?.subagents?.projectRootResolution;
-    } catch {
-      return undefined; // no or unreadable settings
-    }
-  });
+  const policies = roots.map((root) => subagentSettings(join(root, ".pi", "settings.json"))?.projectRootResolution);
   const decides = policies.findIndex((policy) => policy === "nearest" || policy === "git-root");
   if (policies[decides] !== "git-root") return roots[0];
   const gitRoot = parents.find((dir) => existsSync(join(dir, ".git")));
@@ -247,7 +263,8 @@ function projectRoot(cwd: string, home: string): string | undefined {
  * which override builtins). Project: `.pi/agents` (preferred) then legacy
  * `.agents` of the one project root. User: `~/.agents` (new) then `<agentDir>/agents` (legacy — honors
  * PI_CODING_AGENT_DIR). Builtin: the installed pi-subagents, where the caller
- * knows it, else the shared npm store copy.
+ * knows it and the settings leave its agents in place, else the shared npm
+ * store copy.
  */
 export function agentOverrideDirs(input: AgentOverrideInput): string[] {
   const home = input.home ?? homedir();
@@ -265,8 +282,11 @@ export function agentOverrideDirs(input: AgentOverrideInput): string[] {
   }
 
   push(join(home, ".agents"));
-  push(join(getPiAgentDirSafe(input.agentDir), "agents"));
-  push(input.builtinAgentsDir ?? join(getPiAgentDirSafe(input.agentDir), "npm", "node_modules", "pi-subagents", "agents"));
+  const agentDir = getPiAgentDirSafe(input.agentDir);
+  push(join(agentDir, "agents"));
+  push(input.builtinAgentsDir && builtinsDecide(root, agentDir)
+    ? input.builtinAgentsDir
+    : join(agentDir, "npm", "node_modules", "pi-subagents", "agents"));
 
   return dirs.filter((d) => existsSync(d));
 }
