@@ -69,8 +69,7 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 
 | Role | Words | Effect |
 |---|---|---|
-| `text` | here-strings, a command word without `/`, search patterns and programs, skip names (`fd -E`, `tree -I` and `zip -x` too), strings compared in `[`, `[[` and `test`, `find -name` values, `git`/`gh` messages, `ssh` operands | a relative path does not count |
-| `printed` | words of `echo` and `printf` | as `text`; a glob in one unprotected folder does not count either |
+| `text` | here-strings, a command word without `/`, `echo`/`printf` words, search patterns and programs, skip names (`fd -E`, `tree -I` and `zip -x` too), strings compared in `[`, `[[` and `test`, `find -name` values, `git`/`gh` messages, `ssh` operands | a relative path does not count |
 | `listed` | words of `ls`, `eza`, `du`, `stat` | a glob does not count |
 | `remote` | words of `scp`, `rsync`, `sftp` | what follows `:` is not split off |
 | `path` | everything else, and file redirect targets | all checks |
@@ -108,7 +107,8 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 - **New command that takes code:** add it to `SHELLS`.
 - **False block:** give the word a role in `wordRoles`, only if the command cannot open it. Add both the pass case and the nearest case that must still block.
 - **New expansion:** resolve it only if the value is certain without running anything. Else leave `DYNAMIC`.
-- **Loops over input:** charge them to the budget (`step`, or `checkFolders` for work per folder), or a crafted command can stall the floor. Charge what it costs: a glob or a `$PWD` is many times dearer than a plain word.
+- **Less reading:** a word role or a flow that ends (`stay([])`) can open a bypass. Ask when the shell or the tool does something else: a failed redirect skips `return`, and an option before the skip option may take it as a value.
+- **Loops over input:** charge them to the budget (`step`, or `checkFolders` for work per folder), or a crafted command can stall the floor. Charge what it costs: a glob, a `$PWD`, an `rm` target or a folder path of thousands of characters is many times dearer than a plain word.
 - **Changed coverage:** update the README lists.
 - **Tests:** `tests/fix-18-bash-floor.test.ts` has blocked cases, passing cases, documented limits and bounds. `tests/fix-33-bash-alias-paths.test.ts` covers alias and deep-link words.
 

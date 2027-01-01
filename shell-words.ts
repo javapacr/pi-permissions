@@ -45,11 +45,15 @@ const MAX_COMPOUNDS = 200;
 /** Distinct heredoc delimiters that may be missing (each costs a full scan). */
 const MAX_OPEN_HEREDOCS = 32;
 const PATH_MAX = 4096;
-/** Checks allowed for folders beyond a command's first one: each is one part of a
- * word in one folder, and takes up to about ten microseconds. */
+/** Checks allowed in folders beyond a command's first one. One check is one part of
+ * a word in one folder with a short path, about ten microseconds. */
 const MAX_FOLDER_CHECKS = 100_000;
 /** What a glob costs, in checks. */
 const GLOB_CHECKS = 6;
+/** How many times as much a word of an `rm` costs. */
+const RM_COST = 4;
+/** Redirects that always work. */
+const SAFE_REDIRECTS = /^(?:\s*(?:\d*[<>]&[\d-]+|(?:\d*>>?|&>)\s*\/dev\/null(?=\s|$)))+\s*$/;
 /** File names are at most 255 bytes. */
 const MAX_GLOB_SEGMENT = 256;
 /** Reader steps allowed per input character. One pass needs at most one; nested
@@ -153,6 +157,7 @@ class Reader {
   /** Open loops in this subshell or function: in bash 5, `break` does nothing outside one. */
   private loops = 0;
   private functions = 0;
+  private returnCount = 0;
   /** How many commands so far run shell code. */
   private shells = 0;
   private compounds = 0;
@@ -281,7 +286,7 @@ class Reader {
 
   private command(cwds: Cwds): Flow {
     if (++this.compounds > MAX_COMPOUNDS) throw tooDeep();
-    const shells = this.shells;
+    const { shells, returnCount } = this;
     this.blanks();
     const compound = this.compound(cwds);
     const simple = compound === undefined ? this.simple(cwds) : undefined;
@@ -290,8 +295,13 @@ class Reader {
     // What may follow a compound command: redirects, for every command in it.
     this.blanks();
     if (/^(?:\d*[<>]|&>)/.test(this.s.slice(this.i, this.i + 9))) {
+      const from = this.i;
       this.simple(this.union(cwds, compound.next, compound.inside ?? []));
       if (this.shells > shells) this.lineHasShell = true;
+      // When the redirect fails, a `return` in the group does not run.
+      if (this.returnCount > returnCount && !SAFE_REDIRECTS.test(this.s.slice(from, this.i))) {
+        return { ok: compound.ok, fail: this.union(compound.fail, cwds), next: this.union(compound.next, cwds) };
+      }
     }
     return compound;
   }
@@ -597,19 +607,28 @@ class Reader {
 
   private emit(words: ShellWord[], cwds: Cwds): void {
     this.out.push({ words, cwds });
+    const rm = words.some((w) => commandName(w.text) === "rm");
     let parts = 0;
-    let folders = 0; // times `$PWD` is filled in
     for (const { text } of words) {
       parts += 1 + (text.length >> 6);
+      let slashes = 0;
       for (const c of text) {
-        if (c === HERE) folders++;
-        else if ("*?[".includes(c)) parts += GLOB_CHECKS;
+        if ("*?[".includes(c)) parts += GLOB_CHECKS;
         else if ("=:,;@<".includes(c)) parts++;
+        else if (c === "/") slashes++;
       }
+      parts += slashes >> 2;
+      this.fillFolders(text, cwds);
     }
-    this.checkFolders(parts * (cwds.length - 1));
-    if (folders > 0) for (const cwd of cwds) this.checkFolders((folders * (cwd?.length ?? 0)) >> 6);
+    if (rm) parts *= RM_COST;
+    for (const [k, cwd] of cwds.entries()) this.checkFolders(parts * ((k > 0 || rm ? 1 : 0) + ((cwd?.length ?? 0) >> 7)));
     this.step();
+  }
+
+  /** Charge the text that filling in `$PWD` makes. */
+  private fillFolders(text: string, cwds: Cwds): void {
+    const times = text.split(HERE).length - 1;
+    if (times > 0) for (const cwd of cwds) this.checkFolders((times * (cwd?.length ?? 0)) >> 6);
   }
 
   private checkFolders(count: number): void {
@@ -644,8 +663,13 @@ class Reader {
     if (first === "exit") return stay([]);
     if (first === "return" && this.functions > 0) {
       this.returns = this.union(this.returns, cwds);
-      // It does not run when its redirect fails.
-      return stay(words.some((w) => w.redirect !== undefined) ? cwds : []);
+      this.returnCount++;
+      // It does not run when its redirect fails, nor in `command -v return` or `return --help`.
+      return stay(words.some((w) => w.redirect !== undefined || /^-.*[a-z]/i.test(w.text)) ? cwds : []);
+    }
+    // In bash 3.2, one in a function ends the function and the loop that calls it.
+    if ((first === "break" || first === "continue") && this.loops === 0 && this.functions > 0) {
+      this.returns = this.union(this.returns, cwds);
     }
     if ((first === "break" || first === "continue") && this.loops > 0) {
       this.breaks = this.union(this.breaks, cwds);
@@ -899,6 +923,7 @@ class Reader {
   private nestedCode(text: string, cwds: Cwds, sameShell = false): Flow {
     if (!text.includes(HERE)) return this.nested(unmask(text), cwds, sameShell);
     this.checkFolders(text.length * (cwds.length - 1));
+    this.fillFolders(text, cwds);
     const flows = cwds.map((cwd) => this.nested(unmask(inFolder(text, cwd)), [cwd], sameShell));
     return { ok: this.union(...flows.map((f) => f.ok)), fail: this.union(...flows.map((f) => f.fail)), next: this.union(...flows.map((f) => f.next)) };
   }

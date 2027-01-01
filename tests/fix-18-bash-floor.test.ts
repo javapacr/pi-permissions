@@ -370,6 +370,11 @@ test("#18: return ends a function (RC-a90aacf6445c)", () => {
     "f() { cd app || return; cd ..; cat .npmrc; }; f", "function f { for i in 1 2; do cd app || return 1; cd ..; done; }; f; rm -rf ./*",
     "f() { (cd app || return 1; cd ..; cat .npmrc); }; f",
   ]);
+  blocks([
+    'f() { cd nope || { echo no; return 1; } >>"$LOG"; rm -rf *; }; f', "f() { if ! cd nope; then return 1; fi >/nope/log; rm -rf *; }; f",
+    "f() { cd nope || command -v return; rm -rf *; }; f", "f() { cd nope || return --help; rm -rf *; }; f",
+  ], RM, atHome);
+  passes(["f() { cd nope || { echo no; return 1; } >&2; rm -rf *; }; f", "f() { if ! cd nope; then return 1; fi 2>/dev/null; rm -rf *; }; f"], atHome);
   passes(["deploy() { cd ~/app || return 1; rm -rf *; }; deploy"], atHome);
   blocks([
     "f() { cd ~; return; }; f; cat .netrc", "f() { for i in 1; do cd ~; return; done; cd /tmp; }; f; cat .netrc",
@@ -387,7 +392,7 @@ test("#18: rtk and mise exec prefixes keep the command's text arguments (RC-5990
   passes(["rtk ls", "rtk proxy date", "mise exec -- date"], floorFor(HOME, `${HOME}/.aws`));
   blocks([
     "rtk read .netrc", "rtk cat .netrc", "rtk grep x .netrc", "rtk grep -f .netrc x", "rtk proxy cat .netrc", "mise exec -- cat .netrc", "mise exec -- grep x .netrc",
-    "rtk ls .ssh", "rtk git add .netrc", "rtk json .netrc", "rtk err grep .netrc", "mise exec .netrc -- x", "rtk grep x < .netrc", "rtk > .netrc ls", "rtk -v .netrc",
+    "rtk ls .ssh", "rtk git add .netrc", "rtk json .netrc", "rtk err grep .netrc", "mise exec .netrc -- x", "rtk grep x < .netrc", "rtk > .netrc ls", "rtk -v .netrc", "rtk test cat = .netrc", "mise exec $X@ -- echo .netrc",
   ], PROTECTED, atHome);
   blocks(["rtk rm -r '/etc'", "rtk proxy rm -r '/etc'", "mise exec -- rm -r '/etc'", "rtk git submodule foreach rm -r '/etc'"], RM);
 });
@@ -398,6 +403,7 @@ test("#18: break and continue do nothing in a subshell, function or pipe (RC-04b
     "for d in build; do f() { cd build || continue; rm -rf *; }; f; done", "for d in build; do ls | { cd build || break; rm -rf *; }; done",
   ], RM, atHome);
   blocks(["for a in 1; do for b in 1; do cd ~; (while x; do break; done); break 2; done; cd /tmp; done; cat .netrc",
+    "for d in 1; do f() { cd ~; break; cd /tmp; }; f; done; cat .netrc", // bash 3.2 leaves the function
     "for a in 1; do for b in 1; do cd ~; x && break 2; (while x; do break; done); cd /tmp; done; cd /tmp; done; cat .netrc"], PROTECTED);
   passes(["for d in build; do cd build || continue; rm -rf *; done", "for d in build; do (cd build || exit; rm -rf *); done", "for d in a; do (for e in b; do cd build || break; rm -rf *; done); done"], atHome);
 });
@@ -414,18 +420,18 @@ test("#18: PowerShell commands are not read as bash (RC-1df29a29edcc)", () => {
   blocks(["rm -rf /etc"], RM, powershell);
 });
 
-test("#18: names to skip, compared strings and printed globs are not opened", () => {
+test("#18: names to skip, and compared strings, are not opened", () => {
   passes([
     "zip -r /tmp/h.zip . -x '.ssh/*'", "zip -r /tmp/h.zip . -x '.ssh/*' '.aws/*' -q", "zip -x .ssh -r /tmp/h.zip .", "fd -E .ssh x", "fd -H -E .ssh -E .aws x", "fd -e ts -E .ssh", "tree -a -I .ssh", "tree -L 2 -I .ssh",
     "if [[ $name != .* ]]; then echo $name; fi", "for f in *; do [[ $f == .* ]] && continue; echo $f; done", '[ "$f" = .zshrc ]', 'test .zshrc = "$f"', "[[ -d x && $f == .ssh ]]",
   ], atHome); // RC-f4a7dfa96f6a, RC-d9fbaf458b7d
   blocks([
     "zip -r /tmp/h.zip .ssh", "zip -r /tmp/h.zip . -x a -q .ssh", "zip /tmp/h.zip -x a @ .netrc", "zip -P -x .netrc", "fd -E x . .ssh", "fd . -e -E .ssh", "fd . -x cat -E .netrc", "fd . -Hx cat -E .netrc",
-    "fd . -X cat -E .netrc", "fd . --exec cat -E .netrc", "fd . $X cat -E .netrc", "fd -E -E .ssh", "tree -o -I .ssh", "tree -I x .ssh", "curl -E .netrc x", "cat -E .netrc", "fd -- -E .ssh",
+    "fd . -X cat -E .netrc", "fd . --exec cat -E .netrc", "fd . $X cat -E .netrc", "fd -E -E .ssh", "tree -o -I .ssh", "tree --fromfile -LI 2 -I .netrc", "tree -LP 2 -I .ssh", "zip o.zip a -x $A .netrc", "zip o.zip a -x * .netrc", "fd -E $A -E .netrc", "tree -I x .ssh", "curl -E .netrc x", "cat -E .netrc", "fd -- -E .ssh",
     "[[ -f .netrc ]]", "[ .netrc -nt x ]", "[[ $f == x && -f .netrc ]]", '[ "$f" = x ] < .netrc', "[[ $f == $(cat .netrc) ]]",
   ], PROTECTED, atHome);
-  passes(["echo ~/.*", "echo ~/.zsh*", "echo $HOME/.*rc", "printf '%s\\n' ~/.*", "for f in 1; do echo ~/.*; done"]); // RC-0ccf25b37efb
-  blocks(["echo x > ~/.ss*/config", "echo ~/.ss*/*", "echo ~/.s*/id_rsa", "echo $(cat ~/.n*)", "echo ~/.ssh/*", "cd ~ && echo x >> .zsh*"], PROTECTED);
+  // The output of `echo` may be opened, so its globs still count (RC-0ccf25b37efb, left open in #43).
+  blocks(["cat $(echo ~/.netr*)", "printf -v f %s ~/.netr*", "echo x > ~/.ss*/config"], PROTECTED);
 });
 
 test("#18: a too-complex block names its cause, and needs a list to check (RC-d6af7aa9cf45, RC-1775ab0ef73b)", () => {
@@ -452,6 +458,9 @@ test("#18: many words or parts in many folders stay fast (RC-f085e5848ccf)", () 
   blocks([
     `${cds}\ncurl -d '${json}' x`, `${cds}\nbash -c "echo '${json.replaceAll('"', "")}' $PWD"`, `${cds}\nls ${many((i) => `../*${i}*/?*`)}`, `${cds}\nrm -r ${many((i) => `x${i}/*/*`)}`,
     `cd ${"abcdefg/".repeat(500)}; x ${"$PWD".repeat(50_000)}`, `${lines(9, (d) => `cd ${d} || true`)}\n${"if x; then y; fi;".repeat(3_000)}`,
+    `cd /${"b/".repeat(1_980)}; ${lines(8, (d) => `cd ${d} || true`)}\nx ${many((i) => `${i}`).slice(0, 1_500)}`, `cd /*/${"b/".repeat(20_000)}; ${lines(10, (d) => `cd ${d} || true`)}`,
+    `cd /${"b/".repeat(1_980)}; ${lines(14, (d) => `cd ${d} || true`)}`, `cd /*/${"b/".repeat(20_000)}; x ${many((i) => `${i}`)}`, `rm -r ${many((i) => `${i}${"/*".repeat(200)}`)}`,
+    `cd /${"b/".repeat(1_980)}; bash <<E\n${"$PWD".repeat(150_000)}\nE`, `${lines(9, (d) => `cd ${d} || true`)}\nrm -r ${many((i) => `${i}*`).slice(0, 100)}`,
   ], /too complex to check/);
   passes([`curl -d '${json}' x`, `cd a || true; curl -d '${json}' x`]);
   const ms = process.cpuUsage(start).user / 1000;

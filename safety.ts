@@ -757,10 +757,9 @@ function wordReason(
 }
 
 /** How a command uses a word: a path it may open; `text`, where a relative path
- * is not one it opens; `listed`, where it reads names only; `printed`, where
- * it shows the word, so the same as `text` for a path and `listed` for a glob in
- * one folder; or `remote`, where what follows a `:` is on another machine. */
-type WordRole = "path" | "text" | "listed" | "printed" | "remote";
+ * is not one it opens; `listed`, where it reads names only; or `remote`, where
+ * what follows a `:` is on another machine. */
+type WordRole = "path" | "text" | "listed" | "remote";
 
 const PRINTS = new Set(["echo", "printf"]);
 const LISTS = new Set(["ls", "eza", "du", "stat"]);
@@ -807,6 +806,9 @@ const SHORT_SKIPS = new Map([
 const FD_RUNS = /^-[^-]*[xX]|^--exec/;
 const COMPARES = /^(?:=|==|!=)$/;
 
+/** May the shell turn `text` into several words, or into an option? */
+const unknownWords = (text: string): boolean => text.includes(DYNAMIC) || hasGlob(text);
+
 /** Indexes of the words that `fd -E`, `tree -I` and `zip -x` skip. */
 function skippedNames(words: ShellWord[], start: number, name: string): number[] {
   const known = SHORT_SKIPS.get(name);
@@ -815,12 +817,16 @@ function skippedNames(words: ShellWord[], start: number, name: string): number[]
   const skipped: number[] = [];
   for (let k = 0; k < args.length; k++) {
     const text = words[args[k]!]!.text;
-    if (text === "--" || text.includes(DYNAMIC) || (name === "fd" && FD_RUNS.test(text))) break;
+    if (text === "--" || (name === "fd" && FD_RUNS.test(text))) break;
+    // More words, or a cluster such as `tree -LP`, whose values come later.
+    if (unknownWords(text) || (/^-[^-]./.test(text) && !known.flags.test(text))) break;
     const before = k === 0 ? "" : words[args[k - 1]!]!.text;
     if (text !== known.skip || (before.startsWith("-") && !known.flags.test(before))) continue;
     // `zip -x` takes every name up to the next option or `@`.
     do {
-      if (/^[-@]/.test(words[args[k + 1] ?? -1]?.text ?? "-")) break;
+      const value = words[args[k + 1] ?? -1]?.text ?? "-";
+      if (/^[-@]/.test(value)) break;
+      if (unknownWords(value)) return skipped;
       skipped.push(args[++k]!);
     } while (name === "zip");
   }
@@ -834,10 +840,11 @@ function programIndex(words: ShellWord[]): number {
   const word = (i: number): string | undefined => (words[i]?.redirect === undefined ? words[i]?.text : undefined);
   for (;;) {
     let next = at;
+    if (word(at) === "rtk" && word(at + 1) === "test") return at; // runs a test command
     if (word(at) === "rtk") next = /^(?:proxy|bypass)$/.test(word(at + 1) ?? "") ? at + 2 : at + 1;
     else if (word(at) === "mise" && /^(?:exec|x)$/.test(word(at + 1) ?? "")) {
       next = at + 2;
-      while (/^[^-].*@/.test(word(next) ?? "")) next++; // `node@22`
+      while (/^\w[\w.:/-]*@[\w.:/-]*$/.test(word(next) ?? "")) next++; // `node@22`
       next = word(next) === "--" ? next + 1 : at;
     }
     if (next === at || word(next) === undefined || word(next)!.startsWith("-")) return at;
@@ -881,8 +888,7 @@ function wordRoles(words: ShellWord[]): (i: number) => WordRole {
     if (redirect !== undefined) return redirect === "<<<" ? "text" : "path";
     if (i >= first && i < at && text.includes("@")) return "path"; // `mise exec node@22 --`
     if (i >= first && i <= at) return text.includes("/") ? "path" : "text";
-    if (texts.has(i)) return "text";
-    if (PRINTS.has(name)) return "printed";
+    if (texts.has(i) || PRINTS.has(name)) return "text";
     // A side of a comparison is a string, or a pattern in `[[`.
     const compares = name === "[[" || name === "[" || name === "test";
     if (compares && [words[i - 1], words[i + 1]].some((w) => w !== undefined && COMPARES.test(w.text))) return "text";
@@ -1022,14 +1028,6 @@ function usesMacAlias(abs: string, realpath: Realpath): boolean {
   return below !== undefined && ALIAS_NAMES.some((name) => globSegmentMatches(top!.toLowerCase(), name) || globSegmentMatches(top!, name));
 }
 
-/** Is glob path `abs` (masked) a glob in one folder that is not protected itself? */
-function showsNamesOnly(abs: string, entries: FloorEntry[], realpath: Realpath): boolean {
-  const dir = dirname(abs);
-  if (hasGlob(dir)) return false;
-  const plain = unmask(dir);
-  return findEntry([plain, realpath.of(plain)], entries, (form, p) => p === form || p.startsWith(form + "/")) === undefined;
-}
-
 /** The protected path `word` names or lies beneath, trying the whole word and
  * the parts a program may read as a path (`--file=P`, `-iP`, `@P`, `P:/mnt`). */
 function protectedWord(
@@ -1044,16 +1042,15 @@ function protectedWord(
   if (literal) return literal.path;
   // A web address is not split: what follows its `=` or `:` is not a local path.
   const separator = /^https?:\/\//i.test(word) ? /(?!)/ : role === "remote" ? /[=,;@<]|:.*/s : /[=:,;@<]/;
-  const isText = role === "text" || role === "printed";
   const parts = new Set(word.split(separator));
   if (/^-[A-Za-z].*[./]/.test(word)) parts.add(word.slice(2));
   if (!word.startsWith("-")) parts.add(word);
   for (const part of parts) {
-    if (part.startsWith("-") || (isText && !part.startsWith("/"))) continue;
+    if (part.startsWith("-") || (role === "text" && !part.startsWith("/"))) continue;
     for (const abs of candidates(part, cwd, realpath)) {
-      if (!isText && usesMacAlias(abs, realpath)) return ALIAS;
+      if (role !== "text" && usesMacAlias(abs, realpath)) return ALIAS;
       if (hasGlob(abs)) {
-        if (role === "listed" || (role === "printed" && showsNamesOnly(abs, entries, realpath))) continue;
+        if (role === "listed") continue;
         const hit = entries.find((e) => globHits(abs, e, "beneath"));
         if (hit) return hit.path;
         continue;
