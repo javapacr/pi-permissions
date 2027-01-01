@@ -6,7 +6,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SPAWN_POLICY_ENV, activeAgentName, readSpawnPolicy } from "../spawn.ts";
@@ -367,7 +367,65 @@ test("#23 a looser sibling in the same runner does not loosen another child's ag
       assert.deepEqual({ mode, agentModes, spawnedModes }, {
         mode: "default", agentModes: { strict: "default", helper: "default" }, spawnedModes: { worker: "default" },
       });
+      for (const agent of ["worker", "other"]) assert.equal(await first.toolCall("subagent", task(agent)), undefined);
+      const later = readSpawnPolicy()!;
+      assert.deepEqual([later.mode, later.spawnedModes], ["default", { worker: "default", other: "default" }], "also when the looser one publishes again");
     });
+  });
+});
+
+test("#23 a foreground child that loads the extension does not loosen its parent's policy", async () => {
+  await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] }, children: { agentModes: { loose: "bypassPermissions" } } } }, async (h) => {
+    await h.sessionStart();
+    assert.equal(await h.toolCall("subagent", { ...task("loose"), async: false }), undefined);
+    await withHarness({ env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! }, systemPrompt: tag("loose") }, async (child) => {
+      await child.sessionStart();
+      await child.agentStart({ customPrompt: tag("loose") });
+      for (const agent of ["a", "b"]) assert.equal(await child.toolCall("subagent", task(agent)), undefined);
+      assert.equal(readSpawnPolicy()?.mode, "default");
+    });
+  });
+});
+
+test("#23 a child that cannot see its file still honours a stricter inherited mode", async () => {
+  const policy = JSON.stringify({ pid: 1, mode: "bypassPermissions", agentModes: {}, spawnedModes: { worker: "bypassPermissions" } });
+  await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: policy, PI_SUBAGENT_EXTENSION_BINDINGS: binding("default") } }, async (h) => {
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: tag("worker") });
+    assert.equal(await bashBlocked(h), true);
+  });
+});
+
+test("#23 a removed worktree does not tighten later starts", async () => {
+  await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
+    const tree = mkdtempSync(join(h.home, "wt-"));
+    h.writeAgentDef("worker.md", { name: "worker", permissionMode: "bypassPermissions" });
+    await h.sessionStart();
+    assert.equal(await h.toolCall("subagent", { ...task("worker"), cwd: tree }), undefined);
+    assert.equal(readSpawnPolicy()?.spawnedModes?.worker, "default");
+    rmSync(tree, { recursive: true });
+    assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+    assert.equal(readSpawnPolicy()?.spawnedModes?.worker, "bypassPermissions");
+  });
+});
+
+test("#23 a child without a record, a tag or a plain name stays strict", async () => {
+  const policy = (extra: object) => ({ [SPAWN_POLICY_ENV]: JSON.stringify({ pid: 1, mode: "default", agentModes: {}, ...extra }) });
+  await withHarness({ child: true, env: policy({}) }, async (h) => {
+    h.write(".pi/agents/r.md", agentFile("name: reviewer\naliases: worker\npermissionMode: bypassPermissions"));
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: tag("worker") });
+    assert.equal(await bashBlocked(h), true, "another agent's alias");
+  });
+  await withHarness({ child: true, env: policy({ mode: "bypassPermissions", spawnedModes: { worker: "default" } }) }, async (h) => {
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: "no tag" });
+    assert.equal(await bashBlocked(h), true, "no tag: might be the recorded worker");
+  });
+  await withHarness({ child: true, env: policy({}) }, async (h) => {
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: tag("constructor") });
+    assert.equal(readSpawnPolicy()?.mode, "default", "an Object.prototype name");
   });
 });
 
@@ -484,7 +542,7 @@ test("#23 a looping symlink does not hide the other agent files", async () => {
   });
 });
 
-test("#23 recorded modes and approvals are dropped on a mode change and a config reload", async () => {
+test("#23 a mode change and a config reload drop approvals and keep the records", async () => {
   for (const change of ["mode", "config"]) {
     await withHarness({ fakeWatch: true, flags: { "permission-mode": "default" } }, async (h) => {
       h.writeAgentDef("worker.md", { name: "worker", permissionMode: "default" });
@@ -498,7 +556,7 @@ test("#23 recorded modes and approvals are dropped on a mode change and a config
         h.fireWatchEvent(join(h.cwd, ".pi"), "permissions.json");
         await h.toolCall("read", { path: "a" });
       }
-      assert.deepEqual(readSpawnPolicy(), { pid: process.pid, mode: "default", agentModes: {}, spawnedModes: {} }, change);
+      assert.deepEqual(readSpawnPolicy(), { pid: process.pid, mode: "default", agentModes: {}, spawnedModes: { worker: "default" } }, change);
       assert.equal((await h.toolCall("subagent_launch", launch("worker"))).block, true, `${change}: asks again`);
     });
   }

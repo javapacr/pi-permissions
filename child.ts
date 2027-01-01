@@ -298,6 +298,8 @@ export type ResolveModeInput = AgentOverrideInput & {
   policyModes?: Record<string, PermissionMode>;
   /** In a child: the mode its parent recorded when it started this agent (spawn policy). */
   recorded?: PermissionMode | undefined;
+  /** In a child: the parent's own mode; a record that differs from it came from a mode set for the agent. */
+  parentMode?: PermissionMode | undefined;
   /** The mode an agent without its own one gets. */
   inherited?: PermissionMode | undefined;
   onRemoved?: (warning: string) => void;
@@ -338,12 +340,12 @@ function perAgentMode(input: ResolveModeInput): PermissionMode | undefined {
  *
  * A child may see other files than its parent did (a worktree, another
  * project), so the mode the parent recorded for it also counts: the stricter of
- * the two, or the recorded one alone when the child sees neither a mode nor a
- * file for itself.
+ * the two, or the recorded one alone when it was set for this agent and the
+ * child sees neither a mode nor a file for itself.
  */
 export function resolveChildMode(input: ResolveModeInput): PermissionMode {
   const own = perAgentMode(input);
-  if (input.recorded && !own && !agentDefinition(input)) return input.recorded;
+  if (input.recorded && input.recorded !== input.parentMode && !own && !agentDefinition(input)) return input.recorded;
   const mode = own ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);
   return strictestMode(mode, input.recorded)!;
 }
