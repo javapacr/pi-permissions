@@ -180,7 +180,8 @@ Bash titles carry a risk annotation (⚠️ DANGEROUS recursive-delete-outside-p
 Children have no TUI, so they can never prompt. Policy (decision D8):
 
 - **Mode inheritance — snapshot at spawn.** The parent keeps its current mode and its per-agent modes in its own environment (`PI_PERMISSIONS_SPAWN_POLICY`), which every background child inherits, whatever started it: single `subagent`, `tasks`, `chain` or `subagent_workflow`. A `subagent` call also carries the mode in pi-subagents' `extensionBindings` (`pi-permissions/1` namespace). A workflow script can write that binding too, so the child takes the stricter of the two. The child reads both once at startup.
-- **Resolution order** (same resolver both sides): config `children.agentModes[agent]` > agent-definition frontmatter `permissionMode` > inherited snapshot > **rules-on-bypass floor** (deny + safety floor + ask-as-fail-closed enforced, everything else allowed). When an agent has several `agentModes` entries (its name and an alias, or the parent's and the child's own config), the strictest one counts. Flags and `defaultMode` are ignored in children.
+- **Resolution order** (same resolver both sides): config `children.agentModes[agent]` > agent-definition frontmatter `permissionMode` > inherited snapshot > **rules-on-bypass floor** (deny + safety floor + ask-as-fail-closed enforced, everything else allowed). When an agent has several `agentModes` entries (its name and an alias, or the parent's and the child's own config), the strictest one counts. The parent also hands down the modes of agents it started, so a pin in an agent file the child cannot see still holds; that can only tighten a file the child does see. Flags and `defaultMode` are ignored in children.
+- **Which agent file counts** follows pi-subagents: a file needs `name` and `description`, an exact name beats an alias in a nearer directory, and the file's own name means nothing.
 - **Which agent a child is** comes from the `<active_agent>` tag pi-subagents puts at the start of the agent's system prompt. If it is missing, the child takes the strictest of the inherited mode and all `children.agentModes` entries.
 - **Ask degrades to fail-closed**, with a reason directing the model to surface the request:
 
@@ -216,6 +217,7 @@ Children have no TUI, so they can never prompt. Policy (decision D8):
 - **Starts with no tool call behind them** (schedule ticks, auto-resume, `/prompt-workflow`, RPC) and `subagent_resume`: background children still get their mode, but `Agent(name)` rules and the foreground check do not apply.
 - **`subagent_refine`** starts the `reviewer` agent in the foreground itself, without an agent or mode check.
 - **Shell commands a spawn carries** (`gate`, `acceptance.verify`) and a script's `runs.host` commands are not matched against `Bash` rules. In a prompting mode, a workflow child with such commands always asks.
+- **A child's `tasks` call or workflow with `worktree: true`**: an agent pinned only in an uncommitted agent file is not found from the worktree, so that grandchild runs in the child's mode. Use `children.agentModes` for such agents.
 - **`agentScope`** is not considered: when a project and a user agent share a name, the project file's `permissionMode` and `async` count.
 - **A workflow script started inside a child** can run a foreground child (`async: false`) without the foreground check.
 - **`Agent(name)` rules match the name used in the call**, not the agent's aliases.

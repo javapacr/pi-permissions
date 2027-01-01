@@ -20,7 +20,7 @@
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { getModeMeta, isValidMode, REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE } from "./modes.ts";
 import type { PermissionMode } from "./modes.ts";
 import type { CanonicalTarget, ParsedRule } from "./types.ts";
@@ -118,12 +118,17 @@ function parseFrontmatter(content: string): Record<string, string> {
   return fields;
 }
 
-/** Every name a definition file answers to: file name, `name`, `package.name` and aliases. */
-function definitionNames(filePath: string, fm: Record<string, string>): string[] {
-  const stem = filePath.split(sep).pop()!.replace(/\.md$/i, "");
-  const name = fm["name"] || stem;
-  const aliases = (fm["aliases"] ?? fm["alias"] ?? "").split(",").map((a) => a.trim());
-  return [...new Set([stem, name, fm["package"] ? `${fm["package"]}.${name}` : "", ...aliases])].filter(Boolean);
+/**
+ * The names a definition file answers to, in pi-subagents' order of preference:
+ * its full name (`package.name`), `name`, aliases. The file name is not one.
+ * Undefined for a file pi-subagents skips: no `name` or no `description` (only
+ * the key is checked, as a block description reads empty here).
+ */
+function definitionNames(fm: Record<string, string>): { full: string; local: string; aliases: string[] } | undefined {
+  const local = fm["name"];
+  if (!local || fm["description"] === undefined) return undefined;
+  const aliases = (fm["aliases"] ?? fm["alias"] ?? "").split(",").map((a) => a.trim()).filter(Boolean);
+  return { full: fm["package"] ? `${fm["package"]}.${local}` : local, local, aliases };
 }
 
 /**
@@ -170,7 +175,8 @@ function getPiAgentDirSafe(explicit: string | undefined): string {
 
 /**
  * Markdown files under an agent dir, nested ones included, as pi-subagents
- * finds them. A legacy `.agents` dir also holds `skills/`, which are no agents.
+ * finds them: without nested projects or repositories. A legacy `.agents` dir
+ * also holds `skills/`, which are no agents.
  */
 function definitionFiles(dir: string, skipSkills = basename(dir) === ".agents", seen = new Set<string>()): string[] {
   try {
@@ -180,39 +186,46 @@ function definitionFiles(dir: string, skipSkills = basename(dir) === ".agents", 
     return readdirSync(dir).sort().flatMap((entry) => {
       const full = join(dir, entry);
       if (/\.md$/i.test(entry)) return entry.endsWith(".chain.md") ? [] : [full];
-      if (entry.startsWith(".") || entry === "node_modules" || (skipSkills && entry === "skills")) return [];
-      return statSync(full, { throwIfNoEntry: false })?.isDirectory() ? definitionFiles(full, false, seen) : [];
+      if (entry.startsWith(".") || entry === "node_modules" || entry === "sync-backups" || (skipSkills && entry === "skills")) return [];
+      const nested = [".git", ".pi", ".agents"].some((marker) => existsSync(join(full, marker)));
+      return !nested && isDirectory(full) ? definitionFiles(full, false, seen) : [];
     });
   } catch {
     return []; // unreadable dir
   }
 }
 
-/** The first definition file matching the named agent, in precedence order. */
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false; // broken or looping symlink: skip this entry, not the whole dir
+  }
+}
+
+/**
+ * The definition file pi-subagents would run for this name. An exact name in
+ * any dir beats an alias in an earlier one; the first dir with a match is
+ * authoritative, absent fields included; in one dir the last file wins.
+ */
 export function agentDefinition(
   input: AgentOverrideInput,
 ): { names: string[]; fields: Record<string, string> } | undefined {
   if (!input.agentName) return undefined;
-  for (const dir of agentOverrideDirs(input)) {
-    // Prefer the canonical <name>.md, then scan the dir (name/aliases may
-    // live in a differently-named file). Definition dirs are small.
-    const candidates = new Set([join(dir, `${input.agentName}.md`), ...definitionFiles(dir)]);
-    for (const filePath of candidates) {
-      let content: string;
-      try {
-        content = readFileSync(filePath, "utf8");
-      } catch {
-        continue;
-      }
-      const fields = parseFrontmatter(content);
-      const names = definitionNames(filePath, fields);
-      // First MATCHING file terminates the scan (pi-subagents name
-      // resolution: a project definition shadows a user one); its fields are
-      // authoritative, absent ones included; lower-precedence files never leak.
-      if (names.includes(input.agentName)) return { names, fields };
+  const wanted = input.agentName;
+  const found = agentOverrideDirs(input).flatMap((dir) => definitionFiles(dir).reverse().flatMap((filePath) => {
+    try {
+      const fields = parseFrontmatter(readFileSync(filePath, "utf8"));
+      const names = definitionNames(fields);
+      return names ? [{ ...names, fields }] : [];
+    } catch {
+      return []; // unreadable file
     }
-  }
-  return undefined;
+  }));
+  const match = found.find(({ full }) => full === wanted)
+    ?? found.find(({ local }) => local === wanted)
+    ?? found.find(({ aliases }) => aliases.includes(wanted));
+  return match && { names: [...new Set([match.full, match.local, ...match.aliases])], fields: match.fields };
 }
 
 /**
@@ -230,8 +243,12 @@ export function agentNames(input: AgentOverrideInput): string[] {
 }
 
 export type ResolveModeInput = AgentOverrideInput & {
-  /** Per-agent modes handed down by the parent (spawn policy). */
+  /** `children.agentModes` handed down by the parent (spawn policy). */
   policyModes?: Record<string, PermissionMode>;
+  /** Modes of pinned agents the parent started (spawn policy): fill in for an agent file this process cannot see. */
+  spawnedModes?: Record<string, PermissionMode>;
+  /** The mode an agent without its own one gets. */
+  inherited?: PermissionMode | undefined;
   onRemoved?: (warning: string) => void;
 };
 
@@ -244,7 +261,9 @@ function currentMode(mode: PermissionMode, source: string, onRemoved?: (warning:
 
 /**
  * The named agent's own mode: config `children.agentModes` (the strictest entry
- * when several of its names have one) > frontmatter `permissionMode`.
+ * when several of its names have one) > frontmatter `permissionMode`. A mode the
+ * parent recorded can only make a visible agent file stricter: it may come from
+ * another project's agent of the same name.
  */
 export function perAgentMode(input: ResolveModeInput): PermissionMode | undefined {
   if (!input.agentName) return undefined;
@@ -258,8 +277,12 @@ export function perAgentMode(input: ResolveModeInput): PermissionMode | undefine
     if (mode && (!winner || strictestMode(mode, winner.mode) !== winner.mode)) winner = { name, mode };
   }
   if (winner) return currentMode(winner.mode, `children.agentModes.${winner.name}`, input.onRemoved);
-  const frontmatter = frontmatterAgentMode(input);
-  return frontmatter && currentMode(frontmatter, `permissionMode of agent ${input.agentName}`, input.onRemoved);
+  const definition = agentDefinition(input);
+  const spawned = strictestMode(...agentNames(input).map((name) =>
+    input.spawnedModes && Object.hasOwn(input.spawnedModes, name) ? input.spawnedModes[name] : undefined));
+  const own = validModeOrUndefined(definition?.fields["permissionMode"]) ?? (definition && spawned ? input.inherited : undefined);
+  const mode = strictestMode(own, spawned);
+  return mode && currentMode(mode, `permissionMode of agent ${input.agentName}`, input.onRemoved);
 }
 
 /**
@@ -268,7 +291,7 @@ export function perAgentMode(input: ResolveModeInput): PermissionMode | undefine
  * source that names the removed mode (#21) yields its fallback, and
  * `onRemoved` gets the warning.
  */
-export function resolveChildMode(input: ResolveModeInput & { inherited?: PermissionMode | undefined }): PermissionMode {
+export function resolveChildMode(input: ResolveModeInput): PermissionMode {
   return perAgentMode(input)
     ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);
 }

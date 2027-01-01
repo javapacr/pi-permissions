@@ -157,7 +157,7 @@ export function boot(opts: HarnessOptions = {}) {
     writeAgentDef: (file: string, frontmatter: Record<string, string>) => {
       const dir = join(cwd, ".pi", "agents");
       mkdirSync(dir, { recursive: true });
-      const lines = Object.entries(frontmatter).map(([k, v]) => `${k}: ${v}`);
+      const lines = Object.entries({ description: "test agent", ...frontmatter }).map(([k, v]) => `${k}: ${v}`);
       writeFileSync(join(dir, file), `---\n${lines.join("\n")}\n---\n\nAgent body.\n`);
     },
 

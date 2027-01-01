@@ -12,7 +12,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentDefinition, validModeOrUndefined, type AgentOverrideInput, type EnvLike } from "./child.ts";
+import { agentDefinition, configAgentModes, validModeOrUndefined, type AgentOverrideInput, type EnvLike } from "./child.ts";
 import type { PermissionMode } from "./modes.ts";
 import type { CanonicalTarget, ParsedRule } from "./types.ts";
 
@@ -26,8 +26,10 @@ export type SpawnPolicy = {
   pid: number;
   /** Mode children started from that process inherit. */
   mode: PermissionMode;
-  /** Per-agent modes the publisher resolved. */
+  /** The publisher's `children.agentModes`. */
   agentModes: Record<string, PermissionMode>;
+  /** Modes of agents the publisher started that had their own; see ResolveModeInput. */
+  spawnedModes?: Record<string, PermissionMode>;
   /** Set by a child: the mode it was itself handed, for siblings in the same runner. */
   upstream?: PermissionMode | null;
 };
@@ -37,13 +39,10 @@ export function readSpawnPolicy(env: EnvLike = process.env): SpawnPolicy | undef
     const raw = JSON.parse(env[SPAWN_POLICY_ENV] ?? "null") as Partial<SpawnPolicy> | null;
     const mode = validModeOrUndefined(raw?.mode);
     if (!raw || !mode) return undefined;
-    const agentModes: Record<string, PermissionMode> = {};
-    for (const [agent, value] of Object.entries(raw.agentModes ?? {})) {
-      const valid = validModeOrUndefined(value);
-      if (valid) agentModes[agent] = valid;
-    }
+    const agentModes = configAgentModes({ agentModes: raw.agentModes });
+    const spawnedModes = configAgentModes({ agentModes: raw.spawnedModes });
     const upstream = raw.upstream === undefined ? {} : { upstream: validModeOrUndefined(raw.upstream) ?? null };
-    return { pid: Number(raw.pid), mode, agentModes, ...upstream };
+    return { pid: Number(raw.pid), mode, agentModes, spawnedModes, ...upstream };
   } catch {
     return undefined;
   }
@@ -121,19 +120,22 @@ export function spawnTargets(target: CanonicalTarget, input: Record<string, unkn
 
 /**
  * Whether pi-subagents runs this launch inside the calling process, where it
- * loads no permission extension: the call's `async`, else the agent file's,
+ * loads no permission extension: never from the top level with
+ * `forceTopLevelAsync`, otherwise the call's `async`, else the agent file's,
  * else `asyncByDefault`.
  */
-export function runsForeground(async: unknown, agent: AgentOverrideInput, agentDir: string): boolean {
+export function runsForeground(async: unknown, agent: AgentOverrideInput, agentDir: string, topLevel: boolean): boolean {
+  let config: { asyncByDefault?: unknown; forceTopLevelAsync?: unknown } | null = null;
+  try {
+    config = JSON.parse(readFileSync(join(agentDir, "extensions", "subagent", "config.json"), "utf8"));
+  } catch {
+    // no config: background is pi-subagents' default
+  }
+  if (topLevel && config?.forceTopLevelAsync === true) return false;
   if (typeof async === "boolean") return !async;
   const declared = agentDefinition(agent)?.fields["async"];
   if (declared === "true" || declared === "false") return declared === "false";
-  try {
-    const config = JSON.parse(readFileSync(join(agentDir, "extensions", "subagent", "config.json"), "utf8")) as { asyncByDefault?: unknown };
-    return config?.asyncByDefault === false;
-  } catch {
-    return false; // no config: background is pi-subagents' default
-  }
+  return config?.asyncByDefault === false;
 }
 
 /** The first deny or ask rule that names an agent; bare `Agent` rules match without a name. */

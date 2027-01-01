@@ -135,11 +135,11 @@ test("agent frontmatter: CRLF files and trailing comments keep their permissionM
     ["worker.md", crlf(`${OLD}\t# old`), "worker", [warning]],
     ["worker.md", lf("default # prompts"), "worker", []],
     // The key right before the closing --- (its \r has no \n after it once the block is cut).
-    ["worker.md", `---\r\nname: worker\r\npermissionMode: ${OLD}\r\n---\r\n`, "worker", [warning]],
-    ["worker.md", "---\r\nname: worker\r\npermissionMode: default\r\n---\r\n", "worker", []],
-    ["worker.md", "---\r\nname: worker\r\npermissionMode: default # c\r\n---\r\n", "worker", []],
-    ["other.md", "---\r\npermissionMode: default\r\nname: worker\r\n---\r\n", "worker", []],
-    ["other.md", "---\r\npermissionMode: default\r\nname: x\r\naliases: helper, hand\r\n---\r\n", "hand", []],
+    ["worker.md", `---\r\ndescription: d\r\nname: worker\r\npermissionMode: ${OLD}\r\n---\r\n`, "worker", [warning]],
+    ["worker.md", "---\r\ndescription: d\r\nname: worker\r\npermissionMode: default\r\n---\r\n", "worker", []],
+    ["worker.md", "---\r\ndescription: d\r\nname: worker\r\npermissionMode: default # c\r\n---\r\n", "worker", []],
+    ["other.md", "---\r\ndescription: d\r\npermissionMode: default\r\nname: worker\r\n---\r\n", "worker", []],
+    ["other.md", "---\r\ndescription: d\r\npermissionMode: default\r\nname: x\r\naliases: helper, hand\r\n---\r\n", "hand", []],
   ];
   for (const [file, content, agent, expected] of cases) {
     const label = JSON.stringify([file, content, agent]);

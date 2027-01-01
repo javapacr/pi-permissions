@@ -846,3 +846,6 @@ through `sendCustomMessage(..., {triggerTurn:true})` and never emits the event;
 - Known limit: an approved `tasks` call that dies before its launches leaves its approvals until the next
   mode change or reload; a later workflow child with the same agent and task text then does not prompt.
   Deny rules still apply.
+- `agentModes` and `spawnedModes` are separate in the policy: the first is config and always wins; the second
+  holds the modes of pinned agents the parent started. Merging them made an unpinned agent look pinned to the
+  parent's mode, so a strict child could start it in bypass. A child passes them on capped at its own mode.

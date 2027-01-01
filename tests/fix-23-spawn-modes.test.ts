@@ -6,7 +6,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SPAWN_POLICY_ENV, activeAgentName, readSpawnPolicy } from "../spawn.ts";
@@ -95,8 +95,8 @@ test("#23 a pin on an alias holds for the agent's real name", async () => {
 
 test("#23 an agent file in a subfolder is found, skills are not", async () => {
   await withHarness({}, async (h) => {
-    h.write(".pi/agents/team/impl.md", "---\nname: worker\nasync: false\npermissionMode: default\n---\n");
-    h.write(".agents/skills/x/scout.md", "---\nname: scout\npermissionMode: default\n---\n");
+    h.write(".pi/agents/team/impl.md", "---\nname: worker\ndescription: d\nasync: false\npermissionMode: default\n---\n");
+    h.write(".agents/skills/x/scout.md", "---\nname: scout\ndescription: d\npermissionMode: default\n---\n");
     await h.sessionStart();
     assert.match((await h.toolCall("subagent", task("worker"))).reason, /foreground/);
     assert.equal(await h.toolCall("subagent", { ...task("scout"), async: false }), undefined);
@@ -155,14 +155,15 @@ test("#23 a child applies the pins it was handed to its own spawns", async () =>
 
 test("#23 the agent is looked up in the spawn's own cwd", async () => {
   await withHarness({}, async (h) => {
-    h.write("sub/.pi/agents/worker.md", "---\nname: worker\npermissionMode: default\n---\n");
+    h.write("sub/.pi/agents/worker.md", "---\nname: worker\ndescription: d\npermissionMode: default\n---\n");
     h.writeAgentDef("worker.md", { name: "worker", permissionMode: "bypassPermissions" });
     await h.sessionStart();
     assert.equal(await h.toolCall("subagent", { ...task("worker"), async: false }), undefined);
     assert.equal((await h.toolCall("subagent", { ...task("worker"), cwd: "sub", async: false })).block, true);
     assert.equal((await h.toolCall("subagent_launch", launch("worker", { cwd: join(h.cwd, "sub"), async: false }))).block, true);
     assert.equal(await h.toolCall("subagent_launch", launch("worker", { cwd: join(h.cwd, "sub") })), undefined);
-    assert.equal(readSpawnPolicy()?.agentModes.worker, "default", "strictest of the two definitions");
+    assert.equal(await h.toolCall("subagent_launch", launch("worker")), undefined);
+    assert.equal(readSpawnPolicy()?.spawnedModes?.worker, "default", "strictest of the two definitions, whatever the order");
   });
 });
 
@@ -196,6 +197,99 @@ test("#23 activeAgentName reads only the start of the launch-owned prompt parts"
   assert.equal(activeAgentName({ customPrompt: tag("fake"), appendSystemPrompt: tag("real") }), "real");
   assert.equal(activeAgentName({ customPrompt: `Docs mention ${tag("fake")}` }), undefined);
   assert.equal(activeAgentName(undefined), undefined);
+});
+
+const agentFile = (fields: string) => `---\n${fields}\ndescription: d\n---\n`;
+/** The mode this parent hands a single-agent spawn. */
+const spawnMode = async (h: Harness, agent: string) => {
+  const input: Record<string, unknown> = { ...task(agent), async: true };
+  assert.equal(await h.toolCall("subagent", input), undefined);
+  return (input.extensionBindings as Record<string, { mode: string }>)[NS]!.mode;
+};
+/** Boot `scout` with the policy `parent` leaves, and return the mode it hands its own `worker`. */
+async function nestedMode(parent: HarnessOptions, spawn: (h: Harness) => Promise<void>, workerFile?: string) {
+  let mode = "";
+  await childOf(parent, spawn, { agent: "scout", config: { permissions: { allow: ["Agent"] } } }, async (h) => {
+    if (workerFile) h.write(".pi/agents/worker.md", workerFile);
+    mode = await spawnMode(h, "worker");
+  });
+  return mode;
+}
+
+test("#23 an unpinned agent the parent started is not handed down as pinned", async () => {
+  const scoutPinned = { projectConfig: { children: { agentModes: { scout: "default" } } } };
+  const spawn = async (h: Harness) => void await h.toolCall("subagent", { tasks: [task("worker"), task("scout")] });
+  assert.equal(await nestedMode(scoutPinned, spawn), "default");
+});
+
+test("#23 a mode recorded for one project's agent cannot loosen another project's agent of that name", async () => {
+  for (const pin of ["bypassPermissions", "acceptEdits", undefined]) {
+    const spawn = async (h: Harness) => {
+      h.writeAgentDef("worker.md", { name: "worker", ...(pin ? { permissionMode: pin } : {}) });
+      assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+    };
+    assert.equal(await nestedMode({}, spawn, agentFile("name: worker\npermissionMode: default")), "default", `own pin, recorded ${pin}`);
+    const strictScout = { projectConfig: { children: { agentModes: { scout: "default" } } } };
+    assert.equal(await nestedMode(strictScout, spawn, agentFile("name: worker")), "default", `no pin, recorded ${pin}`);
+    assert.equal(await nestedMode(strictScout, spawn), "default", `file not visible, recorded ${pin}`);
+  }
+});
+
+test("#23 a pinned agent whose file the child cannot see keeps its pin, looser ones included", async () => {
+  await childOf({ flags: { "permission-mode": "acceptEdits" }, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
+    h.writeAgentDef("worker.md", { name: "worker", permissionMode: "bypassPermissions" });
+    assert.equal(await h.toolCall("subagent_launch", launch("worker")), undefined);
+  }, { agent: "worker" }, async (h) => assert.equal(await bashBlocked(h), false));
+});
+
+test("#23 the agent file is the one pi-subagents runs", async () => {
+  const pin = "permissionMode: default";
+  const cases: Array<[string, Record<string, string>, string, string, Record<string, unknown>?]> = [
+    ["notes named like the agent", { ".pi/agents/docs/worker.md": "Just notes.", ".pi/agents/impl.md": agentFile(`name: worker\n${pin}`) }, "worker", "default"],
+    ["a file without a description", { ".pi/agents/a.md": "---\nname: worker\n---\n", ".pi/agents/b.md": agentFile(`name: worker\n${pin}`), ".pi/agents/c.md": "---\nname: worker\n---\n" }, "worker", "default"],
+    ["a block description", { ".pi/agents/a.md": `---\nname: worker\ndescription:\n  text\n${pin}\n---\n` }, "worker", "default"],
+    ["another agent's file name", { ".pi/agents/a/worker.md": agentFile("name: lead"), ".pi/agents/z.md": agentFile(`name: worker\n${pin}`) }, "worker", "default"],
+    ["a name beats an alias in a nearer dir", { ".pi/agents/a.md": agentFile("name: lead\naliases: worker"), ".agents/worker.md": agentFile(`name: worker\n${pin}`) }, "worker", "default"],
+    ["config for a file name", { ".pi/agents/worker.md": agentFile(`name: helper\n${pin}`) }, "helper", "default", { worker: "bypassPermissions" }],
+    ["the last file of a dir wins", { ".pi/agents/a.md": agentFile("name: worker"), ".pi/agents/b.md": agentFile(`name: worker\n${pin}`) }, "worker", "default"],
+    ["nested repositories are skipped", { ".pi/agents/repo/.git": "", ".pi/agents/repo/z.md": agentFile("name: worker"), ".pi/agents/a.md": agentFile(`name: worker\n${pin}`) }, "worker", "default"],
+  ];
+  for (const [label, files, agent, expected, agentModes] of cases) {
+    await withHarness({ projectConfig: { children: { agentModes: agentModes ?? {} } } }, async (h) => {
+      for (const [file, content] of Object.entries(files)) h.write(file, content);
+      await h.sessionStart();
+      assert.equal(await spawnMode(h, agent), expected, label);
+    });
+  }
+});
+
+test("#23 a looping symlink does not hide the other agent files", async () => {
+  await withHarness({}, async (h) => {
+    h.write(".pi/agents/x.md", agentFile("name: worker\npermissionMode: default"));
+    symlinkSync("loop", join(h.cwd, ".pi/agents/loop"));
+    await h.sessionStart();
+    assert.equal(await spawnMode(h, "worker"), "default");
+  });
+});
+
+test("#23 recorded modes and approvals are dropped on a mode change and a config reload", async () => {
+  for (const change of ["mode", "config"]) {
+    await withHarness({ fakeWatch: true, flags: { "permission-mode": "default" } }, async (h) => {
+      h.writeAgentDef("worker.md", { name: "worker", permissionMode: "default" });
+      await h.sessionStart();
+      h.choices.push("Allow now");
+      assert.equal(await h.toolCall("subagent", { tasks: [task("worker")] }), undefined);
+      assert.deepEqual(readSpawnPolicy()?.spawnedModes, { worker: "default" });
+      if (change === "mode") for (let i = 0; i < 3; i++) await h.cycleMode(); // back to default
+      else {
+        h.write(".pi/permissions.json", "{}");
+        h.fireWatchEvent(join(h.cwd, ".pi"), "permissions.json");
+        await h.toolCall("read", { path: "a" });
+      }
+      assert.deepEqual(readSpawnPolicy(), { pid: process.pid, mode: "default", agentModes: {}, spawnedModes: {} }, change);
+      assert.equal((await h.toolCall("subagent_launch", launch("worker"))).block, true, `${change}: asks again`);
+    });
+  }
 });
 
 // ---------------------------------------------------------- Agent rules
@@ -322,6 +416,17 @@ test("#23 foreground is also found in the agent file and pi-subagents' config", 
     await h.sessionStart();
     assert.equal((await h.toolCall("subagent_launch", launch("worker"))).block, true);
   });
+});
+
+test("#23 forceTopLevelAsync keeps a top-level child in the background", async () => {
+  for (const child of [false, true]) {
+    await withHarness({ ...pinned, child }, async (h) => {
+      mkdirSync(join(h.agentDir, "extensions", "subagent"), { recursive: true });
+      writeFileSync(join(h.agentDir, "extensions", "subagent", "config.json"), JSON.stringify({ forceTopLevelAsync: true }));
+      await h.sessionStart();
+      assert.equal((await h.toolCall("subagent", { ...task("worker"), async: false }))?.block, child ? true : undefined);
+    });
+  }
 });
 
 test("#23 a foreground child that loads the extension itself acts as a child and leaves the policy alone", async () => {

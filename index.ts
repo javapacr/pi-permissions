@@ -55,7 +55,7 @@ import {
   CHILD_AGENT_ENV,
   childAskReason,
   childModeReason,
-  agentNames,
+  agentDefinition,
   configAgentModes,
   injectModeBinding,
   perAgentMode,
@@ -177,12 +177,27 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   /**
    * Mode of each agent started since the last mode change or reload, frontmatter
    * included, for children that cannot see this project. One name can mean
-   * different agents in different directories, so the strictest one stays.
+   * different agents in different directories, so the strictest one stays. Only
+   * agents that had a mode of their own are handed down: for the others the
+   * child's own inheritance decides.
    */
   let spawnedModes: Record<string, PermissionMode> = {};
-  const publishParentPolicy = () => {
-    publishSpawnPolicy({ mode, agentModes: { ...configAgentModes(childrenKeys), ...spawnedModes } });
+  const pinnedAgents = new Set<string>();
+  const clearSpawned = () => {
+    spawnedModes = {};
+    pinnedAgents.clear();
   };
+  const publishParentPolicy = () => {
+    publishSpawnPolicy({
+      mode,
+      agentModes: configAgentModes(childrenKeys),
+      spawnedModes: Object.fromEntries(Object.entries(spawnedModes).filter(([name]) => pinnedAgents.has(name))),
+    });
+  };
+  /** What a child passes on of the modes it was handed: none looser than its own. */
+  const handedSpawnedModes = () => Object.fromEntries(
+    Object.entries(spawnPolicy?.spawnedModes ?? {}).map(([name, handed]) => [name, strictestMode(handed, childMode)!]),
+  );
 
   /**
    * FS4 (D8): a child's own per-agent mode beats the inherited snapshot, which
@@ -198,6 +213,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       cwd,
       children: childrenKeys,
       policyModes: spawnPolicy?.agentModes,
+      spawnedModes: spawnPolicy?.spawnedModes,
       inherited: childAgentName ? inheritedMode : strictestMode(inheritedMode, ...pins),
       home,
       agentDir: getPiAgentDir(),
@@ -214,6 +230,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     publishSpawnPolicy({
       mode: strictestMode(childMode, shared)!,
       agentModes: { ...configAgentModes(childrenKeys), ...spawnPolicy?.agentModes },
+      spawnedModes: handedSpawnedModes(),
       upstream: handedMode(spawnPolicy) ?? null,
     });
   };
@@ -249,7 +266,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     modeOrigin = origin;
     cache.clear();
     approvedLaunches.clear();
-    spawnedModes = {};
+    clearSpawned();
     publishParentPolicy();
 
     ctx.ui.notify(`Permission mode: ${getModeMeta(mode).label}`, "info");
@@ -418,7 +435,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     agentName,
     cwd,
     children: childrenKeys,
-    ...(isChild && spawnPolicy ? { policyModes: spawnPolicy.agentModes } : {}),
+    ...(isChild && spawnPolicy ? { policyModes: spawnPolicy.agentModes, spawnedModes: handedSpawnedModes() } : {}),
+    inherited: isChild ? childMode : mode,
     home,
     agentDir: getPiAgentDir(),
   });
@@ -456,11 +474,17 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       : [{ agent: targets[0]!.agent, cwd: input?.cwd, async: input?.async }];
     for (const spawn of spawns) {
       const agent = agentInput(spawn.agent, spawnCwd(cwd, spawn.cwd));
-      const childSpawnMode = perAgentMode({ ...agent, onRemoved: (warning) => warnOnce(warning, ctx) }) ?? (isChild ? childMode : mode);
-      for (const name of agentNames(agent)) spawnedModes[name] = strictestMode(spawnedModes[name], childSpawnMode)!;
+      const ownMode = perAgentMode({ ...agent, onRemoved: (warning) => warnOnce(warning, ctx) });
+      const childSpawnMode = ownMode ?? agent.inherited;
+      // The child knows itself by the agent's full name.
+      const name = agentDefinition(agent)?.names[0] ?? spawn.agent;
+      if (name) {
+        spawnedModes[name] = strictestMode(spawnedModes[name], childSpawnMode)!;
+        if (ownMode) pinnedAgents.add(name);
+      }
       // A resumed child always runs in the background.
       if (childSpawnMode === "bypassPermissions" || resumed || (batch.length > 0 && offered)) continue;
-      if (runsForeground(spawn.async, agent, agent.agentDir)) {
+      if (runsForeground(spawn.async, agent, agent.agentDir, !isChild)) {
         return foregroundReason(targets.find((target) => target.agent === spawn.agent) ?? targets[0]!, getModeMeta(childSpawnMode).label);
       }
     }
@@ -484,7 +508,6 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const batch = batchAgents(input);
     injectModeBinding(input, resolveChildMode({
       ...agentInput(batch.length > 0 ? undefined : target.agent, spawnCwd(cwd, input?.cwd)),
-      inherited: isChild ? childMode : mode,
       onRemoved: (warning) => warnOnce(warning, ctx),
     }));
     if (!launchesOffered()) return;
@@ -537,7 +560,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       await reloadState(cwd);
       cache.clear();
       approvedLaunches.clear();
-      spawnedModes = {};
+      clearSpawned();
       publishParentPolicy();
       watcher.sync(watchedConfigFiles(cwd));
       notifyWarnings(ctx);
