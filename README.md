@@ -276,10 +276,11 @@ Still **not** covered, because it needs shell evaluation or knowledge of another
 - programs that change folder themselves: `tar -C ~ -c .ssh`, `git -C ~ …`, `env -C ~ …`;
 - recursive reads of a parent directory (`grep -r x ~`, `cp -r ~ /x`);
 - a glob that matches a symlink (`cat k*/id_rsa` where `keys` links to `~/.ssh`, or `rm -rf */` where `build` links to `..`): only the folders before the first glob are resolved;
+- an `exit`, `return`, `break` or `continue` that is redefined or skipped in a disguised way, such as through `eval "$X"` ([#43](https://github.com/javapacr/pi-permissions/issues/43));
 - a few rare forms tracked in [#43](https://github.com/javapacr/pi-permissions/issues/43), such as a `cd` inside `<(…)` inside `[[ … ]]`;
 - block patterns written another way: `dd of=/dev/sda if=x`, `tee /dev/sda`, a renamed fork bomb.
 
-`exit`, `return`, `break` and `continue` end the reading only when they are sure to run: the plain command, with a number at most, without a redirect on it or on a group around it, and not redefined as a function or alias in the same command. After any other form, such as `cd x || { echo no; exit 1; } >&2` or `cd x || exit $?`, later commands are checked from both folders. Started in home, `rm -rf *` after it blocks even though the command would have stopped. Put the redirect on the `echo` (`cd x || { echo no >&2; exit 1; }`) or write a plain number, and it passes.
+`exit`, `return`, `break` and `continue` end the reading only when they are sure to run: the plain command, with a number at most, without a redirect on it or on a group around it, and not redefined as a function in the same command. None is trusted when the command contains `alias`, `enable`, `BASH_FUNC_`, a `trap` with `DEBUG`, a carriage return, or a word split over two lines with `\`. After any other form, such as `cd x || { echo no; exit 1; } >&2` or `cd x || exit $?`, later commands are checked from both folders. Started in home, `rm -rf *` after it blocks even though the command would have stopped. Put the redirect on the `echo` (`cd x || { echo no >&2; exit 1; }`) or write a plain number, and it passes.
 
 This second check is for the `bash` tool only. Commands of the `powershell` tool get the raw-text check, as before, because PowerShell has other quoting and other commands.
 

@@ -430,6 +430,22 @@ test("#18: what follows a return, exit, break or continue that may not run is ch
     "for i in 1; do { cd nope || break; rm -rf *; } | cat; done", "for i in 1; do { cd nope || continue; rm -rf *; } & done", "for i in 1; do coproc { cd nope || break; rm -rf *; }; done",
     "for a in 1; do for b in 1; do { cd nope || break 2; rm -rf *; } |& cat; done; done",
   ], RM, atHome);
+  for (const word of ["return", "exit", "break", "continue"]) {
+    const body = (jump: string) => {
+      const line = `cd nope || ${jump}\nrm -rf *`;
+      return word === "return" ? `f() { ${line}\n}; f` : word === "exit" ? line : `for i in 1; do ${line}\ndone`;
+    };
+    // Read by bash as another command, `return\r`.
+    blocks([`${word}\r`, `${word} 1\r`, `{ echo no; ${word}\r\n}`].map(body), RM, atHome);
+    // Redirects on a group, in spellings that are easy to miss.
+    blocks(["2\\\n>/nope/x", "{a[${x}]}>/nope/x", '{a[" "]}>/nope/x', "{fd}\\\n>/nope/x", "\\\n2>/nope/x", "&\\\n>/nope/x"].map((redirect) => body(`{ ${word} 1; } ${redirect}`)), RM, atHome);
+    // Redefined: split over two lines, behind an assignment or redirect, or indirectly.
+    blocks([
+      `${word}(\\\n) { :; }`, `func\\\ntion ${word} { :; }`, `function ${word.slice(0, 3)}\\\n${word.slice(3)} { :; }`,
+      `a[0]=1 enable -n ${word}`, `a[0]=1 alias ${word}=true`, `{fd}>/dev/null enable -n ${word}`,
+      `BASH_ALIASES[${word}]=true`, `alias r='${word}() { :; }'\nr`, "shopt -s extdebug; trap 'false' DEBUG", "shopt -s extdebug; trap false debug", `env "BASH_FUNC_$N%%=() { :; }" true`,
+    ].map((definition) => `${definition}\n${body(word)}`), RM, atHome);
+  }
   // The plain forms are certain.
   passes([
     ...inFunction("cd nope || return", "cd nope || return 1", "cd nope || { echo no >&2; return 1; }", "if ! cd nope; then echo no; return 1; fi", "cd nope || { { return 1; }; }"),
@@ -440,7 +456,7 @@ test("#18: what follows a return, exit, break or continue that may not run is ch
     // These leave only a loop, a subshell or a function.
     "cd app && for f in a b; do [ -f $f ] || continue; done >log; rm -rf *", "cd app && for f in a b; do x || { echo no; continue; } >&2; done; rm -rf *", "cd app && (x || exit 1) >log; rm -rf *", "cd app && f() { x || return 1; } >&2; rm -rf *", "cd app && { x || exit 1; } | tee log; rm -rf *",
     "for d in a b; do cd nope || continue; rm -rf *; done | tee log", "for d in a b; do cd nope || continue; rm -rf *; done &", "for d in a; do cd nope || continue; ls | while read -r f; do x || break; done; rm -rf *; done",
-    "alias ll=ls; cd nope || exit 1; rm -rf *", "echo exit return; git commit -m 'alias exit=1'; cd nope || exit 1; rm -rf *",
+    "echo exit return; cd nope || exit 1; rm -rf *", "ls \\\n  -la; cd nope || exit 1; rm -rf *", "trap 'echo bye' EXIT; cd nope || exit 1; rm -rf *",
     "eval 'cd nope || exit 1; rm -rf *'", "eval 'f() { cd nope || return 1; rm -rf *; }'; f",
   ], atHome);
   // In a project, redirects cost nothing.

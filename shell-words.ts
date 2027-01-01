@@ -52,8 +52,9 @@ const MAX_FOLDER_CHECKS = 100_000;
 const GLOB_CHECKS = 6;
 /** How many times as much a word of an `rm` costs. */
 const RM_COST = 4;
-/** A redirect after a compound command. */
-const GROUP_REDIRECT = /(?:\d*|\{\w[^\s{}]*\})[<>]|&>/y;
+/** What starts a redirect after a compound command: `2>`, `{fd}>`, `<`, `&>`. Nothing
+ * else may follow one but an operator, so this need not read the whole redirect. */
+const GROUP_REDIRECT = /[\d{<>]|&(?:\\\n)*>/y;
 /** File names are at most 255 bytes. */
 const MAX_GLOB_SEGMENT = 256;
 /** Reader steps allowed per input character. One pass needs at most one; nested
@@ -66,6 +67,11 @@ const MAX_BRACE_CHARS = 1 << 18;
 const SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "trap", "watch"]);
 /** Commands that leave a shell, function or loop, and the numbers they surely take. */
 const JUMPS = new Map([["exit", /^\d{1,3}$/], ["return", /^\d{1,3}$/], ["break", /^[1-9]$/], ["continue", /^[1-9]$/]]);
+/** With one of these anywhere in the command, no jump is trusted: it may be redefined or
+ * skipped, or bash may read its name as another (`return\r`, `ret\<newline>urn`). */
+const DISTRUST_JUMPS = /\r|\S\\\n|alias|enable|BASH_FUNC_/i;
+const distrustsJumps = (command: string): boolean =>
+  DISTRUST_JUMPS.test(command) || (/trap/.test(command) && /DEBUG/i.test(command));
 /** Words that may precede the command word of a simple command. */
 const COMMAND_PREFIXES = new Set(["if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin"]);
 
@@ -98,7 +104,7 @@ export function commandIndex(words: ShellWord[]): number {
 /** Every simple command in `command`, including those in substitutions,
  * subshells, `bash -c`/`eval` strings and heredocs fed to a shell. */
 export function readShell(command: string, home: string, cwd: string | undefined): SimpleCommand[] {
-  const redefined = new Set<string>();
+  const redefined = new Set(distrustsJumps(command) ? JUMPS.keys() : []);
   for (;;) {
     const known = redefined.size;
     const out: SimpleCommand[] = [];
@@ -751,9 +757,8 @@ class Reader {
       return { ok: after, fail: cwds, next: after, assumed: true };
     }
     if (JUMPS.has(first)) return this.jump(first, words, cwds, redirected);
-    if (first === "alias" || first === "enable") {
-      for (const { text } of words.slice(at + 1)) this.redefines(text.split("=")[0]!);
-    }
+    // Spelled in a way that DISTRUST_JUMPS missed.
+    if (words.some((w) => w.text === "alias" || w.text === "enable")) for (const { text } of words) this.redefines(text.split("=")[0]!);
     if (first === "mkdir" || (first === "git" && words[commandIndex(words) + 1]?.text === "clone")) return { ...stay(cwds), assumed: true };
     for (const { text } of words) {
       const imported = /^BASH_FUNC_(\w+)/.exec(text)?.[1]; // how bash exports a function
@@ -801,7 +806,7 @@ class Reader {
 
   /** Pass the `()` of a function definition, if one is here. */
   private emptyParentheses(): boolean {
-    const empty = /\(\s*\)/y;
+    const empty = /\((?:\s|\\\n)*\)/y;
     empty.lastIndex = this.i;
     if (!empty.test(this.s)) return false;
     this.i = empty.lastIndex;
