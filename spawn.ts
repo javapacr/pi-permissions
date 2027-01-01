@@ -28,11 +28,12 @@ export type SpawnPolicy = {
   mode: PermissionMode;
   /** The publisher's `children.agentModes`. */
   agentModes: Record<string, PermissionMode>;
-  /** Modes of agents the publisher started that had their own; see ResolveModeInput. */
+  /** Modes of agents the publisher itself started that had their own; see ResolveModeInput. */
   spawnedModes?: Record<string, PermissionMode>;
-  /** Set by a child: the mode it was itself handed, for siblings in the same runner. */
-  upstream?: PermissionMode | null;
+  /** Set by a child: what it was itself handed, for siblings in the same runner. */
+  upstream?: Handed | null;
 };
+type Handed = Pick<SpawnPolicy, "mode" | "spawnedModes">;
 
 export function readSpawnPolicy(env: EnvLike = process.env): SpawnPolicy | undefined {
   try {
@@ -41,17 +42,20 @@ export function readSpawnPolicy(env: EnvLike = process.env): SpawnPolicy | undef
     if (!raw || !mode) return undefined;
     const agentModes = configAgentModes({ agentModes: raw.agentModes });
     const spawnedModes = configAgentModes({ agentModes: raw.spawnedModes });
-    const upstream = raw.upstream === undefined ? {} : { upstream: validModeOrUndefined(raw.upstream) ?? null };
+    const handed = validModeOrUndefined(raw.upstream?.mode);
+    const upstream = raw.upstream === undefined ? {} : {
+      upstream: handed ? { mode: handed, spawnedModes: configAgentModes({ agentModes: raw.upstream?.spawnedModes }) } : null,
+    };
     return { pid: Number(raw.pid), mode, agentModes, spawnedModes, ...upstream };
   } catch {
     return undefined;
   }
 }
 
-/** The mode this process was handed: a sibling child may already have published its own. */
-export function handedMode(policy: SpawnPolicy | undefined): PermissionMode | undefined {
-  if (policy?.pid === process.pid && policy.upstream !== undefined) return policy.upstream ?? undefined;
-  return policy?.mode;
+/** What this process was handed: a sibling child may already have published its own. */
+export function handedPolicy(policy: SpawnPolicy | undefined): Handed | undefined {
+  const own = policy?.pid === process.pid && policy.upstream !== undefined ? policy.upstream ?? undefined : policy;
+  return own && { mode: own.mode, spawnedModes: own.spawnedModes };
 }
 
 export function publishSpawnPolicy(policy: Omit<SpawnPolicy, "pid">): void {

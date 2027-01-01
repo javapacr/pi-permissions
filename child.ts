@@ -72,6 +72,15 @@ export interface AgentOverrideInput {
 /** Loosest last; the removed mode ranks with its fallback. */
 const STRICTNESS: PermissionMode[] = [REMOVED_MODE, "default", "acceptEdits", "bypassPermissions"];
 
+/** Per-agent mode maps merged by name, strictest entry first. */
+export function strictestModes(...maps: Array<Record<string, PermissionMode> | undefined>): Record<string, PermissionMode> {
+  const merged = new Map<string, PermissionMode>();
+  for (const [name, mode] of maps.flatMap((map) => Object.entries(map ?? {}))) {
+    merged.set(name, strictestMode(merged.get(name), mode)!);
+  }
+  return Object.fromEntries(merged);
+}
+
 /** The strictest of the given modes; undefined when none is given. */
 export function strictestMode(...modes: Array<PermissionMode | undefined>): PermissionMode | undefined {
   return modes
@@ -105,7 +114,8 @@ function parseFrontmatter(content: string): Record<string, string> {
   const end = text.indexOf("\n---", 3);
   const block = end === -1 ? text.slice(3) : text.slice(3, end);
   const fields: Record<string, string> = {};
-  for (const line of block.split("\n")) {
+  const lines = block.split("\n");
+  for (const [index, line] of lines.entries()) {
     const match = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (match) {
       const raw = match[2]!.trim();
@@ -113,31 +123,67 @@ function parseFrontmatter(content: string): Record<string, string> {
       // YAML-quoted scalars ("x" / 'x') — strip one matching layer.
       const quoted = value.match(/^(["'])([\s\S]*)\1$/);
       fields[match[1]!] = quoted ? quoted[2]!.trim() : value;
+      // An indented block: its text is not read, only that there is some.
+      if (match[1] === "description" && !raw && /^\s+\S/.test(lines[index + 1] ?? "")) fields["description"] = "(block)";
     }
   }
   return fields;
 }
 
+/** pi-subagents' spelling of `package:`; empty without one, undefined when it is invalid. */
+function normalizePackageName(value: string | undefined): string | undefined {
+  if (!value) return "";
+  const name = value.toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9.-]/g, "").replace(/-+/g, "-").replace(/\.+/g, ".").replace(/(?:^[-.]+|[-.]+$)/g, "");
+  return /^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*$/.test(name) ? name : undefined;
+}
+
 /**
  * The names a definition file answers to, in pi-subagents' order of preference:
  * its full name (`package.name`), `name`, aliases. The file name is not one.
- * Undefined for a file pi-subagents skips: no `name` or no `description` (only
- * the key is checked, as a block description reads empty here).
+ * Undefined for a file pi-subagents skips: no `name`, no `description` or an
+ * invalid package.
  */
 function definitionNames(fm: Record<string, string>): { full: string; local: string; aliases: string[] } | undefined {
   const local = fm["name"];
-  if (!local || fm["description"] === undefined) return undefined;
+  if (!local || !fm["description"]) return undefined;
+  const packageName = normalizePackageName(fm["package"]);
+  if (packageName === undefined) return undefined;
   const aliases = (fm["aliases"] ?? fm["alias"] ?? "").split(",").map((a) => a.trim()).filter(Boolean);
-  return { full: fm["package"] ? `${fm["package"]}.${local}` : local, local, aliases };
+  return { full: packageName ? `${packageName}.${local}` : local, local, aliases };
+}
+
+/**
+ * pi-subagents' project root (findConfiguredProjectRoot): the nearest directory
+ * with a `.pi` or `.agents`, or the git root when a project's settings ask for
+ * it. The home directory is user configuration, never a project.
+ */
+function projectRoot(cwd: string, home: string): string | undefined {
+  const parents: string[] = [];
+  for (let dir = cwd; dir !== home; dir = dirname(dir)) {
+    parents.push(dir);
+    if (dirname(dir) === dir) break;
+  }
+  const roots = parents.filter((dir) => isDirectory(join(dir, ".pi")) || isDirectory(join(dir, ".agents")));
+  const policies = roots.map((root) => {
+    try {
+      const settings = JSON.parse(readFileSync(join(root, ".pi", "settings.json"), "utf8")) as { subagents?: { projectRootResolution?: unknown } } | null;
+      return settings?.subagents?.projectRootResolution;
+    } catch {
+      return undefined; // no or unreadable settings
+    }
+  });
+  const decides = policies.findIndex((policy) => policy === "nearest" || policy === "git-root");
+  if (policies[decides] !== "git-root") return roots[0];
+  const gitRoot = parents.find((dir) => existsSync(join(dir, ".git")));
+  return roots.slice(decides).find((root) => root === gitRoot)
+    ?? (existsSync(join(roots[decides]!, ".git")) ? roots[decides] : roots[0]);
 }
 
 /**
  * Agent-definition dirs in resolution order (project first — mirrors
  * pi-subagents' precedence where project definitions override user ones,
- * which override builtins). The project walk approximates
- * findConfiguredProjectRoot's nearest-root default policy: nearest
- * `.pi/agents` (preferred) then legacy `.agents`, walking up, stopping at
- * home. User: `~/.agents` (new) then `<agentDir>/agents` (legacy — honors
+ * which override builtins). Project: `.pi/agents` (preferred) then legacy
+ * `.agents` of the one project root. User: `~/.agents` (new) then `<agentDir>/agents` (legacy — honors
  * PI_CODING_AGENT_DIR). Builtin: the shared npm store copy of pi-subagents.
  */
 export function agentOverrideDirs(input: AgentOverrideInput): string[] {
@@ -149,12 +195,10 @@ export function agentOverrideDirs(input: AgentOverrideInput): string[] {
 
   for (const extra of input.extraDirs ?? []) push(extra);
 
-  let dir = input.cwd;
-  for (;;) {
-    push(join(dir, ".pi", "agents"));
-    push(join(dir, ".agents"));
-    if (dir === home || dirname(dir) === dir) break;
-    dir = dirname(dir);
+  const root = projectRoot(input.cwd, home);
+  if (root) {
+    push(join(root, ".pi", "agents"));
+    push(join(root, ".agents"));
   }
 
   push(join(home, ".agents"));
@@ -173,6 +217,8 @@ function getPiAgentDirSafe(explicit: string | undefined): string {
   }
 }
 
+const PRUNED_DIRS = [".git", "node_modules", ".pi", "sync-backups"];
+
 /**
  * Markdown files under an agent dir, nested ones included, as pi-subagents
  * finds them: without nested projects or repositories. A legacy `.agents` dir
@@ -183,12 +229,12 @@ function definitionFiles(dir: string, skipSkills = basename(dir) === ".agents", 
     const real = realpathSync(dir);
     if (seen.has(real)) return [];
     seen.add(real);
-    return readdirSync(dir).sort().flatMap((entry) => {
+    return readdirSync(dir).sort((a, b) => a.localeCompare(b)).flatMap((entry) => {
       const full = join(dir, entry);
-      if (/\.md$/i.test(entry)) return entry.endsWith(".chain.md") ? [] : [full];
-      if (entry.startsWith(".") || entry === "node_modules" || entry === "sync-backups" || (skipSkills && entry === "skills")) return [];
+      if (!isDirectory(full)) return entry.endsWith(".md") && !entry.endsWith(".chain.md") ? [full] : [];
+      if (PRUNED_DIRS.includes(entry) || (skipSkills && entry.toLowerCase() === "skills")) return [];
       const nested = [".git", ".pi", ".agents"].some((marker) => existsSync(join(full, marker)));
-      return !nested && isDirectory(full) ? definitionFiles(full, false, seen) : [];
+      return nested ? [] : definitionFiles(full, false, seen);
     });
   } catch {
     return []; // unreadable dir
@@ -245,7 +291,7 @@ export function agentNames(input: AgentOverrideInput): string[] {
 export type ResolveModeInput = AgentOverrideInput & {
   /** `children.agentModes` handed down by the parent (spawn policy). */
   policyModes?: Record<string, PermissionMode>;
-  /** Modes of pinned agents the parent started (spawn policy): fill in for an agent file this process cannot see. */
+  /** In a child: modes its parent recorded for the agents it started (spawn policy), by full name. */
   spawnedModes?: Record<string, PermissionMode>;
   /** The mode an agent without its own one gets. */
   inherited?: PermissionMode | undefined;
@@ -261,9 +307,9 @@ function currentMode(mode: PermissionMode, source: string, onRemoved?: (warning:
 
 /**
  * The named agent's own mode: config `children.agentModes` (the strictest entry
- * when several of its names have one) > frontmatter `permissionMode`. A mode the
- * parent recorded can only make a visible agent file stricter: it may come from
- * another project's agent of the same name.
+ * when several of its names have one) > frontmatter `permissionMode`. The mode the
+ * parent recorded stands in for an agent file this child cannot see; a visible
+ * file it can only tighten, as it may come from another project's agent.
  */
 export function perAgentMode(input: ResolveModeInput): PermissionMode | undefined {
   if (!input.agentName) return undefined;
@@ -278,8 +324,8 @@ export function perAgentMode(input: ResolveModeInput): PermissionMode | undefine
   }
   if (winner) return currentMode(winner.mode, `children.agentModes.${winner.name}`, input.onRemoved);
   const definition = agentDefinition(input);
-  const spawned = strictestMode(...agentNames(input).map((name) =>
-    input.spawnedModes && Object.hasOwn(input.spawnedModes, name) ? input.spawnedModes[name] : undefined));
+  const fullName = definition?.names[0] ?? input.agentName;
+  const spawned = input.spawnedModes && Object.hasOwn(input.spawnedModes, fullName) ? input.spawnedModes[fullName] : undefined;
   const own = validModeOrUndefined(definition?.fields["permissionMode"]) ?? (definition && spawned ? input.inherited : undefined);
   const mode = strictestMode(own, spawned);
   return mode && currentMode(mode, `permissionMode of agent ${input.agentName}`, input.onRemoved);

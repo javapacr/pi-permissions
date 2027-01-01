@@ -62,6 +62,7 @@ import {
   readInheritedMode,
   resolveChildMode,
   strictestMode,
+  strictestModes,
 } from "./child.ts";
 import {
   LAUNCH_TOOL,
@@ -70,7 +71,7 @@ import {
   batchAgents,
   clearSpawnPolicy,
   foregroundReason,
-  handedMode,
+  handedPolicy,
   mentionsActiveAgent,
   namedAgentRule,
   publishSpawnPolicy,
@@ -118,7 +119,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   // workflow script can also write, and the parent's spawn policy, which it
   // cannot. The stricter one counts.
   const spawnPolicy = readSpawnPolicy();
-  const inheritedMode = strictestMode(readInheritedMode(), handedMode(spawnPolicy));
+  const handed = handedPolicy(spawnPolicy);
+  const inheritedMode = strictestMode(readInheritedMode(), handed?.mode);
   // Strict until session_start: pi-subagents can auto-resume a workflow before our handler has run.
   if (!isChild && spawnPolicy?.pid !== process.pid) publishSpawnPolicy({ mode: "default", agentModes: {} });
   let childAgentName = process.env[CHILD_AGENT_ENV]?.trim() || undefined;
@@ -176,7 +178,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   /**
    * Mode of each agent started since the last mode change or reload, frontmatter
-   * included, for children that cannot see this project. One name can mean
+   * included, for children that cannot see its file. Every session records its
+   * own starts only. One name can mean
    * different agents in different directories, so the strictest one stays. Only
    * agents that had a mode of their own are handed down: for the others the
    * child's own inheritance decides.
@@ -187,18 +190,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     spawnedModes = {};
     pinnedAgents.clear();
   };
+  const recordedModes = () => Object.fromEntries(Object.entries(spawnedModes).filter(([name]) => pinnedAgents.has(name)));
   const publishParentPolicy = () => {
-    publishSpawnPolicy({
-      mode,
-      agentModes: configAgentModes(childrenKeys),
-      spawnedModes: Object.fromEntries(Object.entries(spawnedModes).filter(([name]) => pinnedAgents.has(name))),
-    });
+    publishSpawnPolicy({ mode, agentModes: configAgentModes(childrenKeys), spawnedModes: recordedModes() });
   };
-  /** What a child passes on of the modes it was handed: none looser than its own. */
-  const handedSpawnedModes = () => Object.fromEntries(
-    Object.entries(spawnPolicy?.spawnedModes ?? {}).map(([name, handed]) => [name, strictestMode(handed, childMode)!]),
-  );
-
   /**
    * FS4 (D8): a child's own per-agent mode beats the inherited snapshot, which
    * beats the rules-on-bypass floor; flags and defaultMode stay ignored. A child
@@ -213,7 +208,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       cwd,
       children: childrenKeys,
       policyModes: spawnPolicy?.agentModes,
-      spawnedModes: spawnPolicy?.spawnedModes,
+      spawnedModes: handed?.spawnedModes,
       inherited: childAgentName ? inheritedMode : strictestMode(inheritedMode, ...pins),
       home,
       agentDir: getPiAgentDir(),
@@ -226,12 +221,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   /** Hand this child's mode to its own children; siblings sharing the runner share the stricter one. */
   const publishChildPolicy = () => {
     const published = readSpawnPolicy();
-    const shared = published?.pid === process.pid ? published.mode : undefined;
+    const shared = published?.pid === process.pid ? published : undefined;
     publishSpawnPolicy({
-      mode: strictestMode(childMode, shared)!,
-      agentModes: { ...configAgentModes(childrenKeys), ...spawnPolicy?.agentModes },
-      spawnedModes: handedSpawnedModes(),
-      upstream: handedMode(spawnPolicy) ?? null,
+      mode: strictestMode(childMode, shared?.mode)!,
+      agentModes: strictestModes(configAgentModes(childrenKeys), spawnPolicy?.agentModes),
+      spawnedModes: strictestModes(recordedModes(), shared?.spawnedModes),
+      upstream: handed ?? null,
     });
   };
 
@@ -435,7 +430,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     agentName,
     cwd,
     children: childrenKeys,
-    ...(isChild && spawnPolicy ? { policyModes: spawnPolicy.agentModes, spawnedModes: handedSpawnedModes() } : {}),
+    ...(isChild && spawnPolicy ? { policyModes: spawnPolicy.agentModes } : {}),
     inherited: isChild ? childMode : mode,
     home,
     agentDir: getPiAgentDir(),
@@ -488,7 +483,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         return foregroundReason(targets.find((target) => target.agent === spawn.agent) ?? targets[0]!, getModeMeta(childSpawnMode).label);
       }
     }
-    if (!isChild) publishParentPolicy();
+    if (isChild) publishChildPolicy();
+    else publishParentPolicy();
     return undefined;
   };
 
