@@ -9,7 +9,7 @@
  * Evaluation is order-independent (deny anywhere beats allow anywhere; ask
  * beats allow — enforced by the evaluator); scope order below affects display
  * and first-match reporting only. Pi files may carry config keys
- * (defaultMode, protectedPaths, productionSupport, children) —
+ * (defaultMode, protectedPaths, children) —
  * parsed and exposed, not acted on until FS2+.
  *
  * Also hosted the FS0 zackify-legacy config reader until FS2 deleted it
@@ -25,7 +25,7 @@ import type { Floor, FloorPattern, LoadedConfig, ParsedRule, PiConfigKeys, PiSco
 import { parseRuleSpec } from "./rules/parse.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
 import { BUNDLED_DEFAULTS, BUNDLED_DEFAULTS_FILE, BUNDLED_FLOOR } from "./defaults.ts";
-import { stringOrUndefined } from "./modes.ts";
+import { REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE, stringOrUndefined } from "./modes.ts";
 
 export type LoaderPaths = {
 	piUser?: string;
@@ -221,7 +221,10 @@ function parseRoot(
 	const floorOutcome = parseFloor(rootRecord, { strict: false }, scopeSpec.file);
 	issues.push(...floorOutcome.issues);
 
-	return { rules, issues, keys: extractPiKeys(rootRecord), floor: floorOutcome.floor };
+	const keys = extractPiKeys(rootRecord);
+	issues.push(...replaceRemovedConfig(rootRecord, keys, scopeSpec.file));
+
+	return { rules, issues, keys, floor: floorOutcome.floor };
 }
 
 /** Pi-file config keys (D6) — parsed, exposed, not acted on until FS2+. */
@@ -229,23 +232,37 @@ function extractPiKeys(root: Record<string, unknown>): PiConfigKeys {
 	const keys: PiConfigKeys = {};
 	const mode = stringOrUndefined(root.defaultMode);
 	if (mode) keys.defaultMode = mode;
-	if (root.productionSupport && typeof root.productionSupport === "object") {
-		const ps = root.productionSupport as Record<string, unknown>;
-		const readOnlyBash = Array.isArray(ps.readOnlyBash)
-			? ps.readOnlyBash.filter((s): s is string => typeof s === "string")
-			: undefined;
-		keys.productionSupport = { ...ps, ...(readOnlyBash ? { readOnlyBash } : {}) };
-	}
 	if (root.children && typeof root.children === "object") {
 		keys.children = root.children as Record<string, unknown>;
 	}
 	return Object.keys(keys).length > 0 ? keys : {};
 }
 
+/** Old configs (#21): defaultMode becomes the fallback mode, the mode's key is ignored; each use warns. */
+function replaceRemovedConfig(root: Record<string, unknown>, keys: PiConfigKeys, file: string): RuleIssue[] {
+	const issues: RuleIssue[] = [];
+	const warn = (spec: string, message: string) => issues.push({ spec, action: "allow", file, message, warn: true });
+
+	if (keys.defaultMode === REMOVED_MODE) {
+		keys.defaultMode = REMOVED_MODE_FALLBACK;
+		warn("defaultMode", REMOVED_MODE_MESSAGE);
+	}
+	const agentModes = keys.children?.agentModes;
+	if (agentModes && typeof agentModes === "object" && !Array.isArray(agentModes)) {
+		// Warned here, replaced by resolveChildMode when the entry decides a spawn's mode.
+		for (const [agent, mode] of Object.entries(agentModes)) {
+			if (mode === REMOVED_MODE) warn(`children.agentModes.${agent}`, REMOVED_MODE_MESSAGE);
+		}
+	}
+	if (root.productionSupport !== undefined) {
+		warn("productionSupport", `key ignored — ${REMOVED_MODE} mode was removed`);
+	}
+	return issues;
+}
+
 /** Later scopes (user → project → local) win per key. */
 function mergeKeys(target: PiConfigKeys, incoming: PiConfigKeys) {
 	if (incoming.defaultMode !== undefined) target.defaultMode = incoming.defaultMode;
-	if (incoming.productionSupport !== undefined) target.productionSupport = incoming.productionSupport;
 	if (incoming.children !== undefined) target.children = incoming.children;
 }
 

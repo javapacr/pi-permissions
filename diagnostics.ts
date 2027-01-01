@@ -12,7 +12,7 @@
 
 import type { ParsedRule, RuleIssue } from "./types.ts";
 import type { PermissionMode } from "./modes.ts";
-import { getModeMeta } from "./modes.ts";
+import { getModeMeta, REMOVED_MODE, REMOVED_MODE_FALLBACK } from "./modes.ts";
 
 /** How the active mode came to be (diagnostics display only). */
 export type ModeOrigin = "flag" | "config" | "hard-default" | "shortcut" | "picker";
@@ -90,7 +90,7 @@ export function renderModeSection(state: DiagnosticsState): string[] {
   return [
     `Active mode: ${meta.label} (${state.mode})`,
     `How it was set: ${MODE_ORIGIN_LABELS[state.modeOrigin]}`,
-    `Cycle order: default → acceptEdits → production-support → bypass (ctrl+shift+m)`,
+    `Cycle order: default → acceptEdits → bypass (ctrl+shift+m)`,
     `Description: ${meta.description}`,
   ];
 }
@@ -127,7 +127,10 @@ export function renderChildrenSection(state: DiagnosticsState): string[] {
   lines.push(`Children currently inherit: ${getModeMeta(state.mode).label} (${state.mode})`);
   if (agentModes && Object.keys(agentModes).length > 0) {
     lines.push(`Per-agent overrides (children.agentModes — beat inheritance):`);
-    for (const [agent, mode] of Object.entries(agentModes)) lines.push(`  ${agent}: ${String(mode)}`);
+    for (const [agent, mode] of Object.entries(agentModes)) {
+      const shown = mode === REMOVED_MODE ? `${REMOVED_MODE_FALLBACK} (was ${REMOVED_MODE})` : String(mode);
+      lines.push(`  ${agent}: ${shown}`);
+    }
   } else {
     lines.push(`Per-agent overrides (children.agentModes): none configured`);
   }

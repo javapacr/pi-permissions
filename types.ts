@@ -59,6 +59,8 @@ export type RuleIssue = {
 	/** Config file the spec came from (if known at parse time). */
 	file?: string;
 	message: string;
+	/** Also shown as a warning notification, not only counted. */
+	warn?: true;
 };
 
 /** Compiled gitignore-style path pattern (family "path"). */
@@ -119,7 +121,6 @@ export type PiScope =
 /** pi-file config keys parsed but not acted on until FS2+ (D6). */
 export type PiConfigKeys = {
 	defaultMode?: string;
-	productionSupport?: { readOnlyBash?: string[] } & Record<string, unknown>;
 	children?: Record<string, unknown>;
 };
 

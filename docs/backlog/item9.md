@@ -15,7 +15,7 @@ The `useDefaults` floor opt-out (pi-user `permissions.json`, W2) raises this ite
 None yet — needs a design pass. Candidate directions to weigh (not commitments):
 
 - Treat pi-config scope files as write-gated/protected for the agent while keeping human edits free.
-- Require an elevated mode (PS/bypass) for config writes; prompt otherwise even under acceptEdits.
+- Require an elevated mode (bypass) for config writes; prompt otherwise even under acceptEdits.
 - Out-of-band persistence (dialog-only writes) so the agent never needs raw file access.
 - Ask audit log (item3) as the detection half.
 

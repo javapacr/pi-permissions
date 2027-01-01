@@ -21,7 +21,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
-import { getModeMeta, isValidMode } from "./modes.ts";
+import { getModeMeta, isValidMode, REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE } from "./modes.ts";
 import type { PermissionMode } from "./modes.ts";
 import type { CanonicalTarget, ParsedRule } from "./types.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
@@ -39,6 +39,7 @@ export type EnvLike = Record<string, string | undefined>;
 /**
  * Decode the inherited mode from the extensionBindings env var.
  * Any decode/validation failure → undefined (caller falls to the floor).
+ * The removed mode comes back verbatim; resolveChildMode replaces it.
  */
 export function readInheritedMode(env: EnvLike = process.env): PermissionMode | undefined {
   const raw = env[EXTENSION_BINDINGS_ENV];
@@ -49,7 +50,7 @@ export function readInheritedMode(env: EnvLike = process.env): PermissionMode | 
     const mode = (decoded as Record<string, unknown>)[BINDINGS_NAMESPACE];
     if (!mode || typeof mode !== "object" || Array.isArray(mode)) return undefined;
     const value = (mode as Record<string, unknown>)["mode"];
-    return isValidMode(value) ? value : undefined;
+    return validModeOrUndefined(value);
   } catch {
     return undefined;
   }
@@ -68,8 +69,9 @@ export interface AgentOverrideInput {
   extraDirs?: string[];
 }
 
+/** Also passes the removed mode (#21): dropping it here would fall through to the bypass floor. */
 function validModeOrUndefined(value: unknown): PermissionMode | undefined {
-  return isValidMode(value) ? value : undefined;
+  return isValidMode(value) || value === REMOVED_MODE ? value as PermissionMode : undefined;
 }
 
 /** `children.agentModes` map lookup (config beats frontmatter). */
@@ -80,16 +82,23 @@ function configAgentMode(children: Record<string, unknown> | undefined, agentNam
   return validModeOrUndefined((map as Record<string, unknown>)[agentName]);
 }
 
-/** Minimal frontmatter block parse → Record of top-level scalar keys. */
+/**
+ * Minimal frontmatter block parse → Record of top-level scalar keys.
+ * CRLF files parse like LF ones. A trailing ` # comment` is dropped from
+ * permissionMode only: pi-subagents keeps it in names and aliases, and those
+ * must match the names it spawns.
+ */
 function parseFrontmatter(content: string): Record<string, string> {
-  if (!content.startsWith("---")) return {};
-  const end = content.indexOf("\n---", 3);
-  const block = end === -1 ? content.slice(3) : content.slice(3, end);
+  const text = content.replace(/\r\n/g, "\n");
+  if (!text.startsWith("---")) return {};
+  const end = text.indexOf("\n---", 3);
+  const block = end === -1 ? text.slice(3) : text.slice(3, end);
   const fields: Record<string, string> = {};
   for (const line of block.split("\n")) {
     const match = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (match) {
-      const value = match[2]!.trim();
+      const raw = match[2]!.trim();
+      const value = match[1] === "permissionMode" ? raw.replace(/\s+#.*$/, "") : raw;
       // YAML-quoted scalars ("x" / 'x') — strip one matching layer.
       const quoted = value.match(/^(["'])([\s\S]*)\1$/);
       fields[match[1]!] = quoted ? quoted[2]!.trim() : value;
@@ -193,18 +202,27 @@ export function frontmatterAgentMode(input: AgentOverrideInput): PermissionMode 
 /**
  * Effective spawn-mode resolution (identical on parent and child side):
  * config `children.agentModes` > agent frontmatter `permissionMode` >
- * inherited snapshot > rules-on-bypass floor.
+ * inherited snapshot > rules-on-bypass floor. A winning source that names the
+ * removed mode (#21) yields its fallback, and `onRemoved` gets the warning.
  */
 export function resolveChildMode(
-  input: AgentOverrideInput & { inherited?: PermissionMode | undefined },
+  input: AgentOverrideInput & {
+    inherited?: PermissionMode | undefined;
+    onRemoved?: (warning: string) => void;
+  },
 ): PermissionMode {
+  const current = (mode: PermissionMode, source: string): PermissionMode => {
+    if (mode !== REMOVED_MODE) return mode;
+    input.onRemoved?.(`${source}: ${REMOVED_MODE_MESSAGE}`);
+    return REMOVED_MODE_FALLBACK;
+  };
   if (input.agentName) {
     const configured = configAgentMode(input.children, input.agentName);
-    if (configured) return configured;
+    if (configured) return current(configured, `children.agentModes.${input.agentName}`);
     const frontmatter = frontmatterAgentMode(input);
-    if (frontmatter) return frontmatter;
+    if (frontmatter) return current(frontmatter, `permissionMode of agent ${input.agentName}`);
   }
-  return input.inherited ?? "bypassPermissions";
+  return current(input.inherited ?? "bypassPermissions", "mode inherited from the parent session");
 }
 
 /** Reason when an ask-rule (or ask decision) fail-closes in a child. */
@@ -218,9 +236,10 @@ export function childAskReason(
 }
 
 /** Reason when the inherited mode's baseline fail-closes in a child. */
-export function childModeReason(target: CanonicalTarget, mode: PermissionMode): string {
+export function childModeReason(target: CanonicalTarget, mode: PermissionMode, warning?: string): string {
   return `Blocked by child permission policy: ${target.spec} requires approval under the `
     + `parent session's ${getModeMeta(mode).label} mode (subagent sessions cannot prompt). `
+    + (warning ? `Note: ${warning}. ` : "")
     + `Surface this request to the parent session in your final result.`;
 }
 

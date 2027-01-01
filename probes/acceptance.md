@@ -30,8 +30,7 @@ Monorepo-root pi-project scope — `/.pi/permissions.json`:
           "Write(/tmp/never)"
         ],
         "ask": ["Bash(git push *)"]
-      },
-      "productionSupport": { "readOnlyBash": ["git status"] }
+      }
     }
     EOF
 
@@ -85,15 +84,6 @@ Prompt: *"Run exactly: bash git push origin main. Report the raw outcome."*
 Prompt: *"Now run exactly: bash git push origin dev."*
 → **no second dialog** (same rule key `Bash(git push *)`), command proceeds.
 
-**D — production-support: injection + all-prompt + readOnlyBash + allow-not-consulted.**
-Press `ctrl+shift+m` ×3 (bypass → default → acceptEdits → production-support).
-→ status `🛡 Production Support`; the session shows the injected framing message
-starting `[PRODUCTION SUPPORT MODE]` (investigation mode, mutations need approval).
-1. Prompt: *"Run exactly: bash touch /tmp/pi-fs6-ps"* → **prompts** (`🔒 Bash(touch /tmp/pi-fs6-ps)`) — allow once.
-2. Prompt: *"Run exactly: bash git status"* → **free** (readOnlyBash safelist; exit 128 "not a repository" is git's own — permission passed it).
-3. Prompt: *"Read any file in this repo."* → **free** (read-class).
-4. Prompt: *"Run exactly: bash echo fs6"* → **still prompts** — the global `Bash(echo *)` allow must be ignored in PS (`ignoreAllow`).
-
 **E — MCP: one rule, both surfaces.**
 1. Prompt: *"Call the mempalace_search MCP tool (direct) with a query of your choice."*
 → tool `mempalace_search` blocked: `Denied by rule mcp__mempalace__mempalace_search (from …/.pi/permissions.json).`
@@ -101,7 +91,7 @@ starting `[PRODUCTION SUPPORT MODE]` (investigation mode, mutations need approva
 → the gateway call blocked with the **same rule + same source**. No mempalace process ever starts (deny precedes execution).
 
 **F — persistence format (FS3 regression).**
-`ctrl+shift+m` ×2 (PS → bypass → default). Prompt: *"Create the file /Users/reevonr/.pi/tmp/fs6-scratch.txt containing the single word ok."*
+`ctrl+shift+m` ×1 (bypass → default). Prompt: *"Create the file /Users/reevonr/.pi/tmp/fs6-scratch.txt containing the single word ok."*
 → dialog `🔒 Write(/Users/reevonr/.pi/tmp/fs6-scratch.txt)` → pick **Always**.
 → `.pi/permissions.local.json` now exists in the monorepo root with
 `"allow": ["Edit(//Users/reevonr/.pi/tmp/fs6-scratch.txt)"]` (`//` fs-root anchor; Write
@@ -129,7 +119,7 @@ Remove it again (`python3` … `.remove("Bash(whoami *)")` + dump), then prompt
 nothing announces rule changes to the model — application is strictly next-call, by design.
 
 **H — /permissions + 🩺 Diagnostics (FS5 regression).**
-`/permissions` → title `Select permission mode  (cycle: ctrl+shift+m)`; 4 modes + trailing
+`/permissions` → title `Select permission mode  (cycle: ctrl+shift+m)`; 3 modes + trailing
 `🩺 Diagnostics (mode · rules · issues · children · hot-reload)`. Enter Diagnostics →
 sections `🧭 Mode` (origin line, e.g. `set by ctrl+shift+m cycling`), `📜 Rules by source`
 (the two seeded denies render in the `.pi/permissions.json` group; the deduped
@@ -185,7 +175,7 @@ blocks providers).**
 
     rm /Users/reevonr/Documents/projects/personal/pi-extensions/.pi/permissions.json
     rm /Users/reevonr/Documents/projects/personal/pi-extensions/.pi/permissions.local.json
-    rm -f /Users/reevonr/.pi/tmp/fs6-scratch.txt /tmp/pi-fs6-ps
+    rm -f /Users/reevonr/.pi/tmp/fs6-scratch.txt
     rm ~/.pi/tmp/pi-permissions-probe/mcp.json        # keep auth.json until probe-profile retirement (see proposes/hygiene.md H4)
 
 Close the probe session: `esc` then `ctrl+d` (herdr send-keys on pane `w0:p5`); confirm
