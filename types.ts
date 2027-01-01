@@ -88,6 +88,8 @@ export type CanonicalTarget = {
 	command?: string;
 	/** family "path": absolute resolved path. */
 	path?: string;
+	/** family "path": every absolute path pi may open for this call, `path` included (#18). Floor only; rules match `path`. */
+	pathCandidates?: string[];
 	/** family "webfetch": lowercased hostname, trailing "." stripped. */
 	hostname?: string;
 	/** family "agent": the agent name from input.agent. */

@@ -26,7 +26,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { resolvePiToolPath } from "./pi-paths.ts";
+import { piToolPathCandidates, resolvePiToolPath } from "./pi-paths.ts";
 import type { CanonicalTarget, McpRegistry } from "./types.ts";
 
 /**
@@ -234,13 +234,12 @@ export function canonicalize(
 		const command = str(stamped) ?? str(input.command) ?? "";
 		return { spec: `${claude}(${command})`, family: "bash", tool: claude, piTool: toolName, command };
 	}
-	if (claude === "Read") {
-		const path = resolveToolPath(input.path, cwd, home);
-		return { spec: `Read(${path})`, family: "path", tool: "Read", piTool: toolName, path };
-	}
-	if (claude === "Edit" || claude === "Write") {
-		const path = resolveToolPath(input.path, cwd, home);
-		return { spec: `${claude}(${path})`, family: "path", tool: claude, piTool: toolName, path };
+	if (claude === "Read" || claude === "Edit" || claude === "Write") {
+		// Empty/non-string → `.`, as pi does.
+		const raw = typeof input.path === "string" && input.path !== "" ? input.path : ".";
+		const path = resolvePiToolPath(raw, cwd, home);
+		const pathCandidates = piToolPathCandidates(raw, cwd, home, claude !== "Write");
+		return { spec: `${claude}(${path})`, family: "path", tool: claude, piTool: toolName, path, pathCandidates };
 	}
 	if (claude === "WebFetch") {
 		let hostname: string | undefined;
@@ -278,12 +277,6 @@ export function canonicalize(
 	// Whole-tool fallback: pi builtins without a Claude analog, extension
 	// tools, and unknown MCP direct names that resolve to no server.
 	return { spec: toolName, family: "other", tool: toolName, piTool: toolName };
-}
-
-/** Resolve a tool path input exactly as pi does (see pi-paths.ts); empty/non-string → `.`. */
-function resolveToolPath(rawPath: unknown, cwd: string, home: string): string {
-	const p = typeof rawPath === "string" && rawPath !== "" ? rawPath : ".";
-	return resolvePiToolPath(p, cwd, home);
 }
 
 /** Gateway `mcp` tool dispatch — mirrors the adapter's own action order. */

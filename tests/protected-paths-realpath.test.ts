@@ -158,13 +158,14 @@ test("#16 a write through a dangling symlink into a protected dir blocks", () =>
 });
 
 test("#16 Unicode case-fold spellings of absent protected names block iff case-insensitive", () => {
-  const f = fixture((home) => [join(home, ".bash_profile"), join(home, ".profile"), join(home, ".aws")]);
+  const f = fixture((home) => [join(home, ".bash_profile"), join(home, ".profile"), join(home, ".aws"), join(home, ".password-store")]);
   try {
     const insensitive = caseInsensitive(join(f.ssh, "id_rsa"));
     const cases: Array<["Read" | "Write", string]> = [
       ["Write", join(f.home, ".ba\u017Fh_profile")],
       ["Write", join(f.home, ".pro\uFB01le")],
       ["Read", join(f.home, ".aw\u017F", "credentials")],
+      ["Write", join(f.home, ".pa\u1E9Eword-store", "new")],
     ];
     for (const [tool, path] of cases) {
       const verdict = f.floor(pathTarget(tool, path));

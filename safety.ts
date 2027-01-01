@@ -9,9 +9,9 @@
  * canonicalization.
  */
 
-import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve, sep } from "node:path";
 import { normalizePiPath } from "./pi-paths.ts";
 import type { CanonicalTarget, FloorPattern } from "./types.ts";
 
@@ -106,58 +106,160 @@ export function makeSafetyFloor(
     }
 
     if (target.family === "path" && target.path !== undefined) {
-      const targetPath = target.path;
-      if (
-        selfProtected !== undefined &&
-        (target.tool === "Edit" || target.tool === "Write") &&
-        selfProtected(targetPath)
-      ) {
-        return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
+      // #18: pi may open any of these spellings, so each one is checked.
+      for (const targetPath of target.pathCandidates ?? [target.path]) {
+        if (
+          selfProtected !== undefined &&
+          (target.tool === "Edit" || target.tool === "Write") &&
+          selfProtected(targetPath)
+        ) {
+          return blocked(`${target.tool.toLowerCase()} of the bundled defaults file ${targetPath}`);
+        }
+        if (isTooDeepToResolve(targetPath)) {
+          return blocked(
+            `${target.tool.toLowerCase()} of ${readablePath(targetPath, opts.home)}, which leads to a path too long to check for protected files`,
+          );
+        }
+        const realTarget = realpathLenient(targetPath);
+        // #24: blocked whatever it names, because the path does not say which file that is.
+        if (isMacAliasPath(targetPath) || isMacAliasPath(realTarget)) {
+          return blocked(
+            `${target.tool.toLowerCase()} through the macOS alias path ${readablePath(targetPath, opts.home)}, which can name any file — use its normal path`,
+          );
+        }
+        const hit = opts.protectedPaths.find((p) => isUnderProtected(targetPath, realTarget, p, foldCache));
+        if (hit) return blocked(`${target.tool.toLowerCase()} of protected path ${readablePath(hit, opts.home)}`);
+        // #18: grep and find walk hidden files below their folder; ls shows one level of names and stays free.
+        if (target.piTool !== "grep" && target.piTool !== "find") continue;
+        const inside = opts.protectedPaths.find((p) => containsProtected(realTarget, p, foldCache));
+        if (inside) {
+          return blocked(
+            `${target.piTool} of ${readablePath(targetPath, opts.home)}, which contains protected path ${readablePath(inside, opts.home)} — search a folder that does not contain it`,
+          );
+        }
       }
-      const realTarget = realpathLenient(targetPath);
-      const hit = opts.protectedPaths.find((p) => isUnderProtected(targetPath, realTarget, p, foldCache));
-      if (hit) return blocked(`${target.tool.toLowerCase()} of protected path ${readablePath(hit, opts.home)}`);
     }
 
     return undefined;
   };
 }
 
+/** macOS mounts the writable volume here and shows its folders at `/` too, so
+ * every user file has a second path that realpath keeps as it is (#24). */
+const DATA_VOLUME = "/System/Volumes/Data";
+
+/** The normal path of an absolute path spelled through the macOS data volume:
+ * `/System/Volumes/Data/Users/me` → `/Users/me`, in any spelling APFS folds to
+ * that name (#24). Any other path is returned as it is. Apply it to a realpath:
+ * a symlink can lead there. */
+export function stripDataVolume(p: string): string {
+  const segments = p.split("/");
+  const onVolume = DATA_VOLUME.split("/").every((name, i) => segments[i] !== undefined && foldName(segments[i]) === foldName(name));
+  return onVolume ? resolve("/", ...segments.slice(4)) : p;
+}
+
+/** Is this absolute, normalized path in a macOS namespace that opens files by
+ * inode or by lookup flags (`/.vol`, `/.nofollow`, `/.resolve`)? realpath fails
+ * on these or keeps the prefix, so callers must block them (#24). */
+export function isMacAliasPath(p: string): boolean {
+  return /^\/\.(?:vol|nofollow|resolve)(?:\/|$)/i.test(p);
+}
+
 /**
- * realpath of `p`, or — when `p` does not exist yet — the realpath of its
- * nearest existing ancestor joined with the remaining segments. Never throws.
+ * realpath of `p`, or — when `p` does not exist yet — the place a write to it
+ * would land: the realpath of the nearest existing ancestor joined with the
+ * remaining segments, after following dangling symlinks. A path on the macOS
+ * data volume comes back as its normal path. Never throws.
  */
 export function realpathLenient(p: string): string {
+  const start = resolve(p);
   // The kernel rejects paths over PATH_MAX (ENAMETOOLONG), so nothing can land
-  // there; skipping the walk bounds its quadratic cost on agent-supplied input.
-  if (resolve(p).length > 4096) return resolve(p);
-  let tail: string[] = [];
-  let current = resolve(p);
+  // there; skipping the walk bounds its cost on agent-supplied input.
+  if (start.length > 4096) return stripDataVolume(start);
+  try {
+    return stripDataVolume(realpathSync.native(start));
+  } catch {
+    return stripDataVolume(realpathOfNearestAncestor(followLinks(start).path));
+  }
+}
+
+/** Does `p` lead somewhere whose own path is over the kernel's limit? A short path
+ * can, through links, and a link in there cannot be read to see where it goes.
+ * `realpathLenient` can only guess for such a path, so callers must block it (#25). */
+export function isTooDeepToResolve(p: string): boolean {
+  const start = resolve(p);
+  if (start.length > 4096 || realpathOrUndefined(start) !== undefined) return false;
+  // Refused as given: nothing opens through it, so it is not a way in.
+  if (readLink(start) === TOO_LONG) return false;
+  return followLinks(start).tooDeep;
+}
+
+/** Resolves every symlink in the absolute path `p` the way the kernel does, one
+ * segment at a time, so a link target and its `..` start from the link's real
+ * folder (#25). Missing segments are kept. `tooDeep` when the way there passes a
+ * path too long to look up; its segments are then kept as if they were no links. */
+function followLinks(p: string): { path: string; tooDeep: boolean } {
+  let current = parse(p).root;
+  const pending = p.slice(current.length).split(sep).reverse();
   let hops = 0;
-  for (;;) {
+  let tooDeep = false;
+  while (pending.length > 0) {
+    const segment = pending.pop()!;
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      current = parentOf(current);
+      continue;
+    }
+    const next = join(current, segment);
+    const link = readLink(next);
+    if (link === TOO_LONG) tooDeep = true;
+    if (link === undefined || link === TOO_LONG || hops++ >= 40) {
+      current = next;
+      continue;
+    }
+    const root = parse(link).root;
+    if (root !== "") current = root;
+    pending.push(...link.slice(root.length).split(sep).reverse());
+  }
+  return { path: current, tooDeep };
+}
+
+/** The folder `..` leads to from `dir`. macOS shows some data-volume folders at
+ * `/` too (`Users`, `usr/local`), and the kernel then goes up on that side; the
+ * others (`usr`) stay on the volume. realpath gets this wrong: it cuts text. */
+function parentOf(dir: string): string {
+  const normal = stripDataVolume(dir);
+  return dirname(normal !== dir && isSameFile(statOrUndefined(normal), statOrUndefined(dir)) ? normal : dir);
+}
+
+function realpathOrUndefined(p: string): string | undefined {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return undefined;
+  }
+}
+
+function realpathOfNearestAncestor(p: string): string {
+  const tail: string[] = [];
+  for (let current = p; ; current = dirname(current)) {
     try {
       return join(realpathSync.native(current), ...tail);
     } catch {
-      // A dangling symlink still decides where a write lands: follow it.
-      const link = readLinkOrUndefined(current);
-      if (link !== undefined && hops++ < 40) {
-        current = resolve(dirname(current), link, ...tail);
-        tail = [];
-        continue;
-      }
-      const parent = dirname(current);
-      if (parent === current) return resolve(p);
+      if (dirname(current) === current) return p;
       tail.unshift(basename(current));
-      current = parent;
     }
   }
 }
 
-function readLinkOrUndefined(p: string): string | undefined {
+const TOO_LONG = Symbol("path over the kernel's limit");
+
+/** The target of the symlink `p`; undefined when it is not a symlink or is missing. */
+function readLink(p: string): string | typeof TOO_LONG | undefined {
   try {
     return lstatSync(p).isSymbolicLink() ? readlinkSync(p) : undefined;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENAMETOOLONG" ? TOO_LONG : undefined;
   }
 }
 
@@ -196,14 +298,15 @@ export function isCaseInsensitiveFs(p: string): boolean {
  * filesystems (#16). APFS folds with full Unicode case folding and ignores
  * NFC/NFD, so `.baſh_profile` (U+017F) and `.proﬁle` (U+FB01) name the same
  * file as `.bash_profile`/`.profile`, even when the name does not exist yet.
- * NFKD + upper + lower over-folds; that only errs toward blocking.
+ * NFKD + case mapping over-folds; that only errs toward blocking. Lowering
+ * first takes `ẞ` (U+1E9E) to `ß`, which then uppercases to `SS`.
  */
-const foldName = (p: string): string => p.normalize("NFKD").toUpperCase().toLowerCase();
+const foldName = (p: string): string => p.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase();
 
 /** Is `target` the protected `entry` or beneath it (#16)? Lexical match, or
- * realpath match (`realTarget` is computed once per floor call), folded when
- * the entry's filesystem folds case. The entry is resolved per call so
- * re-pointed symlinks are honoured; only the fold decision is memoized. */
+ * realpath match (`realTarget` is computed once per checked path). The entry is
+ * resolved per call so re-pointed symlinks are honoured; only the fold decision
+ * is memoized. */
 function isUnderProtected(
   target: string,
   realTarget: string,
@@ -212,15 +315,35 @@ function isUnderProtected(
 ): boolean {
   if (target === entry || target.startsWith(entry + "/")) return true;
   const realEntry = realpathLenient(entry);
+  return isWithin(realEntry, realTarget, foldsCase(realEntry, foldCache));
+}
+
+/** Does the folder `realTarget` hold the protected `entry` (#18)? Only an entry
+ * that exists counts: an absent one has nothing to leak. Real paths suffice,
+ * because grep and find do not follow symlinks below their folder. A search of
+ * `/System` or `/System/Volumes` walks into the data volume mounted there (#24). */
+function containsProtected(realTarget: string, entry: string, foldCache: Map<string, boolean>): boolean {
+  const realEntry = realpathLenient(entry);
+  const fold = foldsCase(realEntry, foldCache);
+  if (isWithin(realTarget, realEntry, fold) && existsSync(entry)) return true;
+  const onDataVolume = DATA_VOLUME + realEntry;
+  return isWithin(realTarget, onDataVolume, fold) && existsSync(onDataVolume);
+}
+
+/** Is `child` equal to `parent` or beneath it, folded when the filesystem folds case? */
+function isWithin(parent: string, child: string, fold: boolean): boolean {
+  const p = fold ? foldName(parent) : parent;
+  const c = fold ? foldName(child) : child;
+  return c === p || c.startsWith(p.endsWith("/") ? p : p + "/");
+}
+
+function foldsCase(realEntry: string, foldCache: Map<string, boolean>): boolean {
   let fold = foldCache.get(realEntry);
   if (fold === undefined) {
     fold = isCaseInsensitiveFs(realEntry);
     foldCache.set(realEntry, fold);
   }
-  const norm = (p: string) => (fold ? foldName(p) : p);
-  const t = norm(realTarget);
-  const e = norm(realEntry);
-  return t === e || t.startsWith(e.endsWith("/") ? e : e + "/");
+  return fold;
 }
 
 /** Matcher for "this path is the self-protected file" (#11): by realpath,
@@ -235,15 +358,20 @@ function selfProtectedMatcher(file: string): (targetPath: string) => boolean {
   return (targetPath) => {
     if (resolve(targetPath) === lexical) return true;
     if (norm(realpathLenient(targetPath)) === real) return true;
-    if (inode === undefined) return false;
-    const target = statOrUndefined(targetPath);
-    return target !== undefined && target.ino === inode.ino && target.dev === inode.dev;
+    return isSameFile(inode, statOrUndefined(targetPath));
   };
 }
 
-function statOrUndefined(p: string): { ino: number; dev: number } | undefined {
+type FileId = { ino: bigint; dev: bigint };
+
+function isSameFile(a: FileId | undefined, b: FileId | undefined): boolean {
+  return a !== undefined && b !== undefined && a.ino === b.ino && a.dev === b.dev;
+}
+
+function statOrUndefined(p: string): FileId | undefined {
   try {
-    return statSync(p);
+    // Bigint: system folders have inodes past 2^53, where different ones round to the same number.
+    return statSync(p, { bigint: true });
   } catch {
     return undefined;
   }
