@@ -676,13 +676,14 @@ function candidates(path: string, cwd: string | undefined, realpath: Realpath): 
 /** A configured floor path in the forms a target can equal: as written, by
  * realpath and through the macOS data volume (which a glob can spell, #24),
  * case-folded when its filesystem folds case. */
-type FloorEntry = { path: string; forms: string[]; fold: boolean };
+type FloorEntry = { path: string; forms: string[]; names: string[][]; fold: boolean };
 
 function floorEntry(path: string, foldCache: Map<string, boolean>, realpath: Realpath): FloorEntry {
   const real = realpath.of(path);
   const fold = AUTOMOUNT.test(real) || foldsCase(real, foldCache);
   const forms = [...new Set([path, real, join(DATA_VOLUME, real).replace(/\/$/, "")])];
-  return { path, forms: fold ? forms.map(foldName) : forms, fold };
+  const folded = fold ? forms.map(foldName) : forms;
+  return { path, forms: folded, names: folded.map((form) => form.split("/")), fold };
 }
 
 /** The floor's bash checks on the words the shell would see (#18): quoting,
@@ -1000,18 +1001,29 @@ function findEntry(
   return entries.find((e) => (e.fold ? folded : paths).some((p) => e.forms.some((form) => matches(form, p))));
 }
 
+/** The segments of the glob path looked at last, as written and case-folded: it is
+ * compared with every entry. By segment, because folding can make a `/`. */
+let lastGlob = { abs: "", raw: [""], folded: [""] };
+
+function globSegments(abs: string): typeof lastGlob {
+  if (lastGlob.abs !== abs) {
+    const raw = abs.split("/");
+    lastGlob = { abs, raw, folded: raw.map(foldName) };
+  }
+  return lastGlob;
+}
+
 /** Does glob path `abs` (masked) match the entry itself, a path `beneath` it
  * (or itself), or a `parent` folder of it? */
 function globHits(abs: string, entry: FloorEntry, relation: "exact" | "beneath" | "parent"): boolean {
-  const raw = abs.split("/");
-  const pattern = entry.fold ? raw.map(foldName) : raw; // by segment: folding can make a `/`
+  const { raw, folded } = globSegments(abs);
+  const pattern = entry.fold ? folded : raw;
   // Folding turns `[!A-Z]` into `[!a-z]`, so the pattern as written is tried too.
   const matches = (name: string, i: number): boolean =>
     hasGlob(pattern[i]!)
       ? globSegmentMatches(pattern[i]!, name) || globSegmentMatches(raw[i]!, name)
       : unmask(pattern[i]!) === name;
-  return entry.forms.some((form) => {
-    const names = form.split("/");
+  return entry.names.some((names) => {
     if (relation === "parent") return pattern.length < names.length && pattern.every((_, i) => matches(names[i]!, i));
     return (relation === "exact" ? pattern.length === names.length : pattern.length >= names.length) && names.every(matches);
   });

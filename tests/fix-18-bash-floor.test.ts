@@ -372,6 +372,7 @@ test("#18: return ends a function (RC-a90aacf6445c)", () => {
   ]);
   blocks([
     'f() { cd nope || { echo no; return 1; } >>"$LOG"; rm -rf *; }; f', "f() { if ! cd nope; then return 1; fi >/nope/log; rm -rf *; }; f",
+    "f() { cd nope || { echo no; return 1; } >&9; rm -rf *; }; f", "f() { cd nope || { echo no; return 1; } {fd}>/nope/x; rm -rf *; }; f",
     "f() { cd nope || command -v return; rm -rf *; }; f", "f() { cd nope || return --help; rm -rf *; }; f",
   ], RM, atHome);
   passes(["f() { cd nope || { echo no; return 1; } >&2; rm -rf *; }; f", "f() { if ! cd nope; then return 1; fi 2>/dev/null; rm -rf *; }; f"], atHome);
@@ -403,7 +404,9 @@ test("#18: break and continue do nothing in a subshell, function or pipe (RC-04b
     "for d in build; do f() { cd build || continue; rm -rf *; }; f; done", "for d in build; do ls | { cd build || break; rm -rf *; }; done",
   ], RM, atHome);
   blocks(["for a in 1; do for b in 1; do cd ~; (while x; do break; done); break 2; done; cd /tmp; done; cat .netrc",
-    "for d in 1; do f() { cd ~; break; cd /tmp; }; f; done; cat .netrc", // bash 3.2 leaves the function
+    // bash 3.2 leaves the function and the loop
+    "for d in 1; do f() { cd ~; break; cd /tmp; }; f; done; cat .netrc", "for d in 1; do f() { cd ~; break 2; }; f; cd proj; done; cat .netrc",
+    "for a in 1; do for b in 1; do f() { cd ~; break 2; }; f; done; cd proj; done; cat .netrc", "for a in 1; do for b in 1; do f() { cd ~; x && break 2; for c in 1; do :; done; cd /tmp; }; f; done; cd /tmp; done; cat .netrc",
     "for a in 1; do for b in 1; do cd ~; x && break 2; (while x; do break; done); cd /tmp; done; cd /tmp; done; cat .netrc"], PROTECTED);
   passes(["for d in build; do cd build || continue; rm -rf *; done", "for d in build; do (cd build || exit; rm -rf *); done", "for d in a; do (for e in b; do cd build || break; rm -rf *; done); done"], atHome);
 });
@@ -462,9 +465,10 @@ test("#18: many words or parts in many folders stay fast (RC-f085e5848ccf)", () 
     `cd /${"b/".repeat(1_980)}; ${lines(14, (d) => `cd ${d} || true`)}`, `cd /*/${"b/".repeat(20_000)}; x ${many((i) => `${i}`)}`, `rm -r ${many((i) => `${i}${"/*".repeat(200)}`)}`,
     `cd /${"b/".repeat(1_980)}; bash <<E\n${"$PWD".repeat(150_000)}\nE`, `${lines(9, (d) => `cd ${d} || true`)}\nrm -r ${many((i) => `${i}*`).slice(0, 100)}`,
   ], /too complex to check/);
-  passes([`curl -d '${json}' x`, `cd a || true; curl -d '${json}' x`]);
+  passes([`f() { { return; }${" >&1".repeat(40)} >x; }`, `f() { { return; } ${">&111".repeat(40)} >x; }`, `rm -rf ${"path/to/file ".repeat(30_000)}`,
+    `cd ${"/b".repeat(55)}; ${lines(4, (d) => `cd ${d} || true`)}\nx ${many((i) => `${i}*`).slice(0, 1_800)}`, `curl -d '${json}' x`, `cd a || true; curl -d '${json}' x`]);
   const ms = process.cpuUsage(start).user / 1000;
-  assert.ok(ms < 1500, `took ${ms}ms`);
+  assert.ok(ms < 3000, `took ${ms}ms`);
 });
 
 test("#18: words under a macOS automount root are never looked up", { skip: process.platform !== "darwin" }, (t) => {

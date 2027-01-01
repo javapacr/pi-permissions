@@ -52,8 +52,8 @@ const MAX_FOLDER_CHECKS = 100_000;
 const GLOB_CHECKS = 6;
 /** How many times as much a word of an `rm` costs. */
 const RM_COST = 4;
-/** Redirects that always work. */
-const SAFE_REDIRECTS = /^(?:\s*(?:\d*[<>]&[\d-]+|(?:\d*>>?|&>)\s*\/dev\/null(?=\s|$)))+\s*$/;
+/** Redirects that always work. One digit each, so that this cannot backtrack. */
+const SAFE_REDIRECTS = /^(?:\s*(?:\d?[<>]&[012-]|(?:\d?>>?|&>)\s*\/dev\/null)(?=\s|$))+\s*$/;
 /** File names are at most 255 bytes. */
 const MAX_GLOB_SEGMENT = 256;
 /** Reader steps allowed per input character. One pass needs at most one; nested
@@ -294,7 +294,7 @@ class Reader {
     if (compound === undefined) return simple!;
     // What may follow a compound command: redirects, for every command in it.
     this.blanks();
-    if (/^(?:\d*[<>]|&>)/.test(this.s.slice(this.i, this.i + 9))) {
+    if (/^(?:\d*[<>]|&>|\{\w+\}[<>])/.test(this.s.slice(this.i, this.i + 64))) {
       const from = this.i;
       this.simple(this.union(cwds, compound.next, compound.inside ?? []));
       if (this.shells > shells) this.lineHasShell = true;
@@ -436,7 +436,7 @@ class Reader {
     const ends = this.union(read(), this.breaks);
     this.loops--;
     this.breaks = this.union(outer, this.farBreaks);
-    if (this.loops === 0) this.farBreaks = [];
+    if (this.loops === 0 && this.functions === 0) this.farBreaks = [];
     return ends;
   }
 
@@ -522,8 +522,14 @@ class Reader {
     const outer = this.returns;
     this.returns = [];
     this.functions++;
-    const ends = this.outsideLoops(() => this.command(cwds).next);
+    let far: Cwds = [];
+    const ends = this.outsideLoops(() => {
+      const { next } = this.command(cwds);
+      far = this.farBreaks;
+      return next;
+    });
     this.functions--;
+    if (this.loops > 0) this.farBreaks = this.union(this.farBreaks, far);
     const after = this.union(cwds, ends, this.returns);
     this.returns = outer;
     return stay(after);
@@ -609,19 +615,22 @@ class Reader {
     this.out.push({ words, cwds });
     const rm = words.some((w) => commandName(w.text) === "rm");
     let parts = 0;
+    let globs = 0;
     for (const { text } of words) {
       parts += 1 + (text.length >> 6);
       let slashes = 0;
       for (const c of text) {
-        if ("*?[".includes(c)) parts += GLOB_CHECKS;
+        if ("*?[".includes(c)) globs++;
         else if ("=:,;@<".includes(c)) parts++;
         else if (c === "/") slashes++;
       }
       parts += slashes >> 2;
       this.fillFolders(text, cwds);
     }
-    if (rm) parts *= RM_COST;
-    for (const [k, cwd] of cwds.entries()) this.checkFolders(parts * ((k > 0 || rm ? 1 : 0) + ((cwd?.length ?? 0) >> 7)));
+    const cost = rm ? RM_COST : 1;
+    parts = cost * (parts + globs * GLOB_CHECKS);
+    for (const [k, cwd] of cwds.entries()) this.checkFolders(parts * ((k > 0 ? 1 : 0) + ((cwd?.length ?? 0) >> 7)));
+    if (rm) this.checkFolders(cost * globs);
     this.step();
   }
 
@@ -667,14 +676,12 @@ class Reader {
       // It does not run when its redirect fails, nor in `command -v return` or `return --help`.
       return stay(words.some((w) => w.redirect !== undefined || /^-.*[a-z]/i.test(w.text)) ? cwds : []);
     }
-    // In bash 3.2, one in a function ends the function and the loop that calls it.
-    if ((first === "break" || first === "continue") && this.loops === 0 && this.functions > 0) {
-      this.returns = this.union(this.returns, cwds);
-    }
-    if ((first === "break" || first === "continue") && this.loops > 0) {
+    if ((first === "break" || first === "continue") && (this.loops > 0 || this.functions > 0)) {
       this.breaks = this.union(this.breaks, cwds);
       if (words.length > commandIndex(words) + 1) this.farBreaks = this.union(this.farBreaks, cwds);
-      return stay([]);
+      if (this.loops > 0) return stay([]);
+      // In bash 3.2, one in a function ends the function and the loop that calls it.
+      this.returns = this.union(this.returns, cwds);
     }
     if (first === "mkdir" || (first === "git" && words[commandIndex(words) + 1]?.text === "clone")) return { ...stay(cwds), assumed: true };
     return this.nestedShell(words, cwds);
