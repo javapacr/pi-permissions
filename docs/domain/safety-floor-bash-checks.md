@@ -16,7 +16,7 @@ Raw text was not enough. The shell rewrites a command before it runs. Quotes, es
 So `makeSafetyFloor` runs two passes. Either one can block.
 
 1. **Raw text.** `$HOME` and `$USER` are substituted, then the text is matched: critical `rm -rf` forms, block patterns, protected paths (absolute and `~` form). It also hits inside quotes and comments.
-2. **Shell words** (`checkShellWords`). `readShell` splits the original command into simple commands and removes quoting as bash does. The same three checks run on the words.
+2. **Shell words** (`checkShellWords`), for the `bash` tool only. PowerShell commands share the `bash` family but not its syntax. `readShell` splits the original command into simple commands and removes quoting as bash does. The same three checks run on the words.
 
 ```mermaid
 flowchart TD
@@ -39,7 +39,7 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 
 - `readShell` returns each simple command with its words and every folder it may run in (`cwds`).
 - It handles quoting, `$'…'`, redirects, heredocs, braces, `~`, subshells, substitutions, and code given to a shell or `eval`.
-- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. A plain `cd`, `mkdir` or `git clone` is assumed to work unless `||`, `if` or `!` asks.
+- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. `return` ends a function. `break` and `continue` count only inside a loop of the same subshell or function: elsewhere bash 5 ignores them and bash 3.2 stops, so the reader goes on. A plain `cd`, `mkdir` or `git clone` is assumed to work unless `||`, `if` or `!` asks.
 
 ### What it does not evaluate
 
@@ -54,8 +54,8 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 
 ### Bounds and fail-closed
 
-- The command is agent input, so work is bounded: nesting depth (`MAX_DEPTH`), reader steps per input character, brace-expansion output, and distinct unclosed heredocs.
-- Past any of these the reader throws `TooComplexError` and the floor **blocks**.
+- The command is agent input, so work is bounded: nesting depth (`MAX_DEPTH`), reader steps per input character, brace-expansion output, distinct unclosed heredocs, and word checks in folders beyond the first (`MAX_FOLDER_CHECKS`). There is no cap on the number of folders: it doubles with every `cd` whose success is unknown, and ordinary monorepo loops do that.
+- Past any of these the reader throws `TooComplexError` and the floor **blocks**, unless all its lists are empty. The error message is the cause shown to the user.
 - Other limits do not block by themselves. A glob segment too long or a character class is assumed to match. A non-glob path over 4096 characters is dropped, because the kernel rejects it.
 - Broken syntax is not skipped. After an unterminated quote or heredoc, the rest is still read and checked.
 
@@ -69,12 +69,14 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 
 | Role | Words | Effect |
 |---|---|---|
-| `text` | here-strings, a command word without `/`, `echo`/`printf` words, search patterns and programs, skip names, `find -name` values, `git`/`gh` messages, `ssh` operands | a relative path does not count |
+| `text` | here-strings, a command word without `/`, search patterns and programs, skip names (`fd -E`, `tree -I` and `zip -x` too), strings compared in `[`, `[[` and `test`, `find -name` values, `git`/`gh` messages, `ssh` operands | a relative path does not count |
+| `printed` | words of `echo` and `printf` | as `text`; a glob in one unprotected folder does not count either |
 | `listed` | words of `ls`, `eza`, `du`, `stat` | a glob does not count |
 | `remote` | words of `scp`, `rsync`, `sftp` | what follows `:` is not split off |
 | `path` | everything else, and file redirect targets | all checks |
 
 - A word is `text` only where the command is known not to open it. When unsure, it is `path`.
+- `programIndex` finds the command behind `rtk`, `rtk proxy` and `mise exec --`, which run the rest unchanged. Only exact forms count: an option in between could take the next word as its value. `env`, `sudo` and the like are not skipped.
 - `text` is not a free pass. A word that contains a protected absolute path blocks in any role. An absolute word is still resolved.
 
 ### How words are resolved
@@ -106,7 +108,7 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 - **New command that takes code:** add it to `SHELLS`.
 - **False block:** give the word a role in `wordRoles`, only if the command cannot open it. Add both the pass case and the nearest case that must still block.
 - **New expansion:** resolve it only if the value is certain without running anything. Else leave `DYNAMIC`.
-- **Loops over input:** charge them to the budget (`step`), or a crafted command can stall the floor.
+- **Loops over input:** charge them to the budget (`step`, or `checkFolders` for work per folder), or a crafted command can stall the floor. Charge what it costs: a glob or a `$PWD` is many times dearer than a plain word.
 - **Changed coverage:** update the README lists.
 - **Tests:** `tests/fix-18-bash-floor.test.ts` has blocked cases, passing cases, documented limits and bounds. `tests/fix-33-bash-alias-paths.test.ts` covers alias and deep-link words.
 

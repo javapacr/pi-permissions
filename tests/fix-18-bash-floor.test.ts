@@ -12,10 +12,10 @@ import { FLOOR_LISTS, bundledProtectedPaths } from "./floor-fixture.ts";
 // floor, which matched the raw command text only.
 
 const HOME = "/home/u";
-const floorFor = (home: string, cwd: string) => {
-  const floor = makeSafetyFloor({ home, protectedPaths: bundledProtectedPaths(home), ...FLOOR_LISTS, cwd });
+const floorFor = (home: string, cwd: string, options = {}, tool = "Bash") => {
+  const floor = makeSafetyFloor({ home, protectedPaths: bundledProtectedPaths(home), ...FLOOR_LISTS, cwd, ...options });
   return (command: string) =>
-    floor({ spec: `Bash(${command})`, family: "bash", tool: "Bash", piTool: "bash", command } as CanonicalTarget);
+    floor({ spec: `${tool}(${command})`, family: "bash", tool, piTool: tool.toLowerCase(), command } as CanonicalTarget);
 };
 const floor = floorFor(HOME, "/home/u/proj");
 
@@ -333,7 +333,7 @@ test("#18: past its bounds the reader blocks, and it stays fast", () => {
   for (let i = 0; i < 15; i++) nested = `"$("$(bash <<D${i}\n${nested}\nD${i}\n`;
   blocks([nested, `${"$(".repeat(50_000)}ls`, `echo ${"{a,b}".repeat(30)}`, `${"eval ".repeat(5_000)}ls`,
     Array.from({ length: 5_000 }, (_, i) => `x <<A${i}\n`).join(""),
-    Array.from({ length: 12 }, (_, i) => `cd d${i} || true;`).join(""),
+    Array.from({ length: 16 }, (_, i) => `cd d${i} || true;`).join(""),
     "f()".repeat(5_000), "time ".repeat(20_000) + "ls", "if x; then y; " + "elif x; then y; ".repeat(20_000) + "fi"], /too complex to check/);
   // Unterminated nested quotes are read again, so they are held by the step bound.
   const reread = (n: number) => '"$('.repeat(n) + "a ".repeat(50_000);
@@ -348,6 +348,114 @@ test("#18: past its bounds the reader blocks, and it stays fast", () => {
   ]);
   const ms = process.cpuUsage(start).user / 1000;
   assert.ok(ms < 3000, `took ${ms}ms`);
+});
+
+// The council's findings on PR #28.
+const atHome = floorFor(HOME, HOME);
+const lines = (n: number, line: (dir: string) => string) => Array.from({ length: n }, (_, i) => line(`pkg${i}`)).join("\n");
+
+test("#18: many folders in a row are followed, not blocked (RC-c563657609b3)", () => {
+  passes([
+    lines(13, (d) => `cd ${d} && npm test && cd ..`), lines(10, (d) => `mkdir -p ${d} && cd ${d} && npm init -y && cd ..`),
+    lines(10, (d) => `[ -d ${d} ] && cd ${d} && make && cd ..`), lines(10, (d) => `pushd ${d} && make && popd`),
+    lines(10, (d) => `build_${d}() { cd ${d} || return 1; make; }`), lines(10, (d) => `cd ${d} || true`),
+  ]);
+  blocks([`${lines(10, (d) => `cd ${d} && npm test && cd ..`)}\ncat ../.netrc`], PROTECTED);
+  blocks([`${lines(10, (d) => `cd ${d} && npm test && cd ..`)}\nrm -rf *`], RM, atHome);
+});
+
+test("#18: return ends a function (RC-a90aacf6445c)", () => {
+  passes([
+    "f() { cd app || return 1; npm ci; cd ..; }; f; cat .npmrc", "f() { cd app || return 1; npm ci; cd ..; }; f; rm -rf ./*",
+    "f() { cd app || return; cd ..; cat .npmrc; }; f", "function f { for i in 1 2; do cd app || return 1; cd ..; done; }; f; rm -rf ./*",
+    "f() { (cd app || return 1; cd ..; cat .npmrc); }; f",
+  ]);
+  passes(["deploy() { cd ~/app || return 1; rm -rf *; }; deploy"], atHome);
+  blocks([
+    "f() { cd ~; return; }; f; cat .netrc", "f() { for i in 1; do cd ~; return; done; cd /tmp; }; f; cat .netrc",
+    "f() { g() { return; }; cd ~; return; cd /tmp; }; f; cat .netrc", "f() { cd build || return 1 > /no/such; cat ../.netrc; }; f",
+    "f() { cd ~ & return; }; cat ../.netrc", "f() { :; }; cd build || return 1; cat ../.netrc", "f() { bash -c 'cd build || return 1; cat ../.netrc'; }; f",
+    "f() { return | cat ../.netrc; }; f",
+  ], PROTECTED);
+});
+
+test("#18: rtk and mise exec prefixes keep the command's text arguments (RC-599076b73a7c)", () => {
+  passes([
+    "rtk grep -rn .netrc src", "rtk rg .netrc src", "rtk find . -name .netrc", "rtk git commit -m .netrc", "rtk ls .*", "rtk git rm -r --cached .",
+    "rtk proxy grep .netrc src", "mise exec -- grep .netrc src", "mise x node@22 -- grep .netrc src", "rtk mise exec -- grep .netrc src", "rtk gh pr create --title .netrc",
+  ], atHome);
+  passes(["rtk ls", "rtk proxy date", "mise exec -- date"], floorFor(HOME, `${HOME}/.aws`));
+  blocks([
+    "rtk read .netrc", "rtk cat .netrc", "rtk grep x .netrc", "rtk grep -f .netrc x", "rtk proxy cat .netrc", "mise exec -- cat .netrc", "mise exec -- grep x .netrc",
+    "rtk ls .ssh", "rtk git add .netrc", "rtk json .netrc", "rtk err grep .netrc", "mise exec .netrc -- x", "rtk grep x < .netrc", "rtk > .netrc ls", "rtk -v .netrc",
+  ], PROTECTED, atHome);
+  blocks(["rtk rm -r '/etc'", "rtk proxy rm -r '/etc'", "mise exec -- rm -r '/etc'", "rtk git submodule foreach rm -r '/etc'"], RM);
+});
+
+test("#18: break and continue do nothing in a subshell, function or pipe (RC-04b783015514)", () => {
+  blocks([
+    "for d in build; do (cd build || continue; rm -rf *); done", "for d in build; do (cd build || break; rm -rf *); done",
+    "for d in build; do f() { cd build || continue; rm -rf *; }; f; done", "for d in build; do ls | { cd build || break; rm -rf *; }; done",
+  ], RM, atHome);
+  blocks(["for a in 1; do for b in 1; do cd ~; (while x; do break; done); break 2; done; cd /tmp; done; cat .netrc",
+    "for a in 1; do for b in 1; do cd ~; x && break 2; (while x; do break; done); cd /tmp; done; cd /tmp; done; cat .netrc"], PROTECTED);
+  passes(["for d in build; do cd build || continue; rm -rf *; done", "for d in build; do (cd build || exit; rm -rf *); done", "for d in a; do (for e in b; do cd build || break; rm -rf *; done); done"], atHome);
+});
+
+test("#18: eval -- (RC-d5cceb9f1279)", () => {
+  blocks(["eval -- 'cd / && rm -rf *'", "eval -- cd / '&& rm -rf *'"], RM);
+  blocks(["eval -- 'cd ~ && cat .netrc'", "eval -- 'cd ~'; cat .netrc"], PROTECTED);
+});
+
+test("#18: PowerShell commands are not read as bash (RC-1df29a29edcc)", () => {
+  const powershell = floorFor(HOME, HOME, {}, "PowerShell");
+  passes(["Write-Output .netrc", "Select-String .netrc src/a.ts", "Get-ChildItem -Exclude .netrc", "Get-ChildItem -Filter .netrc -Recurse", "$x = \"$(".repeat(50)], powershell);
+  blocks(["Get-Content ~/.netrc", "Get-Content $HOME/.ssh/id_rsa"], PROTECTED, powershell); // the raw text
+  blocks(["rm -rf /etc"], RM, powershell);
+});
+
+test("#18: names to skip, compared strings and printed globs are not opened", () => {
+  passes([
+    "zip -r /tmp/h.zip . -x '.ssh/*'", "zip -r /tmp/h.zip . -x '.ssh/*' '.aws/*' -q", "zip -x .ssh -r /tmp/h.zip .", "fd -E .ssh x", "fd -H -E .ssh -E .aws x", "fd -e ts -E .ssh", "tree -a -I .ssh", "tree -L 2 -I .ssh",
+    "if [[ $name != .* ]]; then echo $name; fi", "for f in *; do [[ $f == .* ]] && continue; echo $f; done", '[ "$f" = .zshrc ]', 'test .zshrc = "$f"', "[[ -d x && $f == .ssh ]]",
+  ], atHome); // RC-f4a7dfa96f6a, RC-d9fbaf458b7d
+  blocks([
+    "zip -r /tmp/h.zip .ssh", "zip -r /tmp/h.zip . -x a -q .ssh", "zip /tmp/h.zip -x a @ .netrc", "zip -P -x .netrc", "fd -E x . .ssh", "fd . -e -E .ssh", "fd . -x cat -E .netrc", "fd . -Hx cat -E .netrc",
+    "fd . -X cat -E .netrc", "fd . --exec cat -E .netrc", "fd . $X cat -E .netrc", "fd -E -E .ssh", "tree -o -I .ssh", "tree -I x .ssh", "curl -E .netrc x", "cat -E .netrc", "fd -- -E .ssh",
+    "[[ -f .netrc ]]", "[ .netrc -nt x ]", "[[ $f == x && -f .netrc ]]", '[ "$f" = x ] < .netrc', "[[ $f == $(cat .netrc) ]]",
+  ], PROTECTED, atHome);
+  passes(["echo ~/.*", "echo ~/.zsh*", "echo $HOME/.*rc", "printf '%s\\n' ~/.*", "for f in 1; do echo ~/.*; done"]); // RC-0ccf25b37efb
+  blocks(["echo x > ~/.ss*/config", "echo ~/.ss*/*", "echo ~/.s*/id_rsa", "echo $(cat ~/.n*)", "echo ~/.ssh/*", "cd ~ && echo x >> .zsh*"], PROTECTED);
+});
+
+test("#18: a too-complex block names its cause, and needs a list to check (RC-d6af7aa9cf45, RC-1775ab0ef73b)", () => {
+  const folders = lines(16, (d) => `cd ${d} || true`);
+  const heredocs = Array.from({ length: 33 }, (_, i) => `cat <<E${i}\n`).join("");
+  blocks([folders], /too complex to check \(its words would have to be checked in too many folders\)/);
+  blocks([heredocs], /\(too many unclosed heredocs\)/);
+  blocks([`echo ${"{a,b}".repeat(30)}`], /\(brace expansion too large\)/);
+  blocks(["$(".repeat(50)], /\(nested too deeply\)/);
+  const none = { protectedPaths: [], blockPatterns: [], criticalDeletePaths: [] };
+  passes([folders, heredocs], floorFor(HOME, HOME, none));
+  blocks([folders], /too complex/, floorFor(HOME, HOME, { ...none, protectedPaths: [`${HOME}/x`] }));
+});
+
+test("#18: a folder beside home is not shown as ~ (RC-fb28c775bff4)", () => {
+  blocks(["cat secret"], /protected path \/home\/u2\/secret /, floorFor(HOME, "/home/u2", { protectedPaths: ["/home/u2/secret"] }));
+});
+
+test("#18: many words or parts in many folders stay fast (RC-f085e5848ccf)", () => {
+  const json = JSON.stringify(Array.from({ length: 3_000 }, (_, id) => ({ id, url: `/api/v1/x/${id}`, tags: ["a", "b"] })));
+  const cds = lines(6, (d) => `cd ${d} || true`);
+  const many = (word: (i: number) => string) => Array.from({ length: 2_000 }, (_, i) => word(i)).join(" ");
+  const start = process.cpuUsage();
+  blocks([
+    `${cds}\ncurl -d '${json}' x`, `${cds}\nbash -c "echo '${json.replaceAll('"', "")}' $PWD"`, `${cds}\nls ${many((i) => `../*${i}*/?*`)}`, `${cds}\nrm -r ${many((i) => `x${i}/*/*`)}`,
+    `cd ${"abcdefg/".repeat(500)}; x ${"$PWD".repeat(50_000)}`, `${lines(9, (d) => `cd ${d} || true`)}\n${"if x; then y; fi;".repeat(3_000)}`,
+  ], /too complex to check/);
+  passes([`curl -d '${json}' x`, `cd a || true; curl -d '${json}' x`]);
+  const ms = process.cpuUsage(start).user / 1000;
+  assert.ok(ms < 1500, `took ${ms}ms`);
 });
 
 test("#18: words under a macOS automount root are never looked up", { skip: process.platform !== "darwin" }, (t) => {

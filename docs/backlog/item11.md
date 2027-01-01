@@ -7,7 +7,7 @@
 Three known matcher-precision gaps, all pinned in tests as OPEN, all exploitable only by adversarial command shapes:
 
 1. Protected-path matching has no glob support (explicit entries only).
-2. No command-substitution / `..`-in-text normalization — path-anchored rules can be evaded by text like `$(find ~ -name id_ed25519)`.
+2. The output of a command substitution is unknown — text like `$(find ~ -name id_ed25519)` evades the floor and path-anchored rules. The floor itself reads `..` and the commands inside a substitution since #18 (see [README: How the floor reads a bash command](../../README.md#how-the-floor-reads-a-bash-command)); the rules still match text.
 3. FS1 matches FULL command text: `| bash` / `> file` continuations ride trailing-`*` entries, and compound commands are not decomposed — piecewise approval is the phase-2 shape.
 
 ## Design / plan

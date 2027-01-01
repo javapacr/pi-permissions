@@ -118,7 +118,8 @@ export function makeSafetyFloor(
       }
 
       // The checks above see the raw text; this one sees the shell's words (#18).
-      const respelled = checkShellWords(target.command ?? "", opts, cwd, foldCache);
+      // PowerShell shares the family but not the shell's syntax.
+      const respelled = target.tool === "Bash" ? checkShellWords(target.command ?? "", opts, cwd, foldCache) : undefined;
       return respelled === undefined ? undefined : blocked(respelled);
     }
 
@@ -424,7 +425,7 @@ export function describeBashRisk(
 }
 
 function readablePath(absolute: string, home: string): string {
-  return home && absolute.startsWith(home) ? absolute.replace(home, "~") : absolute;
+  return home && (absolute === home || absolute.startsWith(`${home}/`)) ? absolute.replace(home, "~") : absolute;
 }
 
 /** zackify's command-text check: absolute OR `~`-form reference to a protected path.
@@ -697,8 +698,10 @@ function checkShellWords(
   try {
     commands = readShell(command, opts.home, cwd);
   } catch (err) {
-    if (err instanceof TooComplexError) return "bash command is too complex to check (nesting or brace expansion past the bound)";
-    throw err;
+    if (!(err instanceof TooComplexError)) throw err;
+    const lists = [opts.protectedPaths, opts.blockPatterns, opts.criticalDeletePaths];
+    if (lists.every((list) => list.length === 0)) return undefined; // nothing to check for
+    return `bash command is too complex to check (${err.message})`;
   }
 
   const realpath = wordRealpath();
@@ -754,9 +757,10 @@ function wordReason(
 }
 
 /** How a command uses a word: a path it may open; `text`, where a relative path
- * is not one it opens; `listed`, where it reads names only; or `remote`, where
- * what follows a `:` is on another machine. */
-type WordRole = "path" | "text" | "listed" | "remote";
+ * is not one it opens; `listed`, where it reads names only; `printed`, where
+ * it shows the word, so the same as `text` for a path and `listed` for a glob in
+ * one folder; or `remote`, where what follows a `:` is on another machine. */
+type WordRole = "path" | "text" | "listed" | "printed" | "remote";
 
 const PRINTS = new Set(["echo", "printf"]);
 const LISTS = new Set(["ls", "eza", "du", "stat"]);
@@ -791,11 +795,62 @@ const GIT_MESSAGES = new Set(["commit", "tag", "merge", "stash", "notes"]);
 const GH_MESSAGES = new Set(["pr", "issue", "release"]);
 const MESSAGE = /^--(?:message|title|body|subject|notes)$/;
 
+/** Options of other commands whose next word is a name to skip, and the flags
+ * without a value that may come right before them. After any other option, the
+ * skip option could itself be a value (`fd . -e -E .ssh`). */
+const SHORT_SKIPS = new Map([
+  ["fd", { skip: "-E", flags: /^(?:-[HIusiagLpl]+|--hidden|--no-ignore)$/ }],
+  ["tree", { skip: "-I", flags: /^-[adfiCDFghlprstu]+$/ }],
+  ["zip", { skip: "-x", flags: /^-[rqyj0-9]+$/ }],
+]);
+/** `fd` options that run a command, which has options of its own. */
+const FD_RUNS = /^-[^-]*[xX]|^--exec/;
+const COMPARES = /^(?:=|==|!=)$/;
+
+/** Indexes of the words that `fd -E`, `tree -I` and `zip -x` skip. */
+function skippedNames(words: ShellWord[], start: number, name: string): number[] {
+  const known = SHORT_SKIPS.get(name);
+  if (known === undefined) return [];
+  const args = [...words.keys()].slice(start + 1).filter((i) => words[i]!.redirect === undefined);
+  const skipped: number[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const text = words[args[k]!]!.text;
+    if (text === "--" || text.includes(DYNAMIC) || (name === "fd" && FD_RUNS.test(text))) break;
+    const before = k === 0 ? "" : words[args[k - 1]!]!.text;
+    if (text !== known.skip || (before.startsWith("-") && !known.flags.test(before))) continue;
+    // `zip -x` takes every name up to the next option or `@`.
+    do {
+      if (/^[-@]/.test(words[args[k + 1] ?? -1]?.text ?? "-")) break;
+      skipped.push(args[++k]!);
+    } while (name === "zip");
+  }
+  return skipped;
+}
+
+/** Index of the command word, past the prefixes that run the rest unchanged:
+ * `rtk`, `rtk proxy` and `mise exec --`. -1 when there is none. */
+function programIndex(words: ShellWord[]): number {
+  let at = commandIndex(words);
+  const word = (i: number): string | undefined => (words[i]?.redirect === undefined ? words[i]?.text : undefined);
+  for (;;) {
+    let next = at;
+    if (word(at) === "rtk") next = /^(?:proxy|bypass)$/.test(word(at + 1) ?? "") ? at + 2 : at + 1;
+    else if (word(at) === "mise" && /^(?:exec|x)$/.test(word(at + 1) ?? "")) {
+      next = at + 2;
+      while (/^[^-].*@/.test(word(next) ?? "")) next++; // `node@22`
+      next = word(next) === "--" ? next + 1 : at;
+    }
+    if (next === at || word(next) === undefined || word(next)!.startsWith("-")) return at;
+    at = next;
+  }
+}
+
 /** The role of each word of a command. A floor block cannot be overridden, so
  * words that only name a path (`--exclude=.ssh`, `grep .profile f`) must not
  * count. A word is `text` only where the command is known not to open it. */
 function wordRoles(words: ShellWord[]): (i: number) => WordRole {
-  const at = commandIndex(words);
+  const first = commandIndex(words);
+  const at = programIndex(words);
   const command = at < 0 ? "" : commandName(words[at]!.text);
   const sub = command === "git" || command === "gh" ? subcommandIndex(words, at) : -1;
   const subcommand = words[sub]?.text ?? "";
@@ -812,7 +867,7 @@ function wordRoles(words: ShellWord[]): (i: number) => WordRole {
     ((git || gh) && MESSAGE.test(option)) ||
     (git && /^-[A-Za-z]*m$/.test(option)) ||
     (gh && /^-[bt]$/.test(option));
-  const texts = new Set([filterOperand(words, start, name)]);
+  const texts = new Set([filterOperand(words, start, name), ...skippedNames(words, start, name)]);
   for (let i = start + 1; i < words.length; i++) {
     const { text } = words[i]!;
     if (text === "--") break; // only operands follow
@@ -824,8 +879,13 @@ function wordRoles(words: ShellWord[]): (i: number) => WordRole {
   return (i) => {
     const { text, redirect } = words[i]!;
     if (redirect !== undefined) return redirect === "<<<" ? "text" : "path";
-    if (i === at) return text.includes("/") ? "path" : "text";
-    if (texts.has(i) || PRINTS.has(name)) return "text";
+    if (i >= first && i < at && text.includes("@")) return "path"; // `mise exec node@22 --`
+    if (i >= first && i <= at) return text.includes("/") ? "path" : "text";
+    if (texts.has(i)) return "text";
+    if (PRINTS.has(name)) return "printed";
+    // A side of a comparison is a string, or a pattern in `[[`.
+    const compares = name === "[[" || name === "[" || name === "test";
+    if (compares && [words[i - 1], words[i + 1]].some((w) => w !== undefined && COMPARES.test(w.text))) return "text";
     if (name === "ssh" && !text.startsWith("-") && !/^-[A-Za-z]*[iFESo]$/.test(words[i - 1]?.text ?? "")) return "text";
     return LISTS.has(name) ? "listed" : COPIES.has(name) ? "remote" : "path";
   };
@@ -863,7 +923,7 @@ function filterOperand(words: ShellWord[], at: number, name: string): number {
  * expands could hold `-r`. `-f` is not required, since without a terminal
  * `rm -r` does not prompt. Found behind any wrapper (`sudo`, `env`, `xargs`). */
 function recursiveRmTargets(cmd: SimpleCommand): string[] {
-  const first = cmd.words[commandIndex(cmd.words)];
+  const first = cmd.words[programIndex(cmd.words)];
   const at = cmd.words.findIndex((w) => w.redirect === undefined && commandName(w.text) === "rm");
   if (at < 0 || first === undefined) return [];
   const name = commandName(first.text);
@@ -962,6 +1022,14 @@ function usesMacAlias(abs: string, realpath: Realpath): boolean {
   return below !== undefined && ALIAS_NAMES.some((name) => globSegmentMatches(top!.toLowerCase(), name) || globSegmentMatches(top!, name));
 }
 
+/** Is glob path `abs` (masked) a glob in one folder that is not protected itself? */
+function showsNamesOnly(abs: string, entries: FloorEntry[], realpath: Realpath): boolean {
+  const dir = dirname(abs);
+  if (hasGlob(dir)) return false;
+  const plain = unmask(dir);
+  return findEntry([plain, realpath.of(plain)], entries, (form, p) => p === form || p.startsWith(form + "/")) === undefined;
+}
+
 /** The protected path `word` names or lies beneath, trying the whole word and
  * the parts a program may read as a path (`--file=P`, `-iP`, `@P`, `P:/mnt`). */
 function protectedWord(
@@ -976,15 +1044,16 @@ function protectedWord(
   if (literal) return literal.path;
   // A web address is not split: what follows its `=` or `:` is not a local path.
   const separator = /^https?:\/\//i.test(word) ? /(?!)/ : role === "remote" ? /[=,;@<]|:.*/s : /[=:,;@<]/;
+  const isText = role === "text" || role === "printed";
   const parts = new Set(word.split(separator));
   if (/^-[A-Za-z].*[./]/.test(word)) parts.add(word.slice(2));
   if (!word.startsWith("-")) parts.add(word);
   for (const part of parts) {
-    if (part.startsWith("-") || (role === "text" && !part.startsWith("/"))) continue;
+    if (part.startsWith("-") || (isText && !part.startsWith("/"))) continue;
     for (const abs of candidates(part, cwd, realpath)) {
-      if (role !== "text" && usesMacAlias(abs, realpath)) return ALIAS;
+      if (!isText && usesMacAlias(abs, realpath)) return ALIAS;
       if (hasGlob(abs)) {
-        if (role === "listed") continue;
+        if (role === "listed" || (role === "printed" && showsNamesOnly(abs, entries, realpath))) continue;
         const hit = entries.find((e) => globHits(abs, e, "beneath"));
         if (hit) return hit.path;
         continue;

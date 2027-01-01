@@ -260,9 +260,9 @@ The raw-text check matches a protected path or block pattern anywhere in the com
 - subshells, `$(…)`, backticks, `<(…)`, and code passed to `bash -c` (or another shell), `eval`, `su -c`, `trap`, `watch`, or a shell's heredoc or here-string;
 - paths inside an argument: `--file=P`, `-iP`, `@P`, `-v P:/mnt`.
 
-For `rm`, any recursive spelling of a critical path blocks, in any flag order and behind any wrapper: `rm -r` without `-f` too, since it does not prompt when there is no terminal. `git rm`, `echo rm …` and searches for the word `rm` do not count here, but the raw-text check still blocks `rm -rf /etc` written anywhere. Emptying a critical directory (`/etc/*`, `~/*`) blocks as well, except `/tmp/*`, and so does deleting a parent of one (`~/..`). A command that nests more than about 30 levels deep, brace-expands past 256 KB of text, leaves more than 32 different heredocs unclosed, could be in more than 64 folders (seven or more `cd a || true` in a row), or makes the reader re-read it many times (nested unterminated quotes) is blocked as too complex to check.
+For `rm`, any recursive spelling of a critical path blocks, in any flag order and behind any wrapper: `rm -r` without `-f` too, since it does not prompt when there is no terminal. `git rm`, `echo rm …` and searches for the word `rm` do not count here, but the raw-text check still blocks `rm -rf /etc` written anywhere. Emptying a critical directory (`/etc/*`, `~/*`) blocks as well, except `/tmp/*`, and so does deleting a parent of one (`~/..`). A command that nests more than about 30 levels deep, brace-expands past 256 KB of text, leaves more than 32 different heredocs unclosed, makes the reader re-read it many times (nested unterminated quotes), or has too many words to check in every folder it could be in, is blocked as too complex to check; the message names the cause. Each `cd a || true`, or `cd a && npm test && cd ..` on its own line, doubles the possible folders, so about 14 such lines in one command reach the last limit (fewer with long arguments). With no protected path, block pattern or critical path configured, nothing is too complex.
 
-A relative path counts only where the command would open it. The pattern of `grep`, `rg`, `sed`, `awk`, `jq` and `git grep` (not `yq`, which opens its first argument when that is a file), `--exclude` and `find -name` values, `git` and `gh` messages, `echo` text and remote paths (`scp k host:.ssh/x`) pass. Other text that is exactly a protected name (`fd .ssh`, `sudo grep .ssh f`) still blocks when the cwd is home. `ls`, `du` and `stat` may sweep up a protected path with a glob (`ls -d ~/.*`), but not name one. If a protected file is a symlink, such as `~/.zshrc` linking to `~/dotfiles/zshrc`, the file it links to is protected too, as it already is for Read and Edit: `git add zshrc` in `~/dotfiles` blocks.
+A relative path counts only where the command would open it. The pattern of `grep`, `rg`, `sed`, `awk`, `jq` and `git grep` (not `yq`, which opens its first argument when that is a file), `--exclude`, `fd -E`, `tree -I`, `zip -x` and `find -name` values, `git` and `gh` messages, the sides of `=`, `==` and `!=` in `[ … ]` and `[[ … ]]`, `echo` text and remote paths (`scp k host:.ssh/x`) pass, also behind `rtk`, `rtk proxy` and `mise exec --`. Other text that is exactly a protected name (`fd .ssh`, `sudo grep .ssh f`) still blocks when the cwd is home. `ls`, `du` and `stat` may sweep up a protected path with a glob (`ls -d ~/.*`), but not name one; `echo` and `printf` may too, for a glob in one folder (`echo ~/.*`). If a protected file is a symlink, such as `~/.zshrc` linking to `~/dotfiles/zshrc`, the file it links to is protected too, as it already is for Read and Edit: `git add zshrc` in `~/dotfiles` blocks.
 
 Still **not** covered, because it needs shell evaluation or knowledge of another program:
 
@@ -275,7 +275,10 @@ Still **not** covered, because it needs shell evaluation or knowledge of another
 - programs that change folder themselves: `tar -C ~ -c .ssh`, `git -C ~ …`, `env -C ~ …`;
 - recursive reads of a parent directory (`grep -r x ~`, `cp -r ~ /x`);
 - a glob that matches a symlink (`cat k*/id_rsa` where `keys` links to `~/.ssh`, or `rm -rf */` where `build` links to `..`): only the folders before the first glob are resolved;
+- a few rare forms tracked in [#43](https://github.com/javapacr/pi-permissions/issues/43), such as a `cd` inside `<(…)` inside `[[ … ]]`;
 - block patterns written another way: `dd of=/dev/sda if=x`, `tee /dev/sda`, a renamed fork bomb.
+
+This second check is for the `bash` tool only. Commands of the `powershell` tool get the raw-text check, as before, because PowerShell has other quoting and other commands.
 
 `tests/fix-18-bash-floor.test.ts` has cases for both lists. On macOS, bash words under the automounter roots (`/home`, `/net`, `/Network`) are compared as text, without following symlinks, because each lookup there is slow.
 
@@ -330,5 +333,10 @@ pi-claude-sandbox stamps the user's original bash command under
 `Symbol.for("pi-claude-sandbox.original-command")` on the tool input BEFORE overwriting
 `input.command` with the sandbox wrap; the canonicalizer prefers that stamp so rules and
 the always-on safety floor judge the user's command regardless of tool_call listener
-timing (the two listeners race). RTK and pi-mise also rewrite commands and are
-stamp-unaware — benign today: neither introduces protected-path text.
+timing (the two listeners race). RTK and pi-mise also rewrite commands and do not set the
+stamp, so the floor may see their text. Neither adds protected-path text, and the bash
+checks read past a leading `rtk`, `rtk proxy` or `mise exec --`, so `rtk grep .env src`
+passes as `grep .env src` does. One difference remains: pi-mise puts
+`eval "$(mise activate bash …)" … || true && ` before the command, and the floor does not
+know that `true` cannot fail. A first line `cd ~/app` then counts as a `cd` that may not
+have run, so `cd ~/app` and `rm -rf *` on the next line, started in home, block (#43).

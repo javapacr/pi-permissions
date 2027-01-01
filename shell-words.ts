@@ -16,7 +16,10 @@ export const DYNAMIC = "\uFDDF";
 /** Stands for `$PWD` and `~+`. See {@link inFolder}. */
 const HERE = "\uFDDE";
 
+/** Its message says which bound was passed, for the block reason. */
 export class TooComplexError extends Error {}
+
+const tooDeep = () => new TooComplexError("nested too deeply");
 
 export type ShellWord = {
   /** Quotes removed, `~` and braces expanded; quoted special characters are
@@ -42,8 +45,11 @@ const MAX_COMPOUNDS = 200;
 /** Distinct heredoc delimiters that may be missing (each costs a full scan). */
 const MAX_OPEN_HEREDOCS = 32;
 const PATH_MAX = 4096;
-/** Folders one command may have to be checked against. */
-const MAX_CWDS = 64;
+/** Checks allowed for folders beyond a command's first one: each is one part of a
+ * word in one folder, and takes up to about ten microseconds. */
+const MAX_FOLDER_CHECKS = 100_000;
+/** What a glob costs, in checks. */
+const GLOB_CHECKS = 6;
 /** File names are at most 255 bytes. */
 const MAX_GLOB_SEGMENT = 256;
 /** Reader steps allowed per input character. One pass needs at most one; nested
@@ -87,7 +93,11 @@ export function commandIndex(words: ShellWord[]): number {
  * subshells, `bash -c`/`eval` strings and heredocs fed to a shell. */
 export function readShell(command: string, home: string, cwd: string | undefined): SimpleCommand[] {
   const out: SimpleCommand[] = [];
-  new Reader(command, home, out, { braceChars: MAX_BRACE_CHARS, steps: 10_000 + STEPS_PER_CHAR * command.length }, 0).list(
+  new Reader(command, home, out, {
+    braceChars: MAX_BRACE_CHARS,
+    steps: 10_000 + STEPS_PER_CHAR * command.length,
+    folderChecks: MAX_FOLDER_CHECKS,
+  }, 0).list(
     [cwd === undefined ? undefined : mask(cwd)],
   );
   return out;
@@ -106,12 +116,6 @@ type Flow = {
 
 const stay = (cwds: Cwds): Flow => ({ ok: cwds, fail: cwds, next: cwds });
 
-function union(...sets: Cwds[]): Cwds {
-  const all = [...new Set(sets.flat())];
-  if (all.length > MAX_CWDS) throw new TooComplexError();
-  return all;
-}
-
 /** What ends a list: an unquoted `)`, or one of these words in command position
  * (`;;` also stands for `;&` and `;;&`). */
 type End = { close?: boolean; stops?: readonly string[] };
@@ -120,7 +124,7 @@ type End = { close?: boolean; stops?: readonly string[] };
 type Dirs = { cwds: Cwds; below: Dirs } | undefined;
 
 /** What is left of the work one command may cost, shared by nested readers. */
-type Budget = { braceChars: number; steps: number };
+type Budget = { braceChars: number; steps: number; folderChecks: number };
 
 type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds };
 
@@ -141,11 +145,14 @@ class Reader {
   private pending: Heredoc[] = [];
   private lineHasShell = false;
   private dirs: Dirs;
-  /** Where `break`, `continue` and `return` left the loop or function being read,
-   * and where `break 2` left the ones around it. */
+  /** Where `break` and `continue` left the loop being read, where `break 2` left
+   * the ones around it, and where `return` left the function. */
   private breaks: Cwds = [];
   private farBreaks: Cwds = [];
+  private returns: Cwds = [];
+  /** Open loops in this subshell or function: in bash 5, `break` does nothing outside one. */
   private loops = 0;
+  private functions = 0;
   /** How many commands so far run shell code. */
   private shells = 0;
   private compounds = 0;
@@ -163,12 +170,12 @@ class Reader {
     this.out = out;
     this.budget = budget;
     this.depth = depth;
-    if (depth > MAX_DEPTH) throw new TooComplexError();
+    if (depth > MAX_DEPTH) throw tooDeep();
   }
 
   /** Read commands up to `end` or the end of the text. */
   list(start: Cwds, end: End = {}): Flow & { stop?: string } {
-    if (++this.depth > MAX_DEPTH) throw new TooComplexError();
+    if (++this.depth > MAX_DEPTH) throw tooDeep();
     const saved = { word: this.word, open: this.open };
     this.word = "";
     this.open = false;
@@ -238,12 +245,12 @@ class Reader {
         op === "&&"
           ? {
               ok: right.ok,
-              fail: union(left.fail, right.fail),
+              fail: this.union(left.fail, right.fail),
               // `mkdir x && exit`: what follows runs only when mkdir failed.
-              next: !left.assumed ? union(left.next, right.next) : right.next.length > 0 ? right.next : left.fail,
+              next: !left.assumed ? this.union(left.next, right.next) : right.next.length > 0 ? right.next : left.fail,
               assumed: left.assumed && right.assumed,
             }
-          : { ok: union(left.ok, right.ok), fail: right.fail, next: union(left.ok, right.next) };
+          : { ok: this.union(left.ok, right.ok), fail: right.fail, next: this.union(left.ok, right.next) };
     }
   }
 
@@ -264,7 +271,7 @@ class Reader {
       this.i += this.s[this.i + 1] === "&" ? 2 : 1;
       this.lines();
       this.dirs = dirs;
-      this.command(cwds);
+      this.outsideLoops(() => this.command(cwds));
       this.blanks();
       this.dirs = dirs;
       flow = stay(cwds);
@@ -273,7 +280,7 @@ class Reader {
   }
 
   private command(cwds: Cwds): Flow {
-    if (++this.compounds > MAX_COMPOUNDS) throw new TooComplexError();
+    if (++this.compounds > MAX_COMPOUNDS) throw tooDeep();
     const shells = this.shells;
     this.blanks();
     const compound = this.compound(cwds);
@@ -283,7 +290,7 @@ class Reader {
     // What may follow a compound command: redirects, for every command in it.
     this.blanks();
     if (/^(?:\d*[<>]|&>)/.test(this.s.slice(this.i, this.i + 9))) {
-      this.simple(union(cwds, compound.next, compound.inside ?? []));
+      this.simple(this.union(cwds, compound.next, compound.inside ?? []));
       if (this.shells > shells) this.lineHasShell = true;
     }
     return compound;
@@ -308,14 +315,14 @@ class Reader {
         }
         // In macOS's bash 3.2, `if time cd x` leaves the shell where it was.
         const timed = this.command(cwds);
-        return { ok: union(timed.ok, cwds), fail: union(timed.fail, cwds), next: union(timed.next, cwds) };
+        return { ok: this.union(timed.ok, cwds), fail: this.union(timed.fail, cwds), next: this.union(timed.next, cwds) };
       }
       case "[[":
         return this.test(cwds);
       case "{": {
         this.i++;
         const body = this.list(cwds, { stops: ["}"] });
-        return { ok: body.next, fail: union(body.fail, body.next), next: body.next };
+        return { ok: body.next, fail: this.union(body.fail, body.next), next: body.next };
       }
       case "if":
         this.i += word.length;
@@ -324,11 +331,11 @@ class Reader {
       case "until": {
         this.i += word.length;
         return stay(
-          this.leaving(true, () => {
+          this.leaving(() => {
             const test = this.list(cwds, { stops: ["do", "done"] });
             const [enter, leave] = word === "while" ? [test.ok, test.fail] : [test.fail, test.ok];
-            if (test.stop !== "do") return union(leave, cwds);
-            return union(leave, this.list(enter.length > 0 ? enter : cwds, { stops: ["done"] }).next);
+            if (test.stop !== "do") return this.union(leave, cwds);
+            return this.union(leave, this.list(enter.length > 0 ? enter : cwds, { stops: ["done"] }).next);
           }),
         );
       }
@@ -347,11 +354,11 @@ class Reader {
         this.separators();
         if (this.peekWord() === "do") {
           this.i += 2;
-          return stay(union(cwds, this.loopBody(cwds, "done")));
+          return stay(this.union(cwds, this.loopBody(cwds, "done")));
         }
         if (this.peekWord() !== "{") return stay(cwds);
         this.i++;
-        return stay(union(cwds, this.loopBody(cwds, "}")));
+        return stay(this.union(cwds, this.loopBody(cwds, "}")));
       case "coproc":
         this.i += word.length;
         this.blanks();
@@ -407,27 +414,37 @@ class Reader {
   }
 
   private loopBody(cwds: Cwds, stop: string): Cwds {
-    return this.leaving(true, () => this.list(cwds, { stops: [stop] }).next);
+    return this.leaving(() => this.list(cwds, { stops: [stop] }).next);
   }
 
-  /** Read a loop or function; returns where the shell may be after it, with the
-   * places it was left early. */
-  private leaving(loop: boolean, read: () => Cwds): Cwds {
+  /** Read a loop; returns where the shell may be after it, with the places it was
+   * left early. */
+  private leaving(read: () => Cwds): Cwds {
     const outer = this.breaks;
     this.breaks = [];
-    if (loop) this.loops++;
-    const ends = union(read(), this.breaks);
-    if (loop) this.loops--;
-    this.breaks = union(outer, this.farBreaks);
+    this.loops++;
+    const ends = this.union(read(), this.breaks);
+    this.loops--;
+    this.breaks = this.union(outer, this.farBreaks);
     if (this.loops === 0) this.farBreaks = [];
     return ends;
+  }
+
+  /** Read what bash 5 runs as if no loop were open. */
+  private outsideLoops<T>(read: () => T): T {
+    const outer = { loops: this.loops, farBreaks: this.farBreaks };
+    this.loops = 0;
+    const result = read();
+    this.loops = outer.loops;
+    this.farBreaks = outer.farBreaks;
+    return result;
   }
 
   /** Read up to the closing `)`; returns where the subshell ended. */
   private subshell(cwds: Cwds, arithmetic: boolean): Cwds {
     const outer = { dirs: this.dirs, arithmetic: this.arithmetic };
     this.arithmetic = arithmetic;
-    const { next } = this.list(cwds, { close: true });
+    const { next } = this.outsideLoops(() => this.list(cwds, { close: true }));
     this.dirs = outer.dirs;
     this.arithmetic = outer.arithmetic;
     return next;
@@ -435,11 +452,11 @@ class Reader {
 
   /** After `if` or `elif`, up to `fi`. */
   private ifBranches(cwds: Cwds): Flow {
-    if (++this.compounds > MAX_COMPOUNDS) throw new TooComplexError();
+    if (++this.compounds > MAX_COMPOUNDS) throw tooDeep();
     const test = this.list(cwds, { stops: ["then", "fi"] });
     if (test.stop !== "then") {
       this.compounds--;
-      return stay(union(cwds, test.next));
+      return stay(this.union(cwds, test.next));
     }
     const yes = this.list(test.ok.length > 0 ? test.ok : cwds, { stops: ["elif", "else", "fi"] });
     const otherwise = test.fail.length > 0 ? test.fail : cwds;
@@ -447,7 +464,7 @@ class Reader {
     if (yes.stop === "elif") no = this.ifBranches(otherwise).next;
     else if (yes.stop === "else") no = this.list(otherwise, { stops: ["fi"] }).next;
     this.compounds--;
-    return stay(union(test.ok.length > 0 ? yes.next : [], no));
+    return stay(this.union(test.ok.length > 0 ? yes.next : [], no));
   }
 
   /** `case word in pattern) … ;; esac` */
@@ -482,17 +499,24 @@ class Reader {
       this.open = false;
       this.i++;
       const arm = this.list(from, { stops: [";;", "esac"] });
-      after = union(after, arm.next);
+      after = this.union(after, arm.next);
       if (arm.stop === undefined || arm.stop === "esac") break;
-      if (arm.stop !== ";;") from = union(from, arm.next); // `;&` and `;;&` go on into a later arm
+      if (arm.stop !== ";;") from = this.union(from, arm.next); // `;&` and `;;&` go on into a later arm
     }
-    return stay(matchesAll ? after : union(cwds, after));
+    return stay(matchesAll ? after : this.union(cwds, after));
   }
 
   /** A function may be called later, so a `cd` in it may or may not have run. */
   private functionBody(cwds: Cwds): Flow {
     this.lines();
-    return stay(union(cwds, this.leaving(false, () => this.command(cwds).next)));
+    const outer = this.returns;
+    this.returns = [];
+    this.functions++;
+    const ends = this.outsideLoops(() => this.command(cwds).next);
+    this.functions--;
+    const after = this.union(cwds, ends, this.returns);
+    this.returns = outer;
+    return stay(after);
   }
 
   /** A simple command: its words up to an unquoted separator. The header of a
@@ -573,8 +597,30 @@ class Reader {
 
   private emit(words: ShellWord[], cwds: Cwds): void {
     this.out.push({ words, cwds });
-    this.budget.steps -= 8 * words.length * (cwds.length - 1);
+    let parts = 0;
+    let folders = 0; // times `$PWD` is filled in
+    for (const { text } of words) {
+      parts += 1 + (text.length >> 6);
+      for (const c of text) {
+        if (c === HERE) folders++;
+        else if ("*?[".includes(c)) parts += GLOB_CHECKS;
+        else if ("=:,;@<".includes(c)) parts++;
+      }
+    }
+    this.checkFolders(parts * (cwds.length - 1));
+    if (folders > 0) for (const cwd of cwds) this.checkFolders((folders * (cwd?.length ?? 0)) >> 6);
     this.step();
+  }
+
+  private checkFolders(count: number): void {
+    this.budget.folderChecks -= count;
+    if (this.budget.folderChecks < 0) throw new TooComplexError("its words would have to be checked in too many folders");
+  }
+
+  private union(...sets: Cwds[]): Cwds {
+    const all = sets.flat();
+    this.checkFolders(all.length >> 4);
+    return [...new Set(all)];
   }
 
   /** The items of `name=(…)`, past the closing `)`. */
@@ -596,10 +642,14 @@ class Reader {
       return { ok: after, fail: cwds, next: after, assumed: true };
     }
     if (first === "exit") return stay([]);
-    if (first === "return") this.breaks = union(this.breaks, cwds); // outside a function it does nothing
+    if (first === "return" && this.functions > 0) {
+      this.returns = this.union(this.returns, cwds);
+      // It does not run when its redirect fails.
+      return stay(words.some((w) => w.redirect !== undefined) ? cwds : []);
+    }
     if ((first === "break" || first === "continue") && this.loops > 0) {
-      this.breaks = union(this.breaks, cwds);
-      if (words.length > commandIndex(words) + 1) this.farBreaks = union(this.farBreaks, cwds);
+      this.breaks = this.union(this.breaks, cwds);
+      if (words.length > commandIndex(words) + 1) this.farBreaks = this.union(this.farBreaks, cwds);
       return stay([]);
     }
     if (first === "mkdir" || (first === "git" && words[commandIndex(words) + 1]?.text === "clone")) return { ...stay(cwds), assumed: true };
@@ -673,7 +723,7 @@ class Reader {
   }
 
   private step(): void {
-    if (--this.budget.steps < 0) throw new TooComplexError();
+    if (--this.budget.steps < 0) throw new TooComplexError("too much nested text to read again");
   }
 
   private append(text: string): void {
@@ -754,7 +804,7 @@ class Reader {
       this.i += 2;
       this.append(DYNAMIC);
     } else if (next === "{") {
-      if (++this.depth > MAX_DEPTH) throw new TooComplexError();
+      if (++this.depth > MAX_DEPTH) throw tooDeep();
       // `${HOME}`, `${HOME:-x}`, `${HOME:?}` and `${HOME%/}` are all $HOME.
       const known = /^\{(HOME|USER|PWD)(?=\}|:?[-=?]|%%?\/\})/.exec(s.slice(this.i + 1, this.i + 10));
       this.i += 2 + (known?.[1]!.length ?? 0);
@@ -848,8 +898,9 @@ class Reader {
    * the folder it is in now, not one the code moves to. */
   private nestedCode(text: string, cwds: Cwds, sameShell = false): Flow {
     if (!text.includes(HERE)) return this.nested(unmask(text), cwds, sameShell);
+    this.checkFolders(text.length * (cwds.length - 1));
     const flows = cwds.map((cwd) => this.nested(unmask(inFolder(text, cwd)), [cwd], sameShell));
-    return { ok: union(...flows.map((f) => f.ok)), fail: union(...flows.map((f) => f.fail)), next: union(...flows.map((f) => f.next)) };
+    return { ok: this.union(...flows.map((f) => f.ok)), fail: this.union(...flows.map((f) => f.fail)), next: this.union(...flows.map((f) => f.next)) };
   }
 
   /** Read the shell code passed to `bash -c`, `eval` and the like. Returns the
@@ -864,6 +915,7 @@ class Reader {
     this.shells++;
     if (commandName(words[at]!.text) === "eval") {
       const args = words.slice(at + 1).filter((w) => w.redirect === undefined);
+      if (args[0]?.text === "--") args.shift();
       return args.length > 0 ? this.nestedCode(args.map((w) => w.text).join(" "), cwds, true) : stay(cwds);
     }
     for (const { text, redirect } of words) {
@@ -902,7 +954,7 @@ class Reader {
     }
     // No closing delimiter: keep reading the rest as commands (fail-closed).
     this.unclosed.add(key);
-    if (this.unclosed.size > MAX_OPEN_HEREDOCS) throw new TooComplexError();
+    if (this.unclosed.size > MAX_OPEN_HEREDOCS) throw new TooComplexError("too many unclosed heredocs");
   }
 
   private readHeredoc(body: string, quoted: boolean, isCode: boolean, cwds: Cwds): void {
@@ -953,7 +1005,7 @@ class Reader {
       for (let k = group.cuts.length - 2; k >= 0; k--) {
         const expanded = head + text.slice(group.cuts[k]! + 1, group.cuts[k + 1]) + tail;
         this.budget.braceChars -= expanded.length;
-        if (this.budget.braceChars < 0) throw new TooComplexError();
+        if (this.budget.braceChars < 0) throw new TooComplexError("brace expansion too large");
         pending.push(expanded);
       }
     }
