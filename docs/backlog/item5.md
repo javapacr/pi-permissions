@@ -4,7 +4,7 @@
 
 ## Problem
 
-The mode entry in the status bar is plain text; the current mode should be readable at a glance (esp. 🛡 vs bypass).
+The mode entry in the status bar is plain text; the current mode should be readable at a glance (esp. bypass vs the others).
 
 ## Design / plan
 
@@ -14,7 +14,6 @@ Palette (proposal):
 |---|---|---|
 | Default | `⏵` | green (32) |
 | Accept Edits | `⏵⏵` | cyan (36) |
-| Production Support | `🛡` | magenta (35) |
 | Bypass Permissions | `⏭` | red (31) — danger |
 | Permissions Off (item1) | `⊘` | dim/gray (90) |
 
@@ -25,7 +24,7 @@ Open question (resolve FIRST): `ctx.ui.setStatus(key, text)` feeds the built-in 
 
 ## Acceptance criteria
 
-- [ ] All four modes + off state render in their color in a live pane; no layout drift.
+- [ ] All three modes + off state render in their color in a live pane; no layout drift.
 - [ ] `NO_COLOR`/non-TTY contexts degrade to plain text (guard: only colorize when the UI is interactive).
 - [ ] Existing tests assert on the plain (uncolored) strings via a `statusText()` helper so tests don't embed escapes.
 

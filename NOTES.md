@@ -186,7 +186,7 @@ Date: 2026-08-28 (system clock; the research/backlog docs carry a misdated
 
 - Build modes on `loadRules()` (loader.ts): `keys.defaultMode` is wired and
   merged (local > project > user); `keys.protectedPaths` /
-  `productionSupport` / `children` / `persistTarget` (the latter since
+  `children` / `persistTarget` (the latter since
   removed 2026-08-30 — D5 revision, see judgment calls) are parsed, typed
   and waiting. Delete `loadZackifyCompatConfig` + its index.ts call site and
   rewire the factory onto the scoped config loader.
@@ -214,10 +214,9 @@ Decisions addendum: `~/.pi/tmp/fs23-decisions.md`
 
 ## What was built
 
-- `modes.ts` — rewritten to the 4-mode set (D1/D2/D4): `default`,
-  `acceptEdits`, `production-support` (🛡), `bypassPermissions`;
-  `SHIFT_TAB_ORDER`; `PRODUCTION_SUPPORT_MESSAGE` / `…ENDED_MESSAGE`
-  (investigation framing per D2); `normalizeMode`/`isValidMode`/`getModeMeta`.
+- `modes.ts` — rewritten to the mode set (D1/D4): `default`,
+  `acceptEdits`, `bypassPermissions`;
+  `SHIFT_TAB_ORDER`; `normalizeMode`/`isValidMode`/`getModeMeta`.
   Deleted: plan mode, custom modes + `CustomModePolicy`, custom-mode
   enforcement helpers (network/write-roots/pattern machinery),
   `normalizeShiftTabOptions`, `buildModeDefinitions`. Kept exports
@@ -240,8 +239,6 @@ Decisions addendum: `~/.pi/tmp/fs23-decisions.md`
   `.pi/permissions.json` (scope "project", D5 revised 2026-08-30) or
   `<agentDir>/permissions.json` (scope "global", via the loader's own
   `getPiAgentDir()`); exact-string dedupe; sibling keys preserved.
-- `evaluator.ts` — additive `EvaluateOptions.ignoreAllow` (production-support
-  never consults allow rules).
 - `loader.ts` — `loadZackifyCompatConfig` + `PermissionsConfig` /
   `PiSettingsConfig` / `ZackifyCompatPaths` / `readJson` deleted; nothing
   legacy remains.
@@ -249,14 +246,12 @@ Decisions addendum: `~/.pi/tmp/fs23-decisions.md`
   safety floor → deny → ask → mode baseline → allow (matrix pinned in
   `tests/modes-matrix.test.ts`). `session_start` (re)loads rules via
   `loadRules({cwd})`, builds the registry once via
-  `buildDefaultMcpRegistry(ctx.cwd)`, builds the floor, reads
-  `productionSupport.readOnlyBash`, resolves mode
+  `buildDefaultMcpRegistry(ctx.cwd)`, builds the floor, resolves mode
   (flags > `defaultMode` > D4 bypass), status bar. Lazy reload guard in
   `tool_call` for pre-session calls. Child baseline (`PI_SUBAGENT_CHILD=1`):
   no status/shortcut/command registrations, flags+defaultMode ignored,
   deny→block / ask→fail-closed with surface-to-parent reason / rest
-  auto-allowed. `before_agent_start` one-shot PS injection (entry +
-  session-start-in-mode) + ended message. `/permissions` + Shift+Tab kept
+  auto-allowed. `/permissions` + Shift+Tab kept
   (non-child).
 - Tests: `tests/harness.ts` (hermetic factory harness — redirects HOME +
   `PI_CODING_AGENT_DIR`, **explicitly deletes `PI_SUBAGENT_CHILD`**: this
@@ -272,7 +267,6 @@ Decisions addendum: `~/.pi/tmp/fs23-decisions.md`
 | bypass            | block | PROMPT | pass (moot)   | pass               |
 | default           | block | prompt | pass          | prompt             |
 | acceptEdits       | block | prompt | pass          | Edit/Write pass; else prompt |
-| production-support| block | prompt | NOT consulted | prompt (readOnlyBash + free set exempt) |
 
 Free set (all non-bypass baselines): Read-class + `todo` +
 `ask_user_question` (decisions §B — prompting to approve a dialog is absurd
@@ -378,8 +372,7 @@ Date: 2026-08-28 (system clock) · Charge: `~/.pi/tmp/fs4-charge.md`
     namespaces preserved, our namespace always overwritten (the model
     cannot pre-grant itself a mode), never throws.
 - `index.ts` — child baseline now mode-aware (was flat rules-on-bypass):
-  `canonicalize → safety floor → deny → ask(fail-close) → allow (unless
-  PS ignoreAllow) → child-mode baseline` where the inherited mode's
+  `canonicalize → safety floor → deny → ask(fail-close) → allow → child-mode baseline` where the inherited mode's
   baseline applies VERBATIM and every prompt-decision fail-closes.
   Children read the binding + `PI_SUBAGENT_CHILD_AGENT` once at factory
   execution (snapshot; never live-tracked), resolve the mode at
@@ -395,10 +388,10 @@ Date: 2026-08-28 (system clock) · Charge: `~/.pi/tmp/fs4-charge.md`
   itself be a child) + `writeAgentDef` helper (project `.pi/agents`).
 - Tests: 168 = 136 prior + 32 new (`tests/fs4-child.test.ts` 16,
   `tests/fs4-agent-gating.test.ts` 16). Coverage: decode edge cases,
-  precedence chain, agent-file matching, the 4-mode × {bash, write,
+  precedence chain, agent-file matching, the mode × {bash, write,
   edit, mcp} child matrix (zero dialogs asserted on every path, UI and
-  headless), ask-rule fail-close under all four modes, allow-consult vs
-  PS ignoreAllow, readOnlyBash, per-agent overrides beating inheritance
+  headless), ask-rule fail-close under every mode, allow-consult,
+  per-agent overrides beating inheritance
   (config, frontmatter, both, none), deny-blocks-spawn, bare-`Agent`
   whole-tool semantics, injection hygiene (foreign ns preserved,
   self-grant overwritten, non-agent inputs untouched, blocked spawns
@@ -412,11 +405,11 @@ Probe: `~/.pi/tmp/fs4-step0/` — drives pi-subagents' own
 `buildPiArgs()` (imported from the installed package under jiti, the
 same loader its async runner uses) with a perf-opted agent
 (`extensions: []` + `subagentOnlyExtensions: [<probe-ext dir>]` +
-`extensionBindings: {"pi-permissions/1": {"mode": "production-support"}}`),
+`extensionBindings: {"pi-permissions/1": {"mode": "<mode>"}}`),
 spawns the produced pi command with the production env pattern
 (`{...process.env, ...env}`), and the probe extension writes its env at
 factory execution. Result: child read
-`PI_SUBAGENT_EXTENSION_BINDINGS={"pi-permissions/1":{"mode":"production-support"}}`
+`PI_SUBAGENT_EXTENSION_BINDINGS={"pi-permissions/1":{"mode":"<mode>"}}`
 at load time; `PI_SUBAGENT_CHILD=1`, `PI_SUBAGENT_CHILD_AGENT=worker`,
 `PI_SUBAGENT_PARENT_SESSION` all present. The §3 recipe was proven in
 the same probe (the `-e <dir>` form loads).
@@ -443,19 +436,15 @@ traced input→buildPiArgs→env).
    override when the parent lacks this extension (e.g. live profile
    pre-FS6 spawning a worker from this monorepo — children still load
    pi-permissions via `subagentOnlyExtensions`).
-3. **No PS context injection in children.** D2's
-   `before_agent_start` investigation framing stays parent-only; the
-   fail-close reasons already carry the mode label + surface-to-parent
-   instruction. Avoids touching child message flow.
+3. (Removed with the investigation mode, #21.)
 4. **pi-claude-sandbox wrap NOT added to the monorepo overrides.**
    Charge said "optionally … do NOT block". The one-liner is documented
    below, but adding it unverified risks bricking daily worker/oracle
    spawns (extension-handler ORDER between two tool_call hooks —
    wrap-then-evaluate vs evaluate-then-wrap — is not verifiable from
    the builder pane). Orchestrator can add it after one live check.
-5. **Allow rules are consulted in non-PS children** (matrix verbatim:
-   default/acceptEdits children honor allow; PS children don't —
-   `ignoreAllow` mirrored). The FS2 floor behavior (allow moot in
+5. **Allow rules are consulted in children** (matrix verbatim:
+   default/acceptEdits children honor allow). The FS2 floor behavior (allow moot in
    bypass) is unchanged.
 6. **Bare `Agent` deny = whole-tool** (FS1 semantics pinned by test):
    denies every spawn; `Agent(name)` denies the named agent only.
@@ -557,7 +546,7 @@ Date: 2026-08-28 (system clock) · Charge: `~/.pi/tmp/fs5-charge.md`
   checks dirty FIRST (before canonicalize): reload rules + registry +
   config keys, **clear the session ask-cache**, re-sync watchers, refresh
   status. `modeOrigin` tracking (flag / config / hard-default / shortcut /
-  picker) surfaced in diagnostics. `/permissions` picker: 4 modes stay
+  picker) surfaced in diagnostics. `/permissions` picker: modes stay
   primary, `🩺 Diagnostics` trails; diagnostics = paged `ui.select`
   navigation (esc = back/out). Status bar: new `permissions-rules` slot
   written BEFORE the `permissions` slot (existing `statuses.at(-1)`
@@ -587,7 +576,7 @@ Date: 2026-08-28 (system clock) · Charge: `~/.pi/tmp/fs5-charge.md`
    node builtins). `setWidget` persists until cleared (no dismissal flow).
    Paged select is pure strings, esc-dismissible, works in TUI + RPC, and
    hermetically testable with the existing stub. Mode-picker stays primary
-   (4 modes first); Diagnostics is the trailing option — the FS2 picker test
+   (modes first); Diagnostics is the trailing option — the FS2 picker test
    (exact label strings) passes unchanged.
 3. **Directory watching + ancestor fallback rather than file watching.**
    File-level FSWatchers die on the rename of every atomic write and can't
@@ -660,8 +649,7 @@ nothing outside this repo.
   session (index/modes/ask/safety/loader/watch/diagnostics/child).
 - **probes/acceptance.md** — the consolidated FS6 battery (script of record; fs4-style):
   startup evidence (incl. the no-shortcut-warning pin), bypass+deny, ask-once-per-rule +
-  session cache, PS (injection + all-prompt + readOnlyBash + ignoreAllow via live
-  `Bash(echo *)`), MCP one-rule-both-surfaces (deny precedes execution → lazy mempalace
+  session cache, MCP one-rule-both-surfaces (deny precedes execution → lazy mempalace
   never connects), persistence format (`Edit(//abs)`), hot-reload add/remove + count
   ticks, diagnostics sections, child deny probe, optional headless spot-check. Setup/
   teardown scripted in **probes/acceptance.sh** (seed/teardown/status; refuses to clobber
@@ -799,7 +787,7 @@ rollout execution still user-deferred. Commits: `02b0853` (R2+R7+R8), `0d137f9`
 ## R3 (grandchild propagation) — index.ts
 - `allowAgentSpawn(input, target, cwd, inherited = mode)` — children call it
   with `childMode` at every child-branch ALLOW exit (allow-rule, bypass,
-  acceptEdits edit/write, free-target, PS readOnlyBash); deny/ask/fail-close
+  acceptEdits edit/write, free-target); deny/ask/fail-close
   exits never inject. Grandchildren now inherit through the chain with the
   same override resolution (agentModes/frontmatter beat the child's mode);
   model-written self-grants are overwritten child-side exactly like parent-side.
@@ -822,38 +810,15 @@ protected-path matching; command-substitution/`..`-in-text normalization (both
 pinned OPEN in tests/safety.test.ts); R5 config-self-modification protection =
 accepted follow-up (post-rollout design decision, parity-with-today noted)."
 
-## Intercom PS entry framing (2026-09-05) — index.ts
+## Investigation mode removed (#21)
 
-Finding (JSONL-verified 2026-09-04): production-support entry/exit framing never
-landed when the next turn arrived via pi-intercom. Root cause (pi 0.84.4):
-pi-core consumes `before_agent_start` custom messages ONLY in
-`AgentSession.prompt()` (dist/core/agent-session.js:914-930); intercom idle
-delivery enters via `sendCustomMessage(..., {triggerTurn:true})` →
-`_runAgentPrompt` (:1121), which never emits the event. TUI/print/RPC all
-converge on prompt() — only the intercom path bypasses.
+The fourth mode, its injected framing (and the `before_agent_start` / `turn_start`
+handlers that delivered it), its read-only bash safelist key and
+`EvaluateOptions.ignoreAllow` are gone; the mode set is `default`, `acceptEdits`,
+`bypassPermissions`. Earlier sections were edited to match, so test counts quoted
+in them predate the removal.
 
-Fix (d1aa10b): one-shot consumer `takePendingPsMessage()` (psInjectionPending /
-psEndedPending, mutually exclusive arms); `before_agent_start` delegates to it
-(prompt-path turns unchanged); new `turn_start` handler — turnIndex===0,
-child-guarded — delivers the pending framing via `pi.sendMessage` with NO
-options (active-run steer; consumed in-run; if the run is ending, continue()
-drains the queue). Double-injection structurally impossible: prompt() consumes
-the flag before turn_start fires; flags re-arm only on explicit mode change
-(applyMode) or session_start.
-
-Known ordering delta (inherent to steer, accepted): on intercom turns the
-framing lands after the run's first model response (steer drain), not before it
-— within the same run, before agent_end. On prompt()-path turns it lands before
-the first response, unchanged.
-
-Verification: 230/230 + typecheck; fresh-context oracle PASS ×8 (steer-vs-trigger
-branch pinned via `options === undefined` assertion + core-source reading); live
-probe (herdr pane, real personal stack, `--permission-mode production-support`):
-intercom-initiated turn JSONL shows `intercom_message` →
-`production-support-context` exactly once (pre-fix: absent). Probe ask-reply
-hung at the intercom tool's ask dialog — PS correctly gates MCP tool calls;
-unrelated to the fix.
-
-pi-core contract gap remains upstream (`sendCustomMessage{triggerTurn}` bypasses
-the emit); the workaround does not depend on it. Optional filing per
-plan-ps-injection-intercom.md step 4.
+Kept for later context injection: pi-core (0.84.4) consumes `before_agent_start`
+custom messages only in `AgentSession.prompt()`. pi-intercom idle delivery goes
+through `sendCustomMessage(..., {triggerTurn:true})` and never emits the event;
+`turn_start` (turnIndex 0) with `pi.sendMessage` reaches those turns.

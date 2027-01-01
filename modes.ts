@@ -1,9 +1,8 @@
 /**
- * Mode definitions (FS2, D1/D2/D4): the 4-mode set — plan mode deleted
+ * Mode definitions (FS2, D1/D4): the 3-mode set — plan mode deleted
  * (stays with pi-plan-tools/plannotator); custom modes deleted with the
  * zackify legacy config reader (no config surface carries them; D6 keys are
- * defaultMode/protectedPaths/productionSupport/children —
- * production-support's readOnlyBash covers the investigation use case).
+ * defaultMode/protectedPaths/children).
  *
  * Skeleton pieces (Shift+Tab cycling, mode labels/status) are ported from
  * @zackify/pi-claude-permissions v1.0.6 (MIT, © 2026 Zach); see NOTICE.
@@ -34,13 +33,6 @@ export const BUILT_IN_MODES: ModeDefinition[] = [
   status: "⏵⏵",
  },
  {
-  id: "production-support",
-  label: "Production Support",
-  description:
-   "Investigation mode: reads + safelisted read-only bash free; everything else prompts",
-  status: "🛡",
- },
- {
   id: "bypassPermissions",
   label: "Bypass Permissions",
   description: "Allow everything except deny/ask rules and the safety floor",
@@ -48,22 +40,20 @@ export const BUILT_IN_MODES: ModeDefinition[] = [
  },
 ];
 
-/** Shift+Tab cycle order (D1): default → acceptEdits → production-support → bypass. */
+/** Shift+Tab cycle order (D1): default → acceptEdits → bypass. */
 export const SHIFT_TAB_ORDER: PermissionMode[] = [
  "default",
  "acceptEdits",
- "production-support",
  "bypassPermissions",
 ];
 
-/** D2 investigation framing, injected via before_agent_start on mode entry. */
-export const PRODUCTION_SUPPORT_MESSAGE = `[PRODUCTION SUPPORT MODE]
-Production environment — investigation mode. Reads are free; every bash/write/edit/MCP/webfetch call prompts for approval.
+/** Removed mode (#21); old configs naming it get REMOVED_MODE_FALLBACK plus a warning. */
+export const REMOVED_MODE = "production-support";
+/** Prompting mode: falling back to DEFAULT_MODE (bypass) would loosen such a config. */
+export const REMOVED_MODE_FALLBACK: PermissionMode = "default";
 
-Do not mutate anything without explicit approval. Prefer read-only commands (commands safelisted via productionSupport.readOnlyBash run freely). Report findings before acting.`;
-
-export const PRODUCTION_SUPPORT_ENDED_MESSAGE = `[PRODUCTION SUPPORT MODE ENDED]
-The user toggled out of production support mode. You may now proceed using the active permission mode.`;
+/** About the config value, not the session: another scope or flag may still win. */
+export const REMOVED_MODE_MESSAGE = `${REMOVED_MODE} mode was removed — treated as ${REMOVED_MODE_FALLBACK}`;
 
 export function stringOrUndefined(value: unknown): string | undefined {
  return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -77,7 +67,7 @@ export function stringArrayOrUndefined(value: unknown): string[] | undefined {
  return strings.length > 0 ? strings : undefined;
 }
 
-/** True when `mode` is one of the 4 built-in modes. */
+/** True when `mode` is one of the 3 built-in modes. */
 export function isValidMode(mode: unknown): mode is PermissionMode {
  return typeof mode === "string" && BUILT_IN_MODES.some((m) => m.id === mode);
 }

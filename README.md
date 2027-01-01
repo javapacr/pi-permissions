@@ -1,6 +1,6 @@
 # pi-permissions
 
-Claude-Code-parity permission engine for the [pi coding agent](https://github.com/earendil-works/pi-coding-agent): the full Claude rule grammar (`Bash(glob)`, `Read/Edit/Write(path)`, `WebFetch(domain:…)`, `mcp__server__tool`, `Agent(name)`), four permission modes, pi-only config (three pi permission files, hot-reloaded live), one single-ask UX with session/persistent memory, an always-on safety floor, and pi-subagents child enforcement (mode inheritance + spawn gating).
+Claude-Code-parity permission engine for the [pi coding agent](https://github.com/earendil-works/pi-coding-agent): the full Claude rule grammar (`Bash(glob)`, `Read/Edit/Write(path)`, `WebFetch(domain:…)`, `mcp__server__tool`, `Agent(name)`), three permission modes, pi-only config (three pi permission files, hot-reloaded live), one single-ask UX with session/persistent memory, an always-on safety floor, and pi-subagents child enforcement (mode inheritance + spawn gating).
 
 pi has no native permission surface — everything here lives in the extension `tool_call` hook. One engine replaces the two-extension stack (`@zackify/pi-claude-permissions` for modes + `pi-claude-permissions-bridge` for rules) and fixes its defects: no double-prompt, no dead `mcp__*` rules, path-granular file rules, read-gated secrets, headless fail-closed.
 
@@ -11,16 +11,15 @@ pi has no native permission surface — everything here lives in the extension `
 
 ## Modes
 
-Cycle with **`ctrl+shift+m`** (or `/permissions`). Order: `default → acceptEdits → production-support → bypass`.
+Cycle with **`ctrl+shift+m`** (or `/permissions`). Order: `default → acceptEdits → bypass`.
 
 | Mode | Status | Behavior |
 |---|---|---|
 | `default` | ⏵ | Reads free; every other tool prompts unless an allow rule matches |
 | `acceptEdits` | ⏵⏵ | Write/edit auto-allowed (minus deny/ask rules + safety floor); rest per `default` |
-| `production-support` | 🛡 | Investigation mode: reads + safelisted read-only bash free; **everything else prompts**; investigation framing injected into the model's context |
 | `bypassPermissions` | ⏭ | **Startup default.** Everything passes except deny/ask rules + safety floor |
 
-**Invariant: `deny > ask > mode baseline > allow`.** Deny rules and the always-on safety floor block in *every* mode, including bypass; ask rules prompt in *every* mode, including bypass. Allow rules are consulted only where they change the outcome — `production-support` skips the allow pass entirely (investigations must not be broadened by pre-existing allows).
+**Invariant: `deny > ask > mode baseline > allow`.** Deny rules and the always-on safety floor block in *every* mode, including bypass; ask rules prompt in *every* mode, including bypass. Allow rules are consulted only where they change the outcome.
 
 Composition matrix (as unit-pinned):
 
@@ -29,7 +28,6 @@ Composition matrix (as unit-pinned):
 | `bypassPermissions` | block | prompt | moot | pass |
 | `default` | block | prompt | pass | prompt |
 | `acceptEdits` | block | prompt | pass | Edit/Write pass; else prompt |
-| `production-support` | block | prompt | **not consulted** | prompt (readOnlyBash + free set exempt) |
 
 Free in every non-bypass baseline: read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`.
 
@@ -40,11 +38,6 @@ pi 0.84.3 binds `shift+tab` natively (`app.thinking.cycle`) and places it on the
 ### Mode resolution at startup
 
 `--dangerously-skip-permissions` (forces bypass) > `--permission-mode <mode>` flag > `defaultMode` config key > hard default `bypassPermissions` (both flags are checked in that order; when both are passed, bypass wins). There is **no persistence across restarts** — a deliberate choice (predictable sessions; pin with `defaultMode` when wanted). Changing mode clears the session ask-cache.
-
-### production-support specifics
-
-- On mode entry, a one-shot `before_agent_start` message injects investigation framing (production environment; reads free; no mutations without approval; prefer read-only; report findings before acting). Leaving the mode injects a corresponding "ended" message.
-- `productionSupport.readOnlyBash` (pi config key): safelist of read-only bash commands that run without prompting — entries are Claude bash-glob strings, optionally wrapped as `Bash(git status)`.
 
 ## Rule grammar
 
@@ -119,13 +112,24 @@ Pi scope files may additionally carry these root-level keys (merged per key in o
 // ~/.pi/agent/permissions.json  (or <agentDir>, or .pi/permissions.json variants)
 {
   "permissions": { "allow": ["Bash(git status)"], "deny": [], "ask": [] },
-  "defaultMode": "default",                     // one of the 4 modes; startup default when no flag
+  "defaultMode": "default",                     // one of the 3 modes; startup default when no flag
   "protectedPaths": ["~/.config/sops/age/keys.txt"], // floor keys add to the bundled defaults, never replace them — see Safety floor
   "safety": { "blockPatterns": [{ "pattern": "curl evil", "description": "exfiltration" }], "criticalDeletePaths": ["/data"], "dangerLabels": [] },
-  "productionSupport": { "readOnlyBash": ["git status", "git log", "Bash(kubectl get *)"] },
   "children": { "agentModes": { "worker": "bypassPermissions" } }
 }
 ```
+
+### Configs that still name production-support
+
+The `production-support` mode was removed. Old configs keep loading, each with a warning notification (permissions-file uses also count as a ⚠ issue):
+
+- `defaultMode`, `--permission-mode`, a `children.agentModes` entry, an agent's frontmatter `permissionMode` or a mode inherited from an older parent session naming it is treated as `default`; the usual precedence still applies, so another scope or `--dangerously-skip-permissions` can win. A child cannot prompt, so what `default` would ask about is blocked there; the parent session shows the warning; the block reason carries it only when the child itself resolves the old value (for example a mode inherited from an older parent, which shows none).
+- Allow rules now apply. The old mode ignored them; `default` does not, so a call that matches one runs without a prompt unless a deny or ask rule or the safety floor also matches. Check your `allow` lists for rules broader than you want.
+- A `productionSupport` key is ignored.
+
+Agent files are also read more fully than before: `permissionMode` now takes effect in files with CRLF line endings and when a ` # comment` follows the value. Both used to be ignored, so a `permissionMode: bypassPermissions` written that way starts to apply, with no warning. Check your agent files for it.
+
+Per-agent modes, old or current, are resolved for single-agent `subagent` calls only; `tasks`, `chain` and `subagent_workflow` spawns skip them, so an old per-agent value there neither applies nor warns at spawn ([#23](https://github.com/javapacr/pi-permissions/issues/23)).
 
 ## Bundled defaults
 
@@ -153,7 +157,7 @@ Match limits: deny and ask bash rules (the seed rules and your own) are matched 
 - Runs of spaces, tabs and newlines collapse to one space.
 - A leading `sudo` with its flags (`sudo -u root`, `sudo -uroot`, `sudo -E`, `sudo -p "x: "`, `sudo --user root`, abbreviations like `--us root`, `sudo --`) and leading `VAR=val` / `VAR+=val` assignments are stripped, repeatedly. When an assignment value or a sudo option argument holds a substitution, expansion, `$'…'` or array (`$(…)`, `${…}`, `$[…]`, `` `…` ``, `<(…)`, `=(…)`), every later word is tried as the command start.
 
-So `rm  -rf x`, `true\nrm -rf x`, `sudo rm -rf x` and `VAR=x gh pr merge` are all caught. A line inside a heredoc or a multi-line quoted string is caught too, so a commit message line starting `rm -rf` prompts; that false positive is accepted. Normalising is bounded: a line, or the whole command read as one line, that needs more than 64 command starts (stacked prefixes, or a substitution-valued prefix followed by more than about 64 words, fewer when several such prefixes are stacked) matches every deny and ask rule rather than being cut short. Allow rules (and `productionSupport.readOnlyBash`) get none of this: they match only the raw command, so normalising can only make deny and ask match more, never widen an allow. A trailing ` *` or `:*` boundary is a space or tab, never a line break, so `Bash(ls *)` allows `ls -la` but not `ls\ncurl … | sh`.
+So `rm  -rf x`, `true\nrm -rf x`, `sudo rm -rf x` and `VAR=x gh pr merge` are all caught. A line inside a heredoc or a multi-line quoted string is caught too, so a commit message line starting `rm -rf` prompts; that false positive is accepted. Normalising is bounded: a line, or the whole command read as one line, that needs more than 64 command starts (stacked prefixes, or a substitution-valued prefix followed by more than about 64 words, fewer when several such prefixes are stacked) matches every deny and ask rule rather than being cut short. Allow rules get none of this: they match only the raw command, so normalising can only make deny and ask match more, never widen an allow. A trailing ` *` or `:*` boundary is a space or tab, never a line break, so `Bash(ls *)` allows `ls -la` but not `ls\ncurl … | sh`.
 
 Still not caught: chained commands (`cd x && rm -rf …`, `a; rm -rf …`, pipes), absolute paths (`/bin/rm -rf`), other wrappers (`env`, `xargs`, `bash -c`, `nohup`, `time`, `exec`, `command`, `{ …; }`, `( … )`, `!`), upper-case command names that a case-insensitive file system still runs (`RM -rf`), quoted or escaped command words (`\rm`, `'rm'`, `\sudo`), and reordered or split flags (`rm -fr`, `rm -Rf`, `rm -r -f`). The safety floor still applies (risk R4).
 
@@ -181,10 +185,10 @@ Children have no TUI, so they can never prompt. Policy (decision D8):
 - **Resolution order** (same resolver both sides): config `children.agentModes[agent]` > agent-definition frontmatter `permissionMode` > inherited snapshot > **rules-on-bypass floor** (deny + safety floor + ask-as-fail-closed enforced, everything else allowed). Flags and `defaultMode` are ignored in children.
 - **Ask degrades to fail-closed**, with a reason directing the model to surface the request:
 
-  > `Blocked by child permission policy: Bash(node --version) requires approval under the parent session's Production Support mode (subagent sessions cannot prompt). Surface this request to the parent session in your final result.`
+  > `Blocked by child permission policy: Bash(node --version) requires approval under the parent session's Default mode (subagent sessions cannot prompt). Surface this request to the parent session in your final result.`
 
   Deny rules block with the normal rule+source reason — in every child mode, including inherited bypass.
-- **Per-agent overrides keep workers usable** while the parent investigates: pin `worker` to `bypassPermissions` via `children.agentModes` or frontmatter `permissionMode: bypassPermissions`; rules still apply (deny survives the override).
+- **Per-agent overrides keep workers usable** while the parent runs a prompting mode: pin `worker` to `bypassPermissions` via `children.agentModes` or frontmatter `permissionMode: bypassPermissions`; rules still apply (deny survives the override).
 - **Parent-side `Agent(name)` gating**: the parent's hook evaluates the spawn itself — deny blocks the spawn, ask prompts the parent, allowed spawns carry the mode injection. Bare `Agent` rules govern the whole subagent tool (valid under any action, including allow).
 - **Perf-opted children** (`extensions: []` agent overrides) load the engine child-only via pi-subagents' `subagentOnlyExtensions`:
 
@@ -205,16 +209,24 @@ Children have no TUI, so they can never prompt. Policy (decision D8):
   The child then enforces rules + floor even when the parent session runs no permission extension (floor semantics — no inheritance available).
 - Children run **without watchers** — per-spawn processes read fresh state at startup; the mode snapshot stays fixed for the process. `workflowScript`-spawned children receive no automatic injection (pass `extensionBindings` explicitly per spawn if needed).
 
+### Known gaps
+
+- **Foreground subagents may run without these rules.** Read from the pi-subagents 0.91.0 source, not tested in a live session: only background children load your installed extensions and get `PI_SUBAGENT_CHILD=1`. A foreground child loads pi-permissions only when it is listed for that agent (for example in `subagentOnlyExtensions`). Even then it isn't recognised as a child, so it ignores the inherited mode and starts in `defaultMode`, or in bypass when none is set.
+- **Per-agent modes come from the parent only.** pi-subagents 0.91.0 doesn't set `PI_SUBAGENT_CHILD_AGENT`, so a child can't look up its own `children.agentModes` entry or `permissionMode`. It uses the mode the parent injected.
+- **Aliases must be on one line** (`aliases: helper, hand`). A YAML block list isn't recognised, so spawning by such an alias ignores that file's `permissionMode`.
+- **Unknown mode values are skipped without a warning** in `children.agentModes` and `permissionMode`; the next source in the resolution order applies. Check the spelling of a mode that seems to have no effect.
+- **An agent file with no closing `---` still supplies its `permissionMode`**, although pi-subagents skips the file and may run another agent of the same name.
+
 ## Status bar, hot-reload, diagnostics
 
 Two footer slots:
 
-- `permissions` — mode icon + label, e.g. `🛡 Production Support`
+- `permissions` — mode icon + label, e.g. `⏵⏵ Accept Edits`
 - `permissions-rules` — `π 53a·13d·1q` (allow·deny·ask counts), plus `⚠1` when invalid specs were counted
 
 **Hot-reload**: the session watches all six inputs — the three pi rule/config scopes above plus the MCP registry inputs (`<agentDir>/mcp.json`, `<agentDir>/mcp-cache.json`, `<cwd>/.pi/mcp.json`). Any change **applies from the next tool call** — no restart, no prompt; rule edits also clear the session ask-cache (a removed rule must not keep honoring old approvals) and rebuild the MCP registry. Directories that don't exist yet are covered by watching their nearest existing ancestor (creation of `.pi/` in a bare project fires); atomic tmp+rename writes are seen because directories, not files, are watched.
 
-**`/permissions`** keeps the 4-mode picker primary with a trailing **🩺 Diagnostics** entry (paged, esc = back):
+**`/permissions`** keeps the 3-mode picker primary with a trailing **🩺 Diagnostics** entry (paged, esc = back):
 
 - 🧭 Mode — active mode + origin (`set by --permission-mode flag` / config / hard default / cycling / picker)
 - 📜 Rules by source — the full rule table grouped by source file, with `(+N more source)` provenance on deduped rules

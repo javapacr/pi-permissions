@@ -1,6 +1,6 @@
 # item6 — PS safelist rollout: `kaf` / `aws`
 
-**Status:** ready (partially superseded — see Evidence) · **Effort:** S · **Origin:** backlog workspace 2026-09-05 (was plan-production-support-safelist.md)
+**Status:** closed — superseded (the mode and its key were removed in #21) · **Effort:** S · **Origin:** backlog workspace 2026-09-05 (was plan-production-support-safelist.md)
 
 ## Problem
 

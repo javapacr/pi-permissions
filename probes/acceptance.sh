@@ -11,7 +11,7 @@ PROBE_DIR="$HOME/.pi/tmp/pi-permissions-probe"
 RULES="$MONOREPO/.pi/permissions.json"
 PROBE_MCP="$PROBE_DIR/mcp.json"
 LOCAL_RULES="$MONOREPO/.pi/permissions.local.json"
-SCRATCH=("$HOME/.pi/tmp/fs6-scratch.txt" "/tmp/pi-fs6-ps")
+SCRATCH=("$HOME/.pi/tmp/fs6-scratch.txt")
 
 seed_rules() {
   if [[ -e "$RULES" ]]; then
@@ -27,8 +27,7 @@ seed_rules() {
       "Write(/tmp/never)"
     ],
     "ask": ["Bash(git push *)"]
-  },
-  "productionSupport": { "readOnlyBash": ["git status"] }
+  }
 }
 EOF
   echo "seeded: $RULES"

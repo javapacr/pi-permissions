@@ -8,15 +8,14 @@
  * surface-to-parent reason). FS2+FS3: modes engine + ask UX. Skeleton pieces (flags, Shift+Tab cycling,
  * /permissions dialog, status bar) ported from @zackify/pi-claude-permissions
  * v1.0.6 (MIT, © 2026 Zach — see NOTICE); enforcement is the FS1 rule engine
- * (canonicalize → evaluate) composed with the 4-mode baselines, the always-on
+ * (canonicalize → evaluate) composed with the 3-mode baselines, the always-on
  * safety floor, and the single ask dialog:
  *
  *   canonicalize → safety floor → deny → ask → mode baseline → allow
  *
  * Invariant (D7 + backlog FS2): deny > ask > mode baseline > allow. Ask
  * prompts even in bypass. Allow rules are consulted only where they change
- * the outcome (default mode; acceptEdits for non-edit tools) —
- * production-support skips the allow pass entirely.
+ * the outcome (default mode; acceptEdits for non-edit tools).
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -25,8 +24,9 @@ import { resolve } from "node:path";
 import type { CanonicalTarget, EvalResult, McpRegistry, ParsedRule } from "./types.ts";
 import {
   DEFAULT_MODE,
-  PRODUCTION_SUPPORT_ENDED_MESSAGE,
-  PRODUCTION_SUPPORT_MESSAGE,
+  REMOVED_MODE,
+  REMOVED_MODE_FALLBACK,
+  REMOVED_MODE_MESSAGE,
   SHIFT_TAB_ORDER,
   BUILT_IN_MODES,
   getModeMeta,
@@ -58,7 +58,6 @@ import {
   readInheritedMode,
   resolveChildMode,
 } from "./child.ts";
-import { matchBashRule } from "./rules/bash.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 
 type UiContext = {
@@ -78,7 +77,7 @@ export type ExtensionDeps = {
 
 export default async function permissionExtension(pi: ExtensionAPI, deps: ExtensionDeps = {}) {
   pi.registerFlag("permission-mode", {
-    description: "Permission mode (default, acceptEdits, production-support, bypassPermissions)",
+    description: "Permission mode (default, acceptEdits, bypassPermissions)",
     type: "string",
     default: "",
   });
@@ -98,6 +97,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const inheritedMode = isChild ? readInheritedMode() : undefined;
   const childAgentName = isChild ? (process.env[CHILD_AGENT_ENV]?.trim() || undefined) : undefined;
   let childMode: PermissionMode = "bypassPermissions"; // floor until resolved
+  let childModeWarning: string | undefined; // children have no UI: added to block reasons
 
   // Session state — loaded at session_start (lazy fallback in tool_call);
   // FS5 hot-reload re-loads on the next tool call after any watched
@@ -109,7 +109,6 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let registry: McpRegistry | undefined;
   let evaluateOpts: EvaluateOptions = {};
   let dangerLists: RiskLists = { blockPatterns: [], dangerLabels: [] };
-  let readOnlyBash: string[] = [];
   let childrenKeys: Record<string, unknown> | undefined;
   const watcher = new ConfigWatcher(deps.watchFn);
   let lastLoadTime = new Date(0).toISOString();
@@ -117,8 +116,6 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let mode: PermissionMode = DEFAULT_MODE;
   let modeOrigin: ModeOrigin = "hard-default";
   const cache = new AskCache();
-  let psInjectionPending = false;
-  let psEndedPending = false;
 
   const reloadState = async (cwd: string) => {
     const loaded = await loadRules({ cwd });
@@ -144,9 +141,24 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       }),
     };
     dangerLists = { blockPatterns: loaded.floor.blockPatterns, dangerLabels: loaded.floor.dangerLabels };
-    readOnlyBash = loaded.keys.productionSupport?.readOnlyBash ?? [];
     childrenKeys = loaded.keys.children;
     return loaded;
+  };
+
+  /** Warnings shown this session; each shows once (hot-reloads and spawns repeat them). */
+  const warned = new Set<string>();
+  const warnOnce = (text: string, ctx: UiContext) => {
+    if (warned.has(text)) return;
+    warned.add(text);
+    ctx.ui.notify(text, "warning");
+  };
+  const notifyWarnings = (ctx: UiContext) => {
+    for (const issue of lastLoaded?.issues ?? []) {
+      if (!issue.warn) continue;
+      const text = `${issue.spec}: ${issue.message}`;
+      warnOnce(`${text} (${issue.file ?? "unknown file"})`, ctx);
+      warned.add(text); // a spawn reports the same entry without its file
+    }
   };
 
   const updateStatus = (ctx: UiContext) => {
@@ -160,23 +172,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   };
 
   const applyMode = (nextMode: PermissionMode, ctx: UiContext, origin: ModeOrigin = "shortcut") => {
-    const wasPS = mode === "production-support";
     mode = nextMode;
     modeOrigin = origin;
     cache.clear();
 
-    if (nextMode === "production-support" && !wasPS) {
-      psInjectionPending = true;
-      psEndedPending = false;
-      ctx.ui.notify("Production support: investigation mode — mutations require approval", "info");
-    } else if (wasPS && nextMode !== "production-support") {
-      psEndedPending = true;
-      psInjectionPending = false;
-      ctx.ui.notify("Production support ended", "info");
-    } else {
-      ctx.ui.notify(`Permission mode: ${getModeMeta(mode).label}`, "info");
-    }
-
+    ctx.ui.notify(`Permission mode: ${getModeMeta(mode).label}`, "info");
     updateStatus(ctx);
   };
 
@@ -184,7 +184,6 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const cwd = resolve(ctx.cwd ?? process.cwd());
     const loaded = await reloadState(cwd);
     cache.clear();
-    psEndedPending = false;
 
     if (!isChild) {
       // Flags/config resolve the startup mode (no persistence across
@@ -195,7 +194,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       } else {
         const flagMode = pi.getFlag("permission-mode");
         if (typeof flagMode === "string" && flagMode) {
-          if (isValidMode(flagMode)) {
+          if (flagMode === REMOVED_MODE) {
+            mode = REMOVED_MODE_FALLBACK;
+            modeOrigin = "flag";
+            ctx.ui.notify(`--permission-mode: ${REMOVED_MODE_MESSAGE}`, "warning");
+          } else if (isValidMode(flagMode)) {
             mode = flagMode;
             modeOrigin = "flag";
           } else {
@@ -216,6 +219,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       // override (children.agentModes config > agent-definition frontmatter
       // permissionMode) beats the inherited snapshot, which beats the
       // rules-on-bypass floor. Flags/defaultMode stay ignored in children.
+      childModeWarning = undefined;
       childMode = resolveChildMode({
         agentName: childAgentName,
         cwd,
@@ -223,14 +227,18 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         inherited: inheritedMode,
         home,
         agentDir: getPiAgentDir(),
+        onRemoved: (warning) => {
+          childModeWarning = warning;
+        },
       });
     }
 
-    psInjectionPending = !isChild && mode === "production-support";
     if (!isChild) {
       // FS5: watch the three pi rule/config scopes + the MCP registry inputs;
       // changes mark the watcher dirty and apply from the next tool call.
       watcher.sync(watchedConfigFiles(cwd));
+      warned.clear();
+      notifyWarnings(ctx);
       updateStatus(ctx);
     }
   });
@@ -303,64 +311,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     loadedAt: lastLoadTime,
   });
 
-  /** Custom-message shape shared by both delivery paths (pi sendMessage Pick). */
-  type PsFramingMessage = { customType: string; content: string; display: true };
-
-  /**
-   * One-shot consumer for the pending production-support entry/exit framing.
-   * `before_agent_start` covers runs started through AgentSession.prompt()
-   * (pi-core consumes the returned custom message only there). Intercom idle
-   * delivery bypasses prompt() entirely (sendCustomMessage with triggerTurn →
-   * _runAgentPrompt directly), so `turn_start` (turnIndex 0) delivers the same
-   * message via pi.sendMessage — it steers into the already-running loop. One
-   * shared consumer clears the flag, so whichever path fires first wins and
-   * the two can never double-inject.
-   */
-  const takePendingPsMessage = (): PsFramingMessage | undefined => {
-    if (psInjectionPending) {
-      psInjectionPending = false;
-      return {
-        customType: "production-support-context",
-        content: PRODUCTION_SUPPORT_MESSAGE,
-        display: true,
-      };
-    }
-
-    if (psEndedPending) {
-      psEndedPending = false;
-      return {
-        customType: "production-support-ended-context",
-        content: PRODUCTION_SUPPORT_ENDED_MESSAGE,
-        display: true,
-      };
-    }
-
-    return undefined;
-  };
-
-  pi.on("before_agent_start", async () => {
-    const message = takePendingPsMessage();
-    return message ? { message } : undefined;
-  });
-
-  pi.on("turn_start", async (event) => {
-    if (isChild || event.turnIndex !== 0) return;
-    const message = takePendingPsMessage();
-    if (message) pi.sendMessage(message);
-  });
-
   const denyReason = (verdict: EvalResult): string =>
     `Denied by rule ${verdict.matchedRule?.spec ?? "?"}${verdict.source ? ` (from ${verdict.source})` : ""}.`;
 
   const isFreeTarget = (target: CanonicalTarget): boolean =>
     target.tool === "Read" || FREE_PI_TOOLS.has(target.piTool);
-
-  const matchesReadOnlyBash = (command: string): boolean =>
-    readOnlyBash.some((entry) => {
-      const wrapped = entry.match(/^Bash\(([\s\S]*)\)$/i);
-      // An allowlist: raw match only, never `normalize` (#10) — that would widen it.
-      return matchBashRule((wrapped ? wrapped[1] : entry).trim(), command);
-    });
 
   /** The FS3 ask decision point — session cache, dialog, persistence. */
   const askDecision = async (
@@ -401,6 +356,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     input: Record<string, unknown> | undefined,
     target: CanonicalTarget,
     cwd: string,
+    ctx: UiContext,
     inherited: PermissionMode = mode,
   ) => {
     if (target.family !== "agent") return;
@@ -411,6 +367,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       inherited,
       home,
       agentDir: getPiAgentDir(),
+      onRemoved: (warning) => warnOnce(warning, ctx),
     });
     injectModeBinding(input, childSpawnMode);
   };
@@ -429,6 +386,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       await reloadState(cwd);
       cache.clear();
       watcher.sync(watchedConfigFiles(cwd));
+      notifyWarnings(ctx);
       updateStatus(ctx);
     }
 
@@ -438,10 +396,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       // FS4 child baseline: the inherited (or overridden) mode's baseline
       // applies verbatim; every decision that would prompt in the parent
       // fail-closes with a surface-to-parent reason (children have no TUI).
-      const verdict = evaluate(rules, target, {
-        ...evaluateOpts,
-        ignoreAllow: childMode === "production-support",
-      });
+      const verdict = evaluate(rules, target, evaluateOpts);
       if (verdict.action === "deny") {
         return { block: true as const, reason: verdict.safetyReason ?? denyReason(verdict) };
       }
@@ -449,68 +404,57 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         return { block: true as const, reason: childAskReason(target, verdict.matchedRule) };
       }
       if (verdict.action === "allow") {
-        allowAgentSpawn(event.input, target, cwd, childMode);
+        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
         return;
       }
 
       // No rule matched — the child mode's baseline decides. R3: every allow
       // exit injects the child's effective mode so grandchildren inherit.
       if (childMode === "bypassPermissions") {
-        allowAgentSpawn(event.input, target, cwd, childMode);
+        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
         return;
       }
       if (childMode === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) {
-        allowAgentSpawn(event.input, target, cwd, childMode);
+        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
         return;
       }
       if (isFreeTarget(target)) {
-        allowAgentSpawn(event.input, target, cwd, childMode);
+        allowAgentSpawn(event.input, target, cwd, ctx, childMode);
         return;
       }
-      if (childMode === "production-support" && target.family === "bash" && matchesReadOnlyBash(target.command ?? "")) {
-        allowAgentSpawn(event.input, target, cwd, childMode);
-        return;
-      }
-      return { block: true as const, reason: childModeReason(target, childMode) };
+      return { block: true as const, reason: childModeReason(target, childMode, childModeWarning) };
     }
 
-    const verdict = evaluate(rules, target, {
-      ...evaluateOpts,
-      ignoreAllow: mode === "production-support",
-    });
+    const verdict = evaluate(rules, target, evaluateOpts);
 
     if (verdict.action === "deny") {
       return { block: true as const, reason: verdict.safetyReason ?? denyReason(verdict) };
     }
     if (verdict.action === "ask") {
       const asked = await askDecision(target, verdict.matchedRule, ctx);
-      if (!asked) allowAgentSpawn(event.input, target, cwd);
+      if (!asked) allowAgentSpawn(event.input, target, cwd, ctx);
       return asked;
     }
     if (verdict.action === "allow") {
-      allowAgentSpawn(event.input, target, cwd);
+      allowAgentSpawn(event.input, target, cwd, ctx);
       return;
     }
 
     // No rule matched — the mode baseline decides.
     if (mode === "bypassPermissions") {
-      allowAgentSpawn(event.input, target, cwd);
+      allowAgentSpawn(event.input, target, cwd, ctx);
       return;
     }
     if (mode === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) {
-      allowAgentSpawn(event.input, target, cwd);
+      allowAgentSpawn(event.input, target, cwd, ctx);
       return;
     }
     if (isFreeTarget(target)) {
-      allowAgentSpawn(event.input, target, cwd);
-      return;
-    }
-    if (mode === "production-support" && target.family === "bash" && matchesReadOnlyBash(target.command ?? "")) {
-      allowAgentSpawn(event.input, target, cwd);
+      allowAgentSpawn(event.input, target, cwd, ctx);
       return;
     }
     const asked = await askDecision(target, undefined, ctx);
-    if (!asked) allowAgentSpawn(event.input, target, cwd);
+    if (!asked) allowAgentSpawn(event.input, target, cwd, ctx);
     return asked;
   });
 }

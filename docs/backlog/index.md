@@ -9,7 +9,7 @@ One item per file (`item<N>.md`), numbered by priority (author order for item1�
 | [item3](item3.md) | Ask audit log (JSONL, monthly shards) | ready | M |
 | [item4](item4.md) | Subagent inert gate (`PI_SUBAGENT_CHILD=1`) | ready | M |
 | [item5](item5.md) | Per-mode color in footer status slot | ready | S–M |
-| [item6](item6.md) | PS safelist rollout: `kaf`/`aws` | ready (partially superseded) | S |
+| [item6](item6.md) | PS safelist rollout: `kaf`/`aws` | closed — superseded (mode removed in #21) | S |
 | [item7](item7.md) | `protectedPaths`: extend, not replace | closed — superseded (union shipped in W4; config floor in W3) | S |
 | [item8](item8.md) | FS6 rollout execution (install ×2, retire zackify+bridge) | user-gated | M |
 | [item9](item9.md) | R5: config self-modification under acceptEdits | needs-design | L |

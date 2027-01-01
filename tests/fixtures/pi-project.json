@@ -4,6 +4,5 @@
     "deny": [],
     "ask": []
   },
-  "defaultMode": "acceptEdits",
-  "productionSupport": { "readOnlyBash": ["git status", "kubectl get"] }
+  "defaultMode": "acceptEdits"
 }
