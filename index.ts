@@ -67,6 +67,7 @@ import {
 } from "./child.ts";
 import {
   LAUNCH_TOOL,
+  agentRules,
   SPAWN_POLICY_ENV,
   WORKFLOW_TOOL,
   activeAgentName,
@@ -150,7 +151,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let mode: PermissionMode = DEFAULT_MODE;
   let modeOrigin: ModeOrigin = "hard-default";
   const cache = new AskCache();
-  /** Children of an approved `tasks` call, by agent and task: their launch offers don't prompt again. */
+  /** Children of an approved `tasks` call, by agent and task: an `Agent` ask rule doesn't prompt again at their launch. */
   const approvedLaunches = new Map<string, number>();
   const launchKey = (agent: unknown, task: unknown) => JSON.stringify([agent, task]);
 
@@ -586,22 +587,25 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     }
 
     const target = canonicalize(event.toolName, event.input, { cwd, home, registry });
-    const targets = spawnTargets(target, event.input);
-    const verdicts = targets.map((each) => evaluate(rules, each, evaluateOpts));
+    const { call, agents } = spawnTargets(target, event.input);
+    const verdict = evaluate(rules, call, evaluateOpts);
+    const named = agents.map((agent) => ({ agent, verdict: evaluate(agentRules(rules, call), agent, evaluateOpts) }));
 
-    const denied = verdicts.find((verdict) => verdict.action === "deny");
+    const denied = [verdict, ...named.map((each) => each.verdict)].find(({ action }) => action === "deny");
     if (denied) return { block: true as const, reason: denied.safetyReason ?? denyReason(denied) };
 
     const starts: SpawnRecord[] = [];
-    const refused = checkSpawn(event.toolName, event.input, targets, cwd, ctx, starts);
+    const refused = checkSpawn(event.toolName, event.input, agents.length > 0 ? agents : [call], cwd, ctx, starts);
     if (refused) return { block: true as const, reason: refused };
 
     const approved = takeApproval(event.toolName, event.input);
-    for (const [index, each] of targets.entries()) {
-      if (approved && each.family === "agent") continue;
-      const blocked = await settle(each, verdicts[index]!, ctx);
+    for (const each of named) {
+      if (each.verdict.action !== "ask" || approved) continue;
+      const blocked = await settle(each.agent, each.verdict, ctx);
       if (blocked) return blocked;
     }
+    const blocked = await settle(call, verdict, ctx);
+    if (blocked) return blocked;
     for (const start of starts) spawned.set(JSON.stringify([start.agentName, start.cwd]), start);
     if (starts.length > 0) (isChild ? publishChildPolicy : publishParentPolicy)();
     allowAgentSpawn(event.input, target, cwd, ctx, starts);

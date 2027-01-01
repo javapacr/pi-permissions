@@ -843,12 +843,14 @@ through `sendCustomMessage(..., {triggerTurn:true})` and never emits the event;
 - Live check on the final code: `tasks` and `subagent_workflow` children pinned to `default` were blocked
   (also with a bypass binding forged by the script), the `Agent(name)`-denied and the foreground child did
   not start, and unpinned children ran.
-- Known limit: an approved `tasks` call that dies before its launches leaves its approvals until the next
-  mode change or reload; a later workflow child with the same agent and task text then does not prompt.
-  Deny rules still apply.
 - `agentModes` and `spawnedModes` are separate in the policy: the first is config; the second holds the resolved
   mode of every agent this session itself started, pinned or not, and can only tighten what the child finds for
   itself. Merging them, recording pinned agents only, or passing records on to grandchildren each let a child
   run looser than its parent's view. Records are looked up again at every publish, so edited agent files count.
 - The binding of a `subagent` call also carries the resolved mode of each agent it names (`agents`), as an
   upper bound. pi-subagents keeps it for a resume, also after a restart or `/new`, when no record is left.
+- A `tasks`, `chain` or `subagent_launch` call is judged twice: the call itself, exactly as before #23, and each
+  agent it starts, against `Agent` deny and ask rules only. Judging it by agent alone let allow rules and
+  session approvals for an agent skip prompts that were there before.
+- Known limit (#35): an approved `tasks` call that dies before its launches leaves its approvals until the next
+  mode change or reload; a later workflow child with the same agent and task text then skips an `Agent` ask rule.

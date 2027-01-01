@@ -86,8 +86,6 @@ export function ruleMatches(rule: ParsedRule, target: CanonicalTarget, opts?: Ev
 		case "other":
 			// Whole-tool rules for pi tools without a Claude analog (Todo,
 			// intercom, the unresolved gateway `mcp`, …).
-			// `subagent_launch` maps to Agent; rules naming the tool itself still hold.
-			if (target.piTool === "subagent_launch") return toolEq(rule.tool, target.piTool);
 			return target.family === "other" && toolEq(rule.tool, target.tool);
 	}
 	return false;

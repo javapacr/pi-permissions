@@ -113,17 +113,25 @@ export function batchAgents(input: Record<string, unknown> | undefined): BatchAg
   return [input?.tasks, input?.chain, options?.chain].flatMap(stepAgents);
 }
 
-/** One target per agent a call starts; every other call keeps its single target. */
-export function spawnTargets(target: CanonicalTarget, input: Record<string, unknown> | undefined): CanonicalTarget[] {
-  // An offer that also runs shell commands (gate, acceptance) needs more than an Agent allow rule or
-  // an approved `tasks` call, neither of which showed them: it is judged as the tool itself too.
-  if (target.piTool === LAUNCH_TOOL && Array.isArray(input?.commands) && input.commands.length > 0) {
-    return [target, { spec: LAUNCH_TOOL, family: "other", tool: LAUNCH_TOOL, piTool: LAUNCH_TOOL }];
+/**
+ * What a call is judged as: the call itself, and the agents it starts besides.
+ * `Agent` deny and ask rules are also checked for each of those agents
+ * (agentRules). Everything else, allow rules included, is decided on the call:
+ * `tasks` and `chain` as the whole subagent tool, a launch offer as
+ * `subagent_launch`. So `Agent(name)` allows a single start only.
+ */
+export function spawnTargets(target: CanonicalTarget, input: Record<string, unknown> | undefined): { call: CanonicalTarget; agents: CanonicalTarget[] } {
+  if (target.piTool === LAUNCH_TOOL) {
+    return { call: { spec: LAUNCH_TOOL, family: "other", tool: LAUNCH_TOOL, piTool: LAUNCH_TOOL }, agents: [target] };
   }
-  if (target.piTool !== "subagent") return [target];
-  const names = new Set([...(target.agent ? [target.agent] : []), ...batchAgents(input).map(({ agent }) => agent)]);
-  if (names.size === 0) return [target];
-  return [...names].map((agent) => ({ ...target, agent, spec: `Agent(${agent})` }));
+  const names = target.piTool === "subagent" ? new Set(batchAgents(input).map(({ agent }) => agent)) : [];
+  return { call: target, agents: [...names].map((agent) => ({ ...target, agent, spec: `Agent(${agent})` })) };
+}
+
+/** The rules that count for an agent besides the call; bare `Agent` ones are checked on a `subagent` call itself. */
+export function agentRules(rules: ParsedRule[], call: CanonicalTarget): ParsedRule[] {
+  return rules.filter((rule) => rule.family === "agent" && rule.action !== "allow"
+    && (rule.agentName !== undefined || call.piTool === LAUNCH_TOOL));
 }
 
 /**

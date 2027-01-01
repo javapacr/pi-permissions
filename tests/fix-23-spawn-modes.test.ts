@@ -246,7 +246,7 @@ test("#23 a mode recorded for one project's agent cannot loosen another project'
 });
 
 test("#23 a pinned agent whose file the child cannot see keeps its pin, looser ones included", async () => {
-  await childOf({ flags: { "permission-mode": "acceptEdits" }, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
+  await childOf({ flags: { "permission-mode": "acceptEdits" }, projectConfig: { permissions: { allow: ["subagent_launch"] } } }, async (h) => {
     h.writeAgentDef("worker.md", { name: "worker", permissionMode: "bypassPermissions" });
     assert.equal(await h.toolCall("subagent_launch", launch("worker")), undefined);
   }, { agent: "worker" }, async (h) => assert.equal(await bashBlocked(h), false));
@@ -685,27 +685,76 @@ test("#23 rules written for the subagent_launch tool itself still hold", async (
   });
 });
 
-test("#23 an approved tasks call does not prompt again per launch; an unrelated launch does", async () => {
-  await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
+test("#23 an Agent allow rule does not cover a workflow child's launch; allowing subagent_launch does", async () => {
+  for (const allow of ["Agent", "Agent(worker)"]) {
+    await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: [allow] } } }, async (h) => {
+      await h.sessionStart();
+      assert.equal(await h.toolCall("subagent", allow === "Agent" ? { tasks: [task("worker")] } : task("worker")), undefined, "the call itself");
+      assert.equal(h.dialogs.length, 0);
+      assert.equal((await h.toolCall("subagent_launch", launch("worker"), false)).block, true, "headless");
+      assert.equal((await h.toolCall("subagent_launch", launch("worker"))).block, true);
+      h.choices.push("Allow now");
+      assert.equal(await h.toolCall("subagent_launch", launch("worker")), undefined);
+      assert.equal((await h.toolCall("subagent_launch", launch("worker"))).block, true, "one approval, one launch");
+      assert.deepEqual(h.dialogs.map(({ title }) => title), Array(3).fill("🔒 subagent_launch"));
+    });
+  }
+  await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["subagent_launch"], ask: ["Agent(scout)"] } } }, async (h) => {
     await h.sessionStart();
-    h.choices.push("Allow now", "Allow now");
-    assert.equal(await h.toolCall("subagent", { tasks: [task("scout"), task("worker")] }), undefined);
-    assert.equal(h.dialogs.length, 2);
-    assert.equal(await h.toolCall("subagent_launch", launch("worker")), undefined);
-    assert.equal(h.dialogs.length, 2);
-    assert.equal((await h.toolCall("subagent_launch", launch("worker"))).block, true, "one approval, one launch");
-    assert.equal((await h.toolCall("subagent_launch", launch("scout", { task: "something else" }))).block, true);
+    assert.equal(await h.toolCall("subagent_launch", launch("worker"), false), undefined);
+    assert.equal((await h.toolCall("subagent_launch", launch("scout"), false)).block, true, "an ask rule still wins");
   });
 });
 
-test("#23 a launch that carries shell commands still asks after an Agent allow rule or an approved tasks call", async () => {
-  const commands = [{ command: "git push origin main" }];
-  await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
+for (const [form, call] of [["tasks", { tasks: [task("worker")] }], ["chain", { options: { chain: [task("worker")] } }]] as const) {
+  for (const mode of ["default", "acceptEdits"]) {
+    test(`#23 ${form} in ${mode} mode: a named allow rule or session approval covers single starts only`, async () => {
+      const named = { flags: { "permission-mode": mode }, projectConfig: { permissions: { allow: ["Agent(worker)"] } } };
+      await withHarness(named, async (h) => {
+        await h.sessionStart();
+        assert.equal(await h.toolCall("subagent", task("worker"), false), undefined, "single");
+        assert.equal((await h.toolCall("subagent", structuredClone(call), false)).block, true, "headless");
+        for (const answer of ["Deny", "Allow now", "Allow for this session"]) {
+          h.dialogs.length = 0;
+          h.choices.push(answer);
+          assert.equal((await h.toolCall("subagent", structuredClone(call)))?.block, answer === "Deny" ? true : undefined, answer);
+          assert.deepEqual(h.dialogs.map(({ title }) => title), ["🔒 Agent"]);
+        }
+      });
+      await withHarness({ ...named, child: true, env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding(mode) } }, async (h) => {
+        await h.sessionStart();
+        assert.equal((await h.toolCall("subagent", structuredClone(call), false)).block, true, "in a child");
+      });
+      await withHarness({ flags: { "permission-mode": mode } }, async (h) => {
+        await h.sessionStart();
+        h.choices.push("Allow for this session");
+        for (let i = 0; i < 2; i++) assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+        assert.equal(h.dialogs.length, 1);
+        assert.equal((await h.toolCall("subagent", structuredClone(call))).block, true, "after a session approval of the agent");
+      });
+      await withHarness({ ...named, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
+        await h.sessionStart();
+        assert.equal(await h.toolCall("subagent", structuredClone(call), false), undefined, "a bare allow covers it");
+      });
+    });
+  }
+}
+
+test("#23 approvals: a tasks call answers an Agent ask rule for its children once, and not the launch itself", async () => {
+  const ask = { projectConfig: { permissions: { ask: ["Agent(worker)"] } } };
+  await withHarness(ask, async (h) => {
     await h.sessionStart();
+    h.choices.push("Allow now");
     assert.equal(await h.toolCall("subagent", { tasks: [task("worker")] }), undefined);
-    assert.equal((await h.toolCall("subagent_launch", launch("worker", { commands }))).block, true);
-    assert.equal(h.dialogs.length, 1);
     assert.equal(await h.toolCall("subagent_launch", launch("worker")), undefined);
+    assert.equal(h.dialogs.length, 1);
+    assert.equal((await h.toolCall("subagent_launch", launch("worker"))).block, true, "one approval, one launch");
+  });
+  await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
+    await h.sessionStart();
+    h.choices.push("Allow for this session");
+    assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+    assert.equal((await h.toolCall("subagent_launch", launch("worker"))).block, true, "a session approval of the agent");
   });
 });
 
