@@ -198,6 +198,42 @@ test("#23 a finished foreground child leaves the parent's policy as it was (RC-d
   });
 });
 
+test("#23 a running foreground child's workflow keeps its mode after another one ended", async () => {
+  await withHarness({ flags: { "permission-mode": bypass } }, async (h) => {
+    await h.sessionStart();
+    const parent = process.env[SPAWN_POLICY_ENV]!;
+    const userConfig = { permissions: { allow: ["subagent_workflow"] } };
+    await withHarness({ userConfig, flags: { "permission-mode": "default" }, systemPrompt: tag("scout"), env: { [SPAWN_POLICY_ENV]: parent } }, async (first) => {
+      await first.sessionStart();
+      await first.agentStart({ customPrompt: tag("scout") });
+      process.env[SPAWN_POLICY_ENV] = parent; // as the parent, or a sibling that ended, leaves it
+      assert.equal(await first.toolCall("subagent_workflow", { script: "…" }), undefined);
+      assert.equal(readSpawnPolicy()?.mode, "default");
+    });
+  });
+});
+
+test("#23 foreground children that outlive the parent session leave no policy behind", async () => {
+  await withHarness({}, async (h) => {
+    await h.sessionStart();
+    const env = { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! };
+    await withHarness({ systemPrompt: tag("a"), env }, async (first) => {
+      await first.sessionStart();
+      await first.agentStart({ customPrompt: tag("a") });
+      await withHarness({ systemPrompt: tag("b"), env }, async (second) => {
+        await second.sessionStart();
+        await second.agentStart({ customPrompt: tag("b") });
+        await h.shutdown();
+        await second.shutdown();
+        assert.equal(process.env[SPAWN_POLICY_ENV], undefined);
+        await first.agentStart({ customPrompt: tag("a") }); // publishes once more
+        await first.shutdown();
+        assert.equal(process.env[SPAWN_POLICY_ENV], undefined);
+      });
+    });
+  });
+});
+
 test("#23 a child without an agent name names agentModes as the source of a removed mode (RC-d53aef816327)", async () => {
   const env = { PI_SUBAGENT_EXTENSION_BINDINGS: JSON.stringify({ "pi-permissions/1": { mode: bypass } }) };
   await withHarness({ child: true, env, projectConfig: { children: { agentModes: { other: "production-support" } } } }, async (h) => {

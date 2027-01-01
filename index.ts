@@ -713,7 +713,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const blocked = await settle(call, verdict, ctx);
     if (blocked) return blocked;
     for (const start of starts) spawned.set(JSON.stringify([start.agentName, start.cwd]), start);
-    if (starts.length > 0) (isChild ? publishChildPolicy : publishParentPolicy)();
+    if (isChild) {
+      // Also for a workflow: another session in this process may have published since.
+      if (starts.length > 0 || event.toolName === WORKFLOW_TOOL) publishChildPolicy();
+    } else if (starts.length > 0) publishParentPolicy();
     allowAgentSpawn(event.input, target, cwd, starts);
     return undefined;
   });

@@ -98,11 +98,14 @@ export function clearSpawnPolicy(session: symbol): void {
   if (readSpawnPolicy()?.pid === process.pid) delete process.env[SPAWN_POLICY_ENV];
 }
 
-/** A foreground child ends: the latest policy of the sessions still running counts again. */
+/** A foreground child ends: if its policy still counts, the latest one of the sessions still running replaces it. */
 export function withdrawSpawnPolicy(session: symbol): void {
+  const own = publishedPolicies().get(session);
   publishedPolicies().delete(session);
+  if (own === undefined || process.env[SPAWN_POLICY_ENV] !== own) return;
   const latest = [...publishedPolicies().values()].at(-1);
-  if (latest !== undefined) process.env[SPAWN_POLICY_ENV] = latest;
+  if (latest === undefined) delete process.env[SPAWN_POLICY_ENV];
+  else process.env[SPAWN_POLICY_ENV] = latest;
 }
 
 const ACTIVE_AGENT = /<active_agent name="([^"]*)"\/>/;
