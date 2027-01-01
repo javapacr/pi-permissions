@@ -149,7 +149,7 @@ test("#23 a child applies the pins it was handed to its own spawns", async () =>
     assert.match((await h.toolCall("subagent", { ...task("worker"), async: false })).reason, /foreground/);
     const input: Record<string, unknown> = task("worker");
     assert.equal(await h.toolCall("subagent", input), undefined);
-    assert.deepEqual(input.extensionBindings, { [NS]: { mode: "default" } });
+    assert.deepEqual(input.extensionBindings, { [NS]: { mode: "default", agents: { worker: "default" } } });
   });
 });
 
@@ -396,23 +396,36 @@ test("#23 a child that cannot see its file still honours a stricter inherited mo
   });
 });
 
-test("#23 a restarted session still knows the agents it started, for a resume", async () => {
-  const entries: HarnessOptions["entries"] = [{ customType: "pi-permissions/spawned", data: null }];
-  const opts = { entries, flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent", "subagent_resume"] } } };
-  await withHarness(opts, async (h) => {
+test("#23 a resumed child is held to the mode its first start resolved, without any record", async () => {
+  const loose = agentFile("name: worker\npermissionMode: bypassPermissions");
+  for (const call of [task("worker"), { tasks: [task("worker"), task("scout")] }, { options: { chain: [task("worker")] } }]) {
+    let bindings = "";
+    await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
+      h.write(".pi/agents/worker.md", agentFile("name: worker"));
+      await h.sessionStart();
+      const input: Record<string, unknown> = structuredClone(call);
+      assert.equal(await h.toolCall("subagent", input), undefined);
+      bindings = JSON.stringify(input.extensionBindings);
+    });
+    const policy = JSON.stringify({ pid: 1, mode: "default", agentModes: {}, spawnedModes: {} });
+    for (const name of ["worker", undefined]) {
+      await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: policy, PI_SUBAGENT_EXTENSION_BINDINGS: bindings } }, async (h) => {
+        h.write(".pi/agents/worker.md", loose);
+        await h.sessionStart();
+        await h.agentStart({ customPrompt: name ? tag(name) : "no tag" });
+        assert.equal(await bashBlocked(h), true, `${Object.keys(call)} ${name}`);
+      });
+    }
+  }
+});
+
+test("#23 a start that was refused is not recorded", async () => {
+  await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
     await h.sessionStart();
-    for (let i = 0; i < 2; i++) assert.equal(await h.toolCall("subagent", task("worker")), undefined);
-    assert.equal(entries.length, 2, "one entry per agent and directory");
-  });
-  await withHarness(opts, async (h) => {
-    await h.sessionStart();
-    assert.deepEqual(readSpawnPolicy()?.spawnedModes, { worker: "default" }, "before any call");
-    assert.equal(await h.toolCall("subagent_resume", { id: "x", message: "go on" }), undefined);
-    assert.deepEqual(readSpawnPolicy()?.spawnedModes, { worker: "default" }, "the first session's directory is gone, its record counts");
-  });
-  await withHarness({ ...opts, sessionId: "fork" }, async (h) => {
-    await h.sessionStart();
-    assert.deepEqual(readSpawnPolicy()?.spawnedModes, {}, "a forked session file: not its own starts");
+    h.choices.push("Deny");
+    assert.equal((await h.toolCall("subagent", task("worker"))).block, true);
+    assert.match((await h.toolCall("subagent", { ...task("worker"), async: false })).reason, /foreground/);
+    assert.deepEqual(readSpawnPolicy()?.spawnedModes, {});
   });
 });
 
@@ -450,6 +463,11 @@ test("#23 a child without a record, a tag or a plain name stays strict", async (
     await h.sessionStart();
     await h.agentStart({ customPrompt: "no tag" });
     assert.equal(await bashBlocked(h), true, "no tag: might be the recorded worker");
+  });
+  await withHarness({ child: true, env: policy({ agentModes: { scout: "default" }, spawnedModes: { worker: "bypassPermissions" } }) }, async (h) => {
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: "no tag" });
+    assert.equal(await bashBlocked(h), true, "no tag: might not be the recorded worker");
   });
   await withHarness({ child: true, env: policy({}) }, async (h) => {
     await h.sessionStart();

@@ -56,6 +56,21 @@ export function readInheritedMode(env: EnvLike = process.env): PermissionMode | 
   }
 }
 
+/**
+ * The mode the starting call resolved for each agent, by full name: an upper
+ * bound for the child, whatever files it sees. pi-subagents keeps a child's
+ * binding when the child is resumed, also after a restart or from a session
+ * that took the run over, where no record of the start is left.
+ */
+export function readBoundModes(env: EnvLike = process.env): Record<string, PermissionMode> {
+  try {
+    const binding = (JSON.parse(env[EXTENSION_BINDINGS_ENV] ?? "null") as Record<string, { agents?: unknown } | null> | null)?.[BINDINGS_NAMESPACE];
+    return configAgentModes({ agentModes: binding?.agents });
+  } catch {
+    return {};
+  }
+}
+
 export interface AgentOverrideInput {
   /** Agent name from the spawn, or in a child from its system prompt. */
   agentName: string | undefined;
@@ -372,12 +387,14 @@ export function childModeReason(target: CanonicalTarget, mode: PermissionMode, w
  * Merge our mode snapshot into a `subagent` tool-call input's
  * extensionBindings (parent-side injection). Preserves foreign namespaces;
  * our namespace is always overwritten (the model must not be able to
- * pre-grant itself a mode). Never throws — spawn capability must not
+ * pre-grant itself a mode). `agents` holds the resolved mode of each agent the
+ * call names; see readBoundModes. Never throws — spawn capability must not
  * depend on injection succeeding.
  */
 export function injectModeBinding(
   input: Record<string, unknown> | undefined,
   mode: PermissionMode,
+  agents: Record<string, PermissionMode> = {},
 ): void {
   if (!input || typeof input !== "object") return;
   try {
@@ -385,7 +402,7 @@ export function injectModeBinding(
     const base = existing && typeof existing === "object" && !Array.isArray(existing)
       ? { ...(existing as Record<string, unknown>) }
       : {};
-    input["extensionBindings"] = { ...base, [BINDINGS_NAMESPACE]: { mode } };
+    input["extensionBindings"] = { ...base, [BINDINGS_NAMESPACE]: { mode, ...(Object.keys(agents).length > 0 ? { agents } : {}) } };
   } catch {
     // frozen/sealed input — injection is best-effort
   }

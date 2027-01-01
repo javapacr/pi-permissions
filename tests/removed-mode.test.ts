@@ -53,7 +53,7 @@ test("old config: children.agentModes gives the agent default mode and warns", a
     for (const [agent, mode] of [["worker", "default"], ["oracle", "acceptEdits"]] as const) {
       const input: Record<string, unknown> = { agent, task: "x" };
       assert.equal(await h.toolCall("subagent", input), undefined);
-      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode } });
+      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode, agents: { [agent]: mode } } });
     }
     assert.equal(warnings(h).length, 1, "the spawn does not repeat the load warning");
   });
@@ -114,7 +114,7 @@ test("old config: agent frontmatter permissionMode gives the agent default mode 
     for (let i = 0; i < 2; i++) {
       const input: Record<string, unknown> = { agent: "worker", task: "x" };
       assert.equal(await h.toolCall("subagent", input), undefined);
-      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } }, "not the parent's bypass");
+      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default", agents: { worker: "default" } } }, "not the parent's bypass");
     }
     assert.deepEqual(warnings(h), ["permissionMode of agent worker: production-support mode was removed — treated as default"]);
   });
@@ -148,7 +148,7 @@ test("agent frontmatter: CRLF files and trailing comments keep their permissionM
       await h.sessionStart();
       const input: Record<string, unknown> = { agent, task: "x" };
       assert.equal(await h.toolCall("subagent", input), undefined);
-      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } }, label);
+      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default", agents: { [content.includes("name: x") ? "x" : "worker"]: "default" } } }, label);
       assert.deepEqual(warnings(h), expected, label);
     });
   }
@@ -161,7 +161,7 @@ test("agent frontmatter: a # in a name stays part of it, as in pi-subagents", as
     for (const [agent, mode] of [["worker # 2", "default"], ["worker", "bypassPermissions"]] as const) {
       const input: Record<string, unknown> = { agent, task: "x" };
       assert.equal(await h.toolCall("subagent", input), undefined);
-      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode } }, agent);
+      assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode, agents: { [agent]: mode } } }, agent);
     }
   });
 });
@@ -188,7 +188,7 @@ test("old config: mode inherited from an older parent runs default, reason warns
     assert.match(verdict!.reason, /Default mode .*Note: mode inherited from the parent session: production-support mode was removed — treated as default\./);
     const input: Record<string, unknown> = { agent: "worker", task: "x" };
     assert.equal(await h.toolCall("subagent", input), undefined);
-    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } });
+    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default", agents: { worker: "default" } } });
   });
 });
 

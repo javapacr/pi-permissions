@@ -59,6 +59,7 @@ import {
   agentDefinition,
   configAgentModes,
   injectModeBinding,
+  readBoundModes,
   readInheritedMode,
   resolveChildMode,
   strictestMode,
@@ -85,11 +86,8 @@ import {
 import { parseRuleSpec } from "./rules/parse.ts";
 
 type SpawnRecord = { agentName: string; cwd: string };
-/** Session entry holding one SpawnRecord. */
-const SPAWNED_ENTRY = "pi-permissions/spawned";
 
 type UiContext = {
-  sessionManager?: { getSessionId(): string; getEntries(): readonly object[] };
   ui: any;
   hasUI?: boolean;
   cwd?: string;
@@ -128,6 +126,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const spawnPolicy = readSpawnPolicy();
   const handed = handedPolicy(spawnPolicy);
   const inheritedMode = strictestMode(readInheritedMode(), handed?.mode);
+  const boundModes = readBoundModes();
   // Strict until session_start: pi-subagents can auto-resume a workflow before our handler has run.
   if (!isChild && spawnPolicy?.pid !== process.pid) publishSpawnPolicy({ mode: "default", agentModes: {} });
   let childAgentName = process.env[CHILD_AGENT_ENV]?.trim() || undefined;
@@ -185,41 +184,25 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   /**
    * Agents this session started, for children that see other files than it
-   * does. Every session records its own starts only, in its session file too:
-   * after a restart it can resume a child without naming the agent.
+   * does. Every session records its own starts only.
    */
   const spawned = new Map<string, SpawnRecord>();
-  const addSpawn = (record: SpawnRecord): boolean => {
-    const key = JSON.stringify([record.agentName, record.cwd]);
-    if (spawned.has(key)) return false;
-    spawned.set(key, record);
-    return true;
-  };
-  const restoreSpawned = (ctx: UiContext) => {
-    for (const entry of ctx.sessionManager?.getEntries() ?? []) {
-      const { customType, data } = entry as { customType?: unknown; data?: Partial<SpawnRecord & { sessionId: string }> | null };
-      // A forked session file also holds the entries of the session it came from.
-      if (customType !== SPAWNED_ENTRY || data?.sessionId !== ctx.sessionManager?.getSessionId()) continue;
-      if (typeof data?.agentName === "string" && typeof data.cwd === "string") addSpawn({ agentName: data.agentName, cwd: data.cwd });
-    }
-  };
+  const modesOf = (records: SpawnRecord[]) => strictestModes(...records.map(({ agentName, cwd }) => {
+    const agent = agentInput(agentName, cwd);
+    return { [agentDefinition(agent)?.names[0] ?? agentName]: resolveChildMode(agent) };
+  }));
+
   /**
    * Their modes by full name, looked up again each time, so an edited agent file
    * counts from the next start. One name can mean different agents in different
-   * directories: the strictest mode counts. A missing directory (a removed
-   * worktree) counts only when it is the agent's only one.
+   * directories: the strictest mode counts. A removed directory (a worktree)
+   * no longer does.
    */
-  const recordedModes = () => {
-    const modesOf = (records: SpawnRecord[]) => strictestModes(...records.map(({ agentName, cwd }) => {
-      const agent = agentInput(agentName, cwd);
-      return { [agentDefinition(agent)?.names[0] ?? agentName]: resolveChildMode(agent) };
-    }));
-    const records = [...spawned.values()];
-    return { ...modesOf(records.filter(({ cwd }) => !existsSync(cwd))), ...modesOf(records.filter(({ cwd }) => existsSync(cwd))) };
-  };
+  const recordedModes = () => modesOf([...spawned.values()].filter(({ cwd }) => existsSync(cwd)));
   const publishParentPolicy = () => {
     publishSpawnPolicy({ mode, agentModes: configAgentModes(childrenKeys), spawnedModes: recordedModes() });
   };
+
   /**
    * FS4 (D8): a child's own per-agent mode beats the inherited snapshot, which
    * beats the rules-on-bypass floor; flags and defaultMode stay ignored. A child
@@ -228,22 +211,28 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    */
   const setChildMode = (cwd: string) => {
     childModeWarning = undefined;
-    const pins = Object.values(strictestModes(configAgentModes(childrenKeys), handed?.agentModes, handed?.spawnedModes));
-    childMode = resolveChildMode({
+    /** This child's entry in a map by full name; without a name it might be any of them. */
+    const mine = (modes: Record<string, PermissionMode> = {}) => {
+      if (!childAgentName) return strictestMode(...Object.values(modes));
+      return Object.hasOwn(modes, childAgentName) ? modes[childAgentName] : undefined;
+    };
+    const pins = childAgentName ? undefined : mine(strictestModes(configAgentModes(childrenKeys), handed?.agentModes, handed?.spawnedModes));
+    const resolved = resolveChildMode({
       agentName: childAgentName,
       fullNameOnly: true,
       cwd,
       children: childrenKeys,
       policyModes: handed?.agentModes,
-      recorded: childAgentName && Object.hasOwn(handed?.spawnedModes ?? {}, childAgentName) ? handed?.spawnedModes?.[childAgentName] : undefined,
+      recorded: childAgentName ? mine(handed?.spawnedModes) : undefined,
       parentMode: handed?.mode,
-      inherited: childAgentName ? inheritedMode : strictestMode(inheritedMode, ...pins),
+      inherited: strictestMode(inheritedMode, pins),
       home,
       agentDir: getPiAgentDir(),
       onRemoved: (warning) => {
         childModeWarning = warning;
       },
     });
+    childMode = strictestMode(resolved, mine(boundModes))!;
   };
 
   /**
@@ -312,7 +301,6 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const cwd = resolve(ctx.cwd ?? process.cwd());
     const loaded = await reloadState(cwd);
     cache.clear();
-    restoreSpawned(ctx);
 
     if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(ctx.getSystemPrompt?.())) isChild = true;
     if (!isChild) {
@@ -484,8 +472,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   /**
    * FS4/#23 spawn gate, run before any prompt: refuse a spawn whose mode or
-   * Agent(name) rules cannot reach the child, and record the per-agent modes of
-   * the ones that go ahead.
+   * Agent(name) rules cannot reach the child. Collects the agents it would start
+   * in `starts`.
    */
   const checkSpawn = (
     toolName: string,
@@ -493,6 +481,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     targets: CanonicalTarget[],
     cwd: string,
     ctx: UiContext,
+    starts: SpawnRecord[],
   ): string | undefined => {
     if (toolName !== WORKFLOW_TOOL && !targets.some((target) => target.family === "agent")) return undefined;
     const offered = launchesOffered();
@@ -511,17 +500,13 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     for (const spawn of spawns) {
       const agent = agentInput(spawn.agent, spawnCwd(cwd, spawn.cwd));
       const childSpawnMode = resolveChildMode({ ...agent, onRemoved: (warning) => warnOnce(warning, ctx) });
-      if (spawn.agent && addSpawn({ agentName: spawn.agent, cwd: agent.cwd })) {
-        pi.appendEntry?.(SPAWNED_ENTRY, { agentName: spawn.agent, cwd: agent.cwd, sessionId: ctx.sessionManager?.getSessionId() });
-      }
+      if (spawn.agent) starts.push({ agentName: spawn.agent, cwd: agent.cwd });
       // A resumed child always runs in the background.
       if (childSpawnMode === "bypassPermissions" || resumed || (batch.length > 0 && offered)) continue;
       if (runsForeground(spawn.async, agent, agent.agentDir, !isChild)) {
         return foregroundReason(targets.find((target) => target.agent === spawn.agent) ?? targets[0]!, getModeMeta(childSpawnMode).label);
       }
     }
-    if (isChild) publishChildPolicy();
-    else publishParentPolicy();
     return undefined;
   };
 
@@ -530,19 +515,20 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    * the child's resolved mode snapshot into input.extensionBindings under our
    * namespace (config agentModes > agent frontmatter permissionMode > the
    * spawning session's CURRENT effective mode — the D8 snapshot; a child's own
-   * childMode, so grandchildren inherit through the chain). A batch carries the
-   * inherited mode only: its children apply their own agent's mode themselves.
+   * childMode, so grandchildren inherit through the chain). The
+   * mode of each agent the call names goes along as that child's upper bound; a
+   * batch's own `mode` is the inherited one.
    * Best-effort: a frozen input never breaks the spawn itself. Workflows get no
    * binding (pi-subagents refuses one on a workflow that resumes a child); the
    * spawn policy covers them.
    */
-  const allowAgentSpawn = (input: Record<string, unknown> | undefined, target: CanonicalTarget, cwd: string, ctx: UiContext) => {
+  const allowAgentSpawn = (input: Record<string, unknown> | undefined, target: CanonicalTarget, cwd: string, ctx: UiContext, starts: SpawnRecord[]) => {
     if (target.piTool !== "subagent") return;
     const batch = batchAgents(input);
     injectModeBinding(input, resolveChildMode({
       ...agentInput(batch.length > 0 ? undefined : target.agent, spawnCwd(cwd, input?.cwd)),
       onRemoved: (warning) => warnOnce(warning, ctx),
-    }));
+    }), modesOf(starts));
     if (!launchesOffered()) return;
     for (const { agent, task } of batch) {
       const key = launchKey(agent, task);
@@ -606,7 +592,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const denied = verdicts.find((verdict) => verdict.action === "deny");
     if (denied) return { block: true as const, reason: denied.safetyReason ?? denyReason(denied) };
 
-    const refused = checkSpawn(event.toolName, event.input, targets, cwd, ctx);
+    const starts: SpawnRecord[] = [];
+    const refused = checkSpawn(event.toolName, event.input, targets, cwd, ctx, starts);
     if (refused) return { block: true as const, reason: refused };
 
     const approved = takeApproval(event.toolName, event.input);
@@ -615,7 +602,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       const blocked = await settle(each, verdicts[index]!, ctx);
       if (blocked) return blocked;
     }
-    allowAgentSpawn(event.input, target, cwd, ctx);
+    for (const start of starts) spawned.set(JSON.stringify([start.agentName, start.cwd]), start);
+    if (starts.length > 0) (isChild ? publishChildPolicy : publishParentPolicy)();
+    allowAgentSpawn(event.input, target, cwd, ctx, starts);
     return undefined;
   });
 }

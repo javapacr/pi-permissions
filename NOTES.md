@@ -850,5 +850,5 @@ through `sendCustomMessage(..., {triggerTurn:true})` and never emits the event;
   mode of every agent this session itself started, pinned or not, and can only tighten what the child finds for
   itself. Merging them, recording pinned agents only, or passing records on to grandchildren each let a child
   run looser than its parent's view. Records are looked up again at every publish, so edited agent files count.
-  They are also kept as `pi-permissions/spawned` session entries, because `subagent_resume` after a restart does
-  not name the agent.
+- The binding of a `subagent` call also carries the resolved mode of each agent it names (`agents`), as an
+  upper bound. pi-subagents keeps it for a resume, also after a restart or `/new`, when no record is left.
