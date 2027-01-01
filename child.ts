@@ -89,6 +89,43 @@ export interface AgentOverrideInput {
   agentDir?: string;
   /** Extra dirs to scan FIRST (tests inject temp agent-definition dirs). */
   extraDirs?: string[];
+  /** Agents folder of the installed pi-subagents (packageAgentsDir); default: its npm location. */
+  builtinAgentsDir?: string | undefined;
+  /** Shared by the lookups of one tool call, so each agent file is read once. */
+  lookups?: Lookups | undefined;
+}
+
+export type Lookups = Map<string, unknown>;
+
+/** The value found earlier under this key, else a new one. */
+export function once<T>(lookups: Lookups | undefined, key: string, find: () => T): T {
+  if (!lookups) return find();
+  if (!lookups.has(key)) lookups.set(key, find());
+  return lookups.get(key) as T;
+}
+
+/** The frontmatter of an agent file; undefined when it is missing or unreadable. */
+export function readDefinition(filePath: string, lookups: Lookups | undefined): Record<string, string> | undefined {
+  return once(lookups, `file ${filePath}`, () => {
+    try {
+      return parseFrontmatter(readFileSync(filePath, "utf8"));
+    } catch {
+      return undefined;
+    }
+  });
+}
+
+/** The agents folder of the pi-subagents package that the file which registered the `subagent` tool belongs to. */
+export function packageAgentsDir(toolPath: string | undefined): string | undefined {
+  for (let dir = dirname(toolPath ?? ""); dirname(dir) !== dir; dir = dirname(dir)) {
+    try {
+      const { name } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { name?: unknown };
+      if (name === "pi-subagents") return join(dir, "agents");
+    } catch {
+      // no package.json here
+    }
+  }
+  return undefined;
 }
 
 /** Loosest last; the removed mode ranks with its fallback. */
@@ -130,7 +167,7 @@ export function configAgentModes(children: Record<string, unknown> | undefined):
  * permissionMode only: pi-subagents keeps it in names and aliases, and those
  * must match the names it spawns.
  */
-export function parseFrontmatter(content: string): Record<string, string> {
+function parseFrontmatter(content: string): Record<string, string> {
   const text = content.replace(/\r\n/g, "\n");
   if (!text.startsWith("---")) return {};
   const end = text.indexOf("\n---", 3);
@@ -209,7 +246,8 @@ function projectRoot(cwd: string, home: string): string | undefined {
  * pi-subagents' precedence where project definitions override user ones,
  * which override builtins). Project: `.pi/agents` (preferred) then legacy
  * `.agents` of the one project root. User: `~/.agents` (new) then `<agentDir>/agents` (legacy — honors
- * PI_CODING_AGENT_DIR). Builtin: the shared npm store copy of pi-subagents.
+ * PI_CODING_AGENT_DIR). Builtin: the installed pi-subagents, where the caller
+ * knows it, else the shared npm store copy.
  */
 export function agentOverrideDirs(input: AgentOverrideInput): string[] {
   const home = input.home ?? homedir();
@@ -228,7 +266,7 @@ export function agentOverrideDirs(input: AgentOverrideInput): string[] {
 
   push(join(home, ".agents"));
   push(join(getPiAgentDirSafe(input.agentDir), "agents"));
-  push(join(getPiAgentDirSafe(input.agentDir), "npm", "node_modules", "pi-subagents", "agents"));
+  push(input.builtinAgentsDir ?? join(getPiAgentDirSafe(input.agentDir), "npm", "node_modules", "pi-subagents", "agents"));
 
   return dirs.filter((d) => existsSync(d));
 }
@@ -284,27 +322,15 @@ export function agentDefinition(
 ): { names: string[]; fields: Record<string, string>; filePath: string } | undefined {
   if (!input.agentName) return undefined;
   const wanted = input.agentName;
-  const found = agentOverrideDirs(input).flatMap((dir) => definitionFiles(dir).reverse().flatMap((filePath) => {
-    try {
-      const fields = parseFrontmatter(readFileSync(filePath, "utf8"));
-      const names = definitionNames(fields);
-      return names ? [{ ...names, fields, filePath }] : [];
-    } catch {
-      return []; // unreadable file
-    }
-  }));
+  const found = once(input.lookups, `agents ${input.cwd}`, () => agentOverrideDirs(input).flatMap((dir) => definitionFiles(dir).reverse().flatMap((filePath) => {
+    const fields = readDefinition(filePath, input.lookups);
+    const names = fields && definitionNames(fields);
+    return names ? [{ ...names, fields, filePath }] : [];
+  })));
   const match = found.find(({ full }) => full === wanted)
     ?? (input.fullNameOnly ? undefined : found.find(({ local }) => local === wanted)
       ?? found.find(({ aliases }) => aliases.includes(wanted)));
   return match && { names: [...new Set([match.full, match.local, ...match.aliases])], fields: match.fields, filePath: match.filePath };
-}
-
-/**
- * `permissionMode` frontmatter override for the named agent. Unknown keys are
- * inert to pi-subagents itself.
- */
-export function frontmatterAgentMode(input: AgentOverrideInput): PermissionMode | undefined {
-  return validModeOrUndefined(agentDefinition(input)?.fields["permissionMode"]);
 }
 
 export type ResolveModeInput = AgentOverrideInput & {

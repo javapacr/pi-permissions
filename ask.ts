@@ -82,6 +82,8 @@ export type ResolveAskOptions = {
   riskLists?: RiskLists;
   /** Notified after a scoped persist; receives (spec, file). */
   onPersist?: (spec: string, file: string) => void;
+  /** Called when a dialog was shown and closed; files may have changed while it was open. */
+  onDialogClosed?: () => void;
 };
 
 /**
@@ -113,6 +115,7 @@ export async function resolveAsk(opts: ResolveAskOptions): Promise<AskResult> {
     home: opts.home,
     ...opts.riskLists,
   }), askOptions(opts.matchedRule));
+  opts.onDialogClosed?.();
 
   switch (choice) {
     case "Allow now":

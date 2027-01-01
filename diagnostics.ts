@@ -126,7 +126,7 @@ export function renderChildrenSection(state: DiagnosticsState): string[] {
   lines.push(`Inheritance channel: ACTIVE — children spawned from this session inherit the current mode at spawn (snapshot, not live-tracked)`);
   lines.push(`Children currently inherit: ${getModeMeta(state.mode).label} (${state.mode})`);
   if (agentModes && Object.keys(agentModes).length > 0) {
-    lines.push(`Per-agent overrides (children.agentModes — beat inheritance):`);
+    lines.push(`Per-agent overrides (children.agentModes — beat inheritance; in tasks and chain only a stricter one counts):`);
     for (const [agent, mode] of Object.entries(agentModes)) {
       const shown = mode === REMOVED_MODE ? `${REMOVED_MODE_FALLBACK} (was ${REMOVED_MODE})` : String(mode);
       lines.push(`  ${agent}: ${shown}`);

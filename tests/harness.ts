@@ -33,6 +33,8 @@ export type HarnessOptions = {
   env?: Record<string, string>;
   /** Tools pi.getAllTools() reports; default: pi-subagents' launch offer is registered. */
   tools?: string[];
+  /** File pi reports as the source of those tools: the pi-subagents extension that registered them. */
+  toolsPath?: string;
   /** ctx.getSystemPrompt() result. */
   systemPrompt?: string;
   /** Session directory relative to the home directory; default: a separate temp dir. */
@@ -112,7 +114,7 @@ export function boot(opts: HarnessOptions = {}) {
       registrations.flags.push(name);
     },
     getFlag: (name: string) => opts.flags?.[name],
-    getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name })),
+    getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name, ...(opts.toolsPath ? { sourceInfo: { path: opts.toolsPath } } : {}) })),
     registerCommand: (name: string, def: { handler: (args: any, ctx: any) => Promise<void> }) => {
       registrations.commands.push(name);
       commandHandlers.set(name, def.handler);

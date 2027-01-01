@@ -6,10 +6,10 @@
  * to a strict mode, so what this finds still counts, but it can only tighten.
  */
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { configAgentModes, currentMode, getPiAgentDirSafe, parseFrontmatter, validModeOrUndefined, type AgentOverrideInput } from "./child.ts";
+import { configAgentModes, currentMode, getPiAgentDirSafe, once, readDefinition, validModeOrUndefined, type AgentOverrideInput } from "./child.ts";
 import type { PermissionMode } from "./modes.ts";
 
 function agentDirs(input: AgentOverrideInput): string[] {
@@ -24,22 +24,20 @@ function agentDirs(input: AgentOverrideInput): string[] {
   return [...new Set(dirs)].filter((dir) => existsSync(dir));
 }
 
+function definitionEntries(dir: string): string[] {
+  try {
+    return readdirSync(dir).filter((entry) => entry.toLowerCase().endsWith(".md"));
+  } catch {
+    return []; // unreadable dir
+  }
+}
+
 function filePin(input: AgentOverrideInput, agentName: string): PermissionMode | undefined {
-  for (const dir of agentDirs(input)) {
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(dir).filter((entry) => entry.toLowerCase().endsWith(".md"));
-    } catch {
-      // unreadable dir
-    }
+  const dirs = once(input.lookups, `earlier ${input.cwd}`, () => agentDirs(input).map((dir) => ({ dir, entries: definitionEntries(dir) })));
+  for (const { dir, entries } of dirs) {
     for (const entry of new Set([`${agentName}.md`, ...entries])) {
-      let content: string;
-      try {
-        content = readFileSync(join(dir, entry), "utf8");
-      } catch {
-        continue; // missing or unreadable file
-      }
-      const fields = parseFrontmatter(content);
+      const fields = readDefinition(join(dir, entry), input.lookups);
+      if (!fields) continue; // missing or unreadable file
       const aliases = (fields["aliases"] ?? fields["alias"] ?? "").split(",").map((alias) => alias.trim());
       const names = [basename(entry).replace(/\.md$/i, ""), fields["name"], ...aliases];
       // The first matching file decides, also when it sets no mode.

@@ -17,7 +17,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   BINDINGS_NAMESPACE,
-  frontmatterAgentMode,
   readInheritedMode,
   resolveChildMode,
 } from "../child.ts";
@@ -74,7 +73,8 @@ test("resolveChildMode: config agentModes beats frontmatter beats inherited", ()
   }
 });
 
-test("frontmatterAgentMode: shadowed lower-precedence definition cannot leak its mode (first MATCH terminates)", () => {
+// Without a mode in the agent file these fall through to the bypass floor; no file here sets bypass.
+test("agent file mode: shadowed lower-precedence definition cannot leak its mode (first MATCH terminates)", () => {
   const dirX = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   const dirY = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   try {
@@ -82,30 +82,30 @@ test("frontmatterAgentMode: shadowed lower-precedence definition cannot leak its
     writeFileSync(join(dirY, "worker.md"), `---\nname: worker\ndescription: user-level worker\npermissionMode: default\n---\n`);
     const base = { cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4" };
     assert.equal(
-      frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dirX, dirY] }),
-      undefined,
+      resolveChildMode({ ...base, agentName: "worker", extraDirs: [dirX, dirY] }),
+      "bypassPermissions",
       "project match without a mode shadows the user definition (pi-subagents name resolution)",
     );
     // control: reversed order → the user-level mode DOES apply
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dirY, dirX] }), "default");
+    assert.equal(resolveChildMode({ ...base, agentName: "worker", extraDirs: [dirY, dirX] }), "default");
   } finally {
     rmSync(dirX, { recursive: true, force: true });
     rmSync(dirY, { recursive: true, force: true });
   }
 });
 
-test("frontmatterAgentMode: YAML-quoted permissionMode values parse", () => {
+test("agent file mode: YAML-quoted permissionMode values parse", () => {
   const dir = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   try {
     writeFileSync(join(dir, "worker.md"), `---\nname: worker\ndescription: d\npermissionMode: "acceptEdits"\n---\n`);
     const base = { cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4" };
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dir] }), "acceptEdits");
+    assert.equal(resolveChildMode({ ...base, agentName: "worker", extraDirs: [dir] }), "acceptEdits");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("frontmatterAgentMode: frontmatter name and alias matching, not the file name; invalid values ignored; first dir wins", () => {
+test("agent file mode: frontmatter name and alias matching, not the file name; invalid values ignored; first dir wins", () => {
   const dirA = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   const dirB = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   try {
@@ -113,13 +113,13 @@ test("frontmatterAgentMode: frontmatter name and alias matching, not the file na
     writeFileSync(join(dirA, "broken.md"), `---\nname: broken\ndescription: d\npermissionMode: not-a-mode\n---\n`);
     writeFileSync(join(dirB, "builder.md"), `---\nname: builder\ndescription: d\npermissionMode: default\n---\n`);
     const base = { cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4" };
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "impl", extraDirs: [dirA] }), undefined, "the file name is not a name");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "ghost", extraDirs: [dirA] }), undefined, "absent agent → no match anywhere");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "builder", extraDirs: [dirA] }), "acceptEdits", "frontmatter name match");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dirA] }), "acceptEdits", "alias match");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "coder", extraDirs: [dirA] }), "acceptEdits", "second alias match");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "broken", extraDirs: [dirA] }), undefined, "invalid mode value ignored");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "builder", extraDirs: [dirA, dirB] }), "acceptEdits", "first dir wins over later");
+    assert.equal(resolveChildMode({ ...base, agentName: "impl", extraDirs: [dirA] }), "bypassPermissions", "the file name is not a name");
+    assert.equal(resolveChildMode({ ...base, agentName: "ghost", extraDirs: [dirA] }), "bypassPermissions", "absent agent → no match anywhere");
+    assert.equal(resolveChildMode({ ...base, agentName: "builder", extraDirs: [dirA] }), "acceptEdits", "frontmatter name match");
+    assert.equal(resolveChildMode({ ...base, agentName: "worker", extraDirs: [dirA] }), "acceptEdits", "alias match");
+    assert.equal(resolveChildMode({ ...base, agentName: "coder", extraDirs: [dirA] }), "acceptEdits", "second alias match");
+    assert.equal(resolveChildMode({ ...base, agentName: "broken", extraDirs: [dirA] }), "bypassPermissions", "invalid mode value ignored");
+    assert.equal(resolveChildMode({ ...base, agentName: "builder", extraDirs: [dirA, dirB] }), "acceptEdits", "first dir wins over later");
   } finally {
     rmSync(dirA, { recursive: true, force: true });
     rmSync(dirB, { recursive: true, force: true });

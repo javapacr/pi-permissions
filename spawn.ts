@@ -74,12 +74,35 @@ export function handedPolicy(policy: SpawnPolicy | undefined): Handed | undefine
   return policy?.pid === process.pid && policy.upstream !== undefined ? policy.upstream ?? undefined : policy;
 }
 
-export function publishSpawnPolicy(policy: Omit<SpawnPolicy, "pid">): void {
-  process.env[SPAWN_POLICY_ENV] = JSON.stringify({ pid: process.pid, ...policy });
+/**
+ * What each session in this process published last, the latest at the end.
+ * Kept on globalThis because every session loads its own copy of this module.
+ */
+function publishedPolicies(): Map<symbol, string> {
+  const store = globalThis as { [key: symbol]: Map<symbol, string> | undefined };
+  return store[Symbol.for("pi-permissions.published-policies")] ??= new Map();
 }
 
-export function clearSpawnPolicy(): void {
+/** `session` identifies the publisher, for a session that shares its process with its parent or foreground children. */
+export function publishSpawnPolicy(policy: Omit<SpawnPolicy, "pid">, session?: symbol): void {
+  const raw = JSON.stringify({ pid: process.pid, ...policy });
+  process.env[SPAWN_POLICY_ENV] = raw;
+  if (!session) return;
+  publishedPolicies().delete(session); // moves it to the end
+  publishedPolicies().set(session, raw);
+}
+
+/** A top-level session ends. */
+export function clearSpawnPolicy(session: symbol): void {
+  publishedPolicies().delete(session);
   if (readSpawnPolicy()?.pid === process.pid) delete process.env[SPAWN_POLICY_ENV];
+}
+
+/** A foreground child ends: the latest policy of the sessions still running counts again. */
+export function withdrawSpawnPolicy(session: symbol): void {
+  publishedPolicies().delete(session);
+  const latest = [...publishedPolicies().values()].at(-1);
+  if (latest !== undefined) process.env[SPAWN_POLICY_ENV] = latest;
 }
 
 const ACTIVE_AGENT = /<active_agent name="([^"]*)"\/>/;

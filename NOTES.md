@@ -353,7 +353,7 @@ Date: 2026-08-28 (system clock) · Charge: `~/.pi/tmp/fs4-charge.md`
     child-side (post-decode) → idempotent double-resolution, and the
     override still applies when the parent session doesn't run this
     extension at all.
-  - `frontmatterAgentMode` (superseded by #23: `agentDefinition` in child.ts
+  - `frontmatterAgentMode` (removed in #23: `agentDefinition` in child.ts
     picks the file pi-subagents runs, git-root policy included; the lookup
     described here lives on in earlier-pins.ts, where it can only tighten):
     light agent-definition scan (project
@@ -844,7 +844,7 @@ through `sendCustomMessage(..., {triggerTurn:true})` and never emits the event;
   publishes its own mode for its children, and a sibling loading later must not inherit that.
 - The agent's name is read in `before_agent_start` from `systemPromptOptions`, append part first:
   in append mode `customPrompt` is the project's SYSTEM.md.
-- Live check on the final code: `tasks` and `subagent_workflow` children pinned to `default` were blocked
+- Live check on the first version (92e56a9; PR #31's proof comments hold the later runs): `tasks` and `subagent_workflow` children pinned to `default` were blocked
   (also with a bypass binding forged by the script), the `Agent(name)`-denied and the foreground child did
   not start, and unpinned children ran.
 - `agentModes` and `spawnedModes` are separate in the policy: the first is config; the second holds the resolved
@@ -857,4 +857,12 @@ through `sendCustomMessage(..., {triggerTurn:true})` and never emits the event;
   agent it starts, against `Agent` deny and ask rules only. Judging it by agent alone let allow rules and
   session approvals for an agent skip prompts that were there before.
 - Known limit (#35): an approved `tasks` call that dies before its launches leaves its approvals until the next
-  mode change or reload; a later workflow child with the same agent and task text then skips an `Agent` ask rule.
+  mode change or a reload that changes a deny or ask rule; a later workflow child with the same agent and task text then skips an `Agent` ask rule.
+- Agent files are read once per tool call (`lookups`). The cache is emptied after a dialog closes: a file tightened
+  while the prompt was open must count for the start, as it did before the cache.
+- pi-subagents' own agents folder comes from the package that registered the `subagent` tool, so an alias resolves in
+  any install. Only the starting session looks there. A child that also did would find an unpinned file of its name in
+  a worktree and lose a looser mode its parent recorded.
+- Sessions sharing one process register what they publish on `globalThis`, so a foreground child that ends can hand
+  the variable back to the latest session still running, its parent's later changes included. Children in a runner
+  process don't: a sibling loading later needs the `upstream` of whatever was published.

@@ -62,11 +62,14 @@ import {
   agentDefinition,
   configAgentModes,
   injectModeBinding,
+  once,
+  packageAgentsDir,
   readBoundModes,
   readInheritedMode,
   resolveChildMode,
   strictestMode,
   strictestModes,
+  type Lookups,
 } from "./child.ts";
 import { earlierPin } from "./earlier-pins.ts";
 import {
@@ -87,6 +90,7 @@ import {
   runsForeground,
   spawnTargets,
   unseenAgentsReason,
+  withdrawSpawnPolicy,
   type SpawnPolicy,
 } from "./spawn.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
@@ -136,8 +140,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const bindingMode = readInheritedMode();
   const inheritedMode = strictestMode(bindingMode, handed?.mode);
   const boundModes = readBoundModes();
+  /** Identifies this session among those publishing a policy in this process; a child's own process has no parent to restore. */
+  const session = ownProcessChild ? undefined : Symbol("session");
   // Strict until session_start: pi-subagents can auto-resume a workflow before our handler has run.
-  if (!isChild && spawnPolicy?.pid !== process.pid) publishSpawnPolicy({ mode: "default", agentModes: {} });
+  if (!isChild && spawnPolicy?.pid !== process.pid) publishSpawnPolicy({ mode: "default", agentModes: {} }, session);
   const envAgentName = process.env[CHILD_AGENT_ENV]?.trim() || undefined;
   let childAgentName = envAgentName;
   /**
@@ -179,6 +185,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const batchLimits = new Map<string, PermissionMode>();
   const launchKey = (agent: unknown, task: unknown) => JSON.stringify([agent, task]);
 
+  /** Agent files read so far: emptied for each tool call and whenever they may have changed since. */
+  const lookups: Lookups = new Map();
+
   const reloadState = async (cwd: string) => {
     const loaded = await loadRules({ cwd });
     rules = loaded.rules;
@@ -204,6 +213,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     };
     dangerLists = { blockPatterns: loaded.floor.blockPatterns, dangerLabels: loaded.floor.dangerLabels };
     childrenKeys = loaded.keys.children;
+    lookups.clear();
     return loaded;
   };
 
@@ -251,7 +261,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     };
   };
   const publishParentPolicy = () => {
-    publishSpawnPolicy({ mode, agentModes: configAgentModes(childrenKeys), ...startedAgents() });
+    publishSpawnPolicy({ mode, agentModes: configAgentModes(childrenKeys), ...startedAgents() }, session);
   };
 
   /**
@@ -271,7 +281,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       if (!childAgentName) return strictestMode(...Object.values(modes));
       return Object.hasOwn(modes, childAgentName) ? modes[childAgentName] : undefined;
     };
-    const pins = childAgentName ? undefined : mine(strictestModes(configAgentModes(childrenKeys), handed?.agentModes, handed?.spawnedModes));
+    const strictest = childAgentName ? undefined : mine(strictestModes(configAgentModes(childrenKeys), handed?.agentModes, handed?.spawnedModes));
+    const pins = strictest && currentMode(strictest, "strictest mode in children.agentModes or of a started agent", onRemoved);
     const resolved = resolveChildMode({
       agentName: childAgentName,
       fullNameOnly: true,
@@ -314,7 +325,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       spawnedModes: foreign ? capped(recorded) : recorded,
       ...(Object.keys(startedAs).length > 0 ? { startedAs } : {}),
       upstream: handed ?? null,
-    });
+    }, session);
     published = process.env[SPAWN_POLICY_ENV];
   };
 
@@ -351,6 +362,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     agentCache.clear();
     approvedLaunches.clear();
     batchLimits.clear();
+    lookups.clear();
     publishParentPolicy();
 
     ctx.ui.notify(`Permission mode: ${getModeMeta(mode).label}`, "info");
@@ -424,12 +436,13 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       childAgentName = agentName;
       setChildMode(resolve(ctx.cwd ?? process.cwd()));
     }
+    lookups.clear();
     publishChildPolicy();
   });
 
   pi.on("session_shutdown", async () => {
     watcher.stop();
-    if (!isChild) clearSpawnPolicy();
+    if (session) (isChild ? withdrawSpawnPolicy : clearSpawnPolicy)(session);
   });
 
   if (!isChild) {
@@ -517,6 +530,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       cache: approvals,
       home,
       riskLists: dangerLists,
+      onDialogClosed: () => lookups.clear(),
       onPersist: (spec, file) => {
         // Add the persisted rule to the live set so it takes effect from the
         // next call without a restart (session cache covers this key now).
@@ -536,6 +550,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     inherited: isChild ? childMode : mode,
     home,
     agentDir: getPiAgentDir(),
+    builtinAgentsDir: once(lookups, "built-in agents", () =>
+      packageAgentsDir(pi.getAllTools?.().find((tool) => tool.name === "subagent")?.sourceInfo?.path)),
+    lookups,
   });
   /** pi-subagents looks the agent up in the child's own directory. */
   const spawnCwd = (cwd: string, own: unknown) => (typeof own === "string" ? resolve(cwd, own) : cwd);
@@ -651,6 +668,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   pi.on("tool_call", async (event, ctx) => {
     const cwd = resolve(ctx.cwd ?? process.cwd());
     if (!rulesLoaded) await reloadState(cwd); // defensive: call before session_start
+    lookups.clear();
 
     // FS5 hot-reload: a watched rule/config/registry file changed since the
     // last call — re-read everything (also rebuilds the MCP registry), clear
