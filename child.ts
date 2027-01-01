@@ -59,6 +59,8 @@ export function readInheritedMode(env: EnvLike = process.env): PermissionMode | 
 export interface AgentOverrideInput {
   /** Agent name from the spawn, or in a child from its system prompt. */
   agentName: string | undefined;
+  /** A child looking itself up: its name is already the full one, so short names and aliases are other agents. */
+  fullNameOnly?: boolean;
   cwd: string;
   /** pi-permissions `children` config key (loader `keys.children`). */
   children?: Record<string, unknown>;
@@ -123,8 +125,11 @@ function parseFrontmatter(content: string): Record<string, string> {
       // YAML-quoted scalars ("x" / 'x') — strip one matching layer.
       const quoted = value.match(/^(["'])([\s\S]*)\1$/);
       fields[match[1]!] = quoted ? quoted[2]!.trim() : value;
-      // An indented block: its text is not read, only that there is some.
-      if (match[1] === "description" && !raw && /^\s+\S/.test(lines[index + 1] ?? "")) fields["description"] = "(block)";
+      // A block description: its text is not read, only whether there is some.
+      if (match[1] === "description" && /^([>|]-?)?$/.test(raw)) {
+        const next = lines.slice(index + 1).find((rest) => rest.trim() && (raw || !rest.trim().startsWith("#")));
+        fields["description"] = /^\s/.test(next ?? "") ? "(block)" : "";
+      }
     }
   }
   return fields;
@@ -256,22 +261,22 @@ function isDirectory(path: string): boolean {
  */
 export function agentDefinition(
   input: AgentOverrideInput,
-): { names: string[]; fields: Record<string, string> } | undefined {
+): { names: string[]; fields: Record<string, string>; filePath: string } | undefined {
   if (!input.agentName) return undefined;
   const wanted = input.agentName;
   const found = agentOverrideDirs(input).flatMap((dir) => definitionFiles(dir).reverse().flatMap((filePath) => {
     try {
       const fields = parseFrontmatter(readFileSync(filePath, "utf8"));
       const names = definitionNames(fields);
-      return names ? [{ ...names, fields }] : [];
+      return names ? [{ ...names, fields, filePath }] : [];
     } catch {
       return []; // unreadable file
     }
   }));
   const match = found.find(({ full }) => full === wanted)
-    ?? found.find(({ local }) => local === wanted)
-    ?? found.find(({ aliases }) => aliases.includes(wanted));
-  return match && { names: [...new Set([match.full, match.local, ...match.aliases])], fields: match.fields };
+    ?? (input.fullNameOnly ? undefined : found.find(({ local }) => local === wanted)
+      ?? found.find(({ aliases }) => aliases.includes(wanted)));
+  return match && { names: [...new Set([match.full, match.local, ...match.aliases])], fields: match.fields, filePath: match.filePath };
 }
 
 /**

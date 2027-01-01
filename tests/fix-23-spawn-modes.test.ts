@@ -270,6 +270,67 @@ test("#23 an agent pinned looser than its parent keeps that pin, whatever was st
   }
 });
 
+test("#23 a child does not take another agent's file for its own", async () => {
+  const others = ["name: reviewer\naliases: worker", "name: worker\npackage: team"];
+  for (const other of others) {
+    for (const [pin, agentModes] of [["\npermissionMode: bypassPermissions", {}], ["", { reviewer: "bypassPermissions", "team.worker": "bypassPermissions" }]] as const) {
+      await childOf({ projectConfig: { children: { agentModes } } }, async (h) => {
+        h.writeAgentDef("worker.md", { name: "worker", permissionMode: "default" });
+        assert.equal(await h.toolCall("subagent", { ...task("worker"), worktree: true }), undefined);
+      }, { agent: "worker" }, async (h) => {
+        h.write(".agents/r.md", agentFile(other + pin));
+        await h.agentStart({ customPrompt: tag("worker") });
+        assert.equal(await bashBlocked(h), true, other + pin);
+      });
+    }
+  }
+});
+
+test("#23 an edited permissionMode counts from the next start", async () => {
+  await withHarness({}, async (h) => {
+    await h.sessionStart();
+    const record = async (pin?: string) => {
+      h.writeAgentDef("worker.md", { name: "worker", ...(pin ? { permissionMode: pin } : {}) });
+      assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+      return readSpawnPolicy()?.spawnedModes;
+    };
+    assert.deepEqual(await record("default"), { worker: "default" });
+    assert.deepEqual(await record("bypassPermissions"), { worker: "bypassPermissions" });
+    assert.deepEqual(await record("acceptEdits"), { worker: "acceptEdits" });
+    assert.deepEqual(await record(), {});
+  });
+});
+
+test("#23 the stricter of a child's own file and its recorded mode counts", async () => {
+  const policy = (mode: string, recorded: string) => JSON.stringify({ pid: 1, mode, agentModes: {}, spawnedModes: { worker: recorded } });
+  for (const [mode, recorded, fields] of [
+    ["bypassPermissions", "bypassPermissions", "name: worker\npermissionMode: default"],
+    ["default", "bypassPermissions", "name: worker"],
+  ] as const) {
+    await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: policy(mode, recorded) } }, async (h) => {
+      h.write(".pi/agents/worker.md", agentFile(fields));
+      await h.sessionStart();
+      await h.agentStart({ customPrompt: tag("worker") });
+      assert.equal(await bashBlocked(h), true, fields);
+    });
+  }
+});
+
+test("#23 a sibling in the same runner gets what the parent handed down, not the first child's modes", async () => {
+  const top = JSON.stringify({ pid: 1, mode: "bypassPermissions", agentModes: { scout: "default" }, spawnedModes: { worker: "default" } });
+  await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: top }, projectConfig: { children: { agentModes: { lead: "default", worker: "bypassPermissions" } } } }, async (h) => {
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: tag("first") });
+    for (const [agent, blocked] of [["worker", true], ["scout", true], ["lead", false]] as const) {
+      await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! } }, async (sibling) => {
+        await sibling.sessionStart();
+        await sibling.agentStart({ customPrompt: tag(agent) });
+        assert.equal(await bashBlocked(sibling), blocked, agent);
+      });
+    }
+  });
+});
+
 test("#23 a recorded mode tightens the agent file a child sees", async () => {
   await childOf({}, async (h) => {
     h.writeAgentDef("worker.md", { name: "worker", permissionMode: "default" });
@@ -307,6 +368,9 @@ test("#23 the agent file is the one pi-subagents runs", async () => {
     ["config for a file name", { ".pi/agents/worker.md": agentFile(`name: helper\n${pin}`) }, "helper", "default", { worker: "bypassPermissions" }],
     ["the last file of a dir wins", { ".pi/agents/a.md": agentFile("name: worker"), ".pi/agents/b.md": agentFile(`name: worker\n${pin}`) }, "worker", "default"],
     ["files of a dir in locale order", { ".pi/agents/worker.md": agentFile(`name: worker\n${pin}`), ".pi/agents/worker_old.md": agentFile("name: worker"), ".pi/agents/z.MD": agentFile("name: worker") }, "worker", "default"],
+    ["a block description after a gap", { ".pi/agents/a.md": `---\nname: worker\ndescription:\n\n# note\n  text\n${pin}\n---\n` }, "worker", "default"],
+    ["an empty block description", { ".pi/agents/a.md": agentFile(`name: worker\n${pin}`), ".pi/agents/b.md": "---\nname: worker\ndescription: >\nmodel: x\n---\n" }, "worker", "default"],
+    ["an invalid package", { ".pi/agents/a.md": agentFile(`name: worker\n${pin}`), ".pi/agents/b.md": agentFile("name: worker\npackage: '!'") }, "worker", "default"],
     ["an empty description", { ".pi/agents/a.md": agentFile(`name: worker\n${pin}`), ".pi/agents/b.md": "---\nname: worker\ndescription:\n---\n" }, "worker", "default"],
     ["a dot folder and a folder named like a file", { ".pi/agents/.team/a.md": agentFile(`name: worker\n${pin}`), ".pi/agents/x.md/b.md": agentFile(`name: lead\n${pin}`) }, "worker", "default"],
     ["a folder named like a file", { ".pi/agents/x.md/b.md": agentFile(`name: lead\n${pin}`) }, "lead", "default"],
