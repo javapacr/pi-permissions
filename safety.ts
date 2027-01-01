@@ -578,11 +578,14 @@ type Realpath = {
   of(absolute: string): string;
   /** The real path of a directory entry, or undefined when it does not exist. */
   existing(absolute: string): string | undefined;
+  /** A path looked up so far that leads past the kernel's limit (see isTooDeepToResolve). */
+  tooDeep?: string;
 };
 
 /** {@link realpathLenient} for the many paths in one bash command: walks down
  * from the root, memoized, and stops at the first missing directory. Paths
- * beneath an automount root are compared as written. */
+ * beneath an automount root are compared as written. Like realpathLenient, it
+ * returns data-volume paths as their normal path (#24). */
 function wordRealpath(): Realpath {
   const known = new Map<string, { real: string; exists: boolean }>();
   const lookup = (p: string, realParent: string): { real: string; exists: boolean } => {
@@ -590,16 +593,21 @@ function wordRealpath(): Realpath {
     if (found === undefined) {
       found = { real: join(realParent, basename(p)), exists: false };
       try {
-        if (lstatSync(p, { throwIfNoEntry: false }) !== undefined) found = { real: realpathSync.native(p), exists: true };
-      } catch {
+        if (lstatSync(p, { throwIfNoEntry: false }) !== undefined) {
+          found = { real: stripDataVolume(realpathSync.native(p)), exists: true };
+        }
+      } catch (error) {
         found.real = realpathLenient(p); // unreadable, or a dangling symlink
+        // Every folder above exists, so a shell that did `cd` there can still open a path the kernel refuses in full.
+        const refused = (error as NodeJS.ErrnoException).code === "ENAMETOOLONG" && Buffer.byteLength(basename(p)) <= 255;
+        if (refused || isTooDeepToResolve(p)) realpath.tooDeep = p;
       }
       known.set(p, found);
     }
     return found;
   };
   const walk = (p: string): { real: string; exists: boolean } => {
-    if (AUTOMOUNT.test(p) || p.length > 4096) return { real: p, exists: false };
+    if (AUTOMOUNT.test(p) || p.length > 4096) return { real: stripDataVolume(p), exists: false };
     let real = "/";
     for (let end = p.indexOf("/", 1); end > 0; end = p.indexOf("/", end + 1)) {
       const dir = lookup(p.slice(0, end), real);
@@ -608,31 +616,33 @@ function wordRealpath(): Realpath {
     }
     return lookup(p, real);
   };
-  return {
+  const realpath: Realpath = {
     of: (p) => walk(p).real,
     existing: (p) => {
       const found = walk(p);
       return found.exists ? found.real : undefined;
     },
   };
+  return realpath;
 }
 
 /** `path` with each `..` applied to the real directory before it, as the kernel
- * does: `link/..` is the parent of what `link` points to. Undefined when it has
- * no `..`, or when a directory on the way is missing, a glob or unknown. */
+ * does: `link/..` is the parent of what `link` points to. What follows the first
+ * glob is kept as text. Undefined when it has no `..`, or when a directory on
+ * the way is missing or unknown. */
 function kernelPath(path: string, cwd: string | undefined, realpath: Realpath): string | undefined {
   if (!/(?:^|\/)\.\.(?:\/|$)/.test(path) || path.startsWith(DYNAMIC) || path.length > 4096) return undefined;
-  if (!path.startsWith("/") && cwd === undefined) return undefined;
+  const absolute = path.startsWith("/");
+  if (!absolute && (cwd === undefined || hasGlob(cwd))) return undefined;
   const segments = path.split("/").filter((segment) => segment !== "" && segment !== ".");
-  const last = segments.pop()!;
-  if (segments.some((segment) => hasGlob(segment)) || (!path.startsWith("/") && hasGlob(cwd!))) return undefined;
-  let dir = path.startsWith("/") ? "/" : realpath.existing(unmask(cwd!));
+  const firstGlob = segments.findIndex((segment) => hasGlob(segment));
+  const rest = segments.splice(firstGlob < 0 ? segments.length - 1 : firstGlob);
+  let dir = absolute ? "/" : realpath.existing(unmask(cwd!));
   for (const segment of segments) {
     if (dir === undefined) return undefined; // the kernel fails here too
     dir = segment === ".." ? dirname(dir) : realpath.existing(join(dir, unmask(segment)));
   }
-  if (dir === undefined) return undefined;
-  return last === ".." ? mask(dirname(dir)) : join(mask(dir), last);
+  return dir === undefined ? undefined : join(mask(dir), ...rest);
 }
 
 /** Glob path `abs` with the directories before its first glob resolved. */
@@ -648,21 +658,22 @@ function realGlob(abs: string, realpath: Realpath): string | undefined {
 function candidates(path: string, cwd: string | undefined, realpath: Realpath): string[] {
   const abs = absolutePath(path, cwd);
   const found = [abs, abs && realGlob(abs, realpath), kernelPath(path, cwd, realpath)];
+  // macOS's bash 3.2 lets `.*` match `..` too.
+  const segments = path.split("/");
+  const upward = segments.findIndex((segment, i) => i < segments.length - 1 && hasGlob(segment) && globSegmentMatches(segment, ".."));
+  if (upward >= 0) found.push(absolutePath([...segments.slice(0, upward), "..", ...segments.slice(upward + 1)].join("/"), cwd));
   return [...new Set(found.filter((p) => p !== undefined))];
 }
 
-/** A configured floor path in the forms a target can equal: as written and by
- * realpath, case-folded when its filesystem folds case. */
+/** A configured floor path in the forms a target can equal: as written, by
+ * realpath and through the macOS data volume (which a glob can spell, #24),
+ * case-folded when its filesystem folds case. */
 type FloorEntry = { path: string; forms: string[]; fold: boolean };
 
 function floorEntry(path: string, foldCache: Map<string, boolean>, realpath: Realpath): FloorEntry {
   const real = realpath.of(path);
-  let fold = AUTOMOUNT.test(real) ? true : foldCache.get(real);
-  if (fold === undefined) {
-    fold = isCaseInsensitiveFs(real);
-    foldCache.set(real, fold);
-  }
-  const forms = [...new Set([path, real])];
+  const fold = AUTOMOUNT.test(real) || foldsCase(real, foldCache);
+  const forms = [...new Set([path, real, join(DATA_VOLUME, real).replace(/\/$/, "")])];
   return { path, forms: fold ? forms.map(foldName) : forms, fold };
 }
 
@@ -684,10 +695,11 @@ function checkShellWords(
   }
 
   const realpath = wordRealpath();
+  const entryRealpath = wordRealpath(); // apart, so that only words set `tooDeep`
   let critical: FloorEntry[] | undefined;
   for (const cmd of commands) {
     for (const target of recursiveRmTargets(cmd)) {
-      critical ??= opts.criticalDeletePaths.map((p) => floorEntry(trimTrailingSlashes(expandHome(p, opts.home)), foldCache, realpath));
+      critical ??= opts.criticalDeletePaths.map((p) => floorEntry(trimTrailingSlashes(expandHome(p, opts.home)), foldCache, entryRealpath));
       const hit = criticalTarget(target, cmd.cwd, critical, realpath);
       if (hit !== undefined) return `critical rm -rf — rm -rf ${hit} — recursive delete of a critical path`;
     }
@@ -696,7 +708,7 @@ function checkShellWords(
     if (catastrophe) return `catastrophic command (${catastrophe.description})`;
   }
 
-  const entries = opts.protectedPaths.map((p) => floorEntry(p, foldCache, realpath));
+  const entries = opts.protectedPaths.map((p) => floorEntry(p, foldCache, entryRealpath));
   const seen = new Set<string>();
   for (const cmd of commands) {
     const roles = wordRoles(cmd.words);
@@ -706,9 +718,15 @@ function checkShellWords(
       if (seen.has(key)) continue;
       seen.add(key);
       const hit = protectedWord(text, role, cmd.cwd, entries, realpath);
+      const word = contextSnippet(unmask(text).replaceAll(DYNAMIC, "…"), 0, 100);
+      if (hit === ALIAS) {
+        return `bash command uses a macOS alias path (word ${JSON.stringify(word)}), which can name any file — use its normal path`;
+      }
+      if (realpath.tooDeep !== undefined) {
+        return `bash command uses ${readablePath(realpath.tooDeep, opts.home)}, which leads to a path too long to check for protected files`;
+      }
       if (hit !== undefined) {
-        const word = unmask(text).replaceAll(DYNAMIC, "…");
-        return `bash command references protected path ${readablePath(hit, opts.home)} (word ${JSON.stringify(contextSnippet(word, 0, 100))} resolves to it)`;
+        return `bash command references protected path ${readablePath(hit, opts.home)} (word ${JSON.stringify(word)} resolves to it)`;
       }
     }
   }
@@ -723,29 +741,61 @@ type WordRole = "path" | "text" | "listed" | "remote";
 const PRINTS = new Set(["echo", "printf"]);
 const LISTS = new Set(["ls", "eza", "du", "stat"]);
 const COPIES = new Set(["scp", "rsync", "sftp"]);
-/** Commands whose first operand is a pattern or program, unless an option gives it. */
-const FILTERS = new Set(["grep", "egrep", "fgrep", "rg", "jq", "yq", "sed", "awk"]);
-const FILTER_OPTION = /^(?:-[A-Za-z]*[ef]|--(?:regexp|expression|file|from-file)(?:=.*)?)$/;
+const GREPS = new Set(["grep", "egrep", "fgrep", "rg"]);
+/** Commands whose first operand is a pattern or program, unless an option gives
+ * it: maps each to its short options that do. */
+const FILTERS = new Map([
+  ...[...GREPS, "sed", "awk"].map((name): [string, RegExp] => [name, /^-[A-Za-z]*[ef]/]),
+  ["jq", /^-[A-Za-z]*f/],
+  ["yq", /^-[A-Za-z]*f/],
+]);
+const PATTERN_OPTIONS = ["--regexp", "--expression", "--file", "--from-file", "--source"];
+/** Options whose value is a name to skip. `--exclude-from` and the like name a file to read. */
+const SKIPS = /^--(?:exclude|exclude-dir|ignore-dir|ignore-glob|ignore-pattern)$/;
+const SKIPS_WITH_VALUE = /^--(?:exclude|ignore)(?![\w-]*(?:from|file|path)=)[\w-]*=/;
+const COMMITS = new Set(["commit", "tag", "merge", "stash", "notes"]);
 
 /** The role of each word of a command. A floor block cannot be overridden, so
- * words that only name a path (`--exclude=.ssh`, `grep .profile f`) must not count. */
+ * words that only name a path (`--exclude=.ssh`, `grep .profile f`) must not
+ * count. A word is `text` only where the command is known not to open it. */
 function wordRoles(words: ShellWord[]): (i: number) => WordRole {
   const at = commandIndex(words);
-  const name = at < 0 ? "" : commandName(words[at]!.text);
-  const operand = words.findIndex((w, i) => i > at && w.redirect === undefined && !w.text.startsWith("-"));
-  const filter = FILTERS.has(name) && !words.some((w) => FILTER_OPTION.test(w.text)) ? operand : -1;
+  const command = at < 0 ? "" : commandName(words[at]!.text);
+  const gitGrep = command === "git" && words[at + 1]?.text === "grep";
+  const name = gitGrep ? "grep" : command;
+  const filter = filterOperand(words, gitGrep ? at + 1 : at, name);
+  const writesMessage = command === "gh" || (command === "git" && words.some((w, i) => i > at && COMMITS.has(w.text)));
   return (i) => {
     const { text, redirect } = words[i]!;
     const previous = words[i - 1]?.text ?? "";
     if (redirect !== undefined) return redirect === "<<<" ? "text" : "path";
     if (i === at) return text.includes("/") ? "path" : "text";
     if (i === filter || PRINTS.has(name)) return "text";
-    if (/^--(?:exclude|ignore)/.test(text) || /^--(?:exclude|ignore)[\w-]*$/.test(previous)) return "text";
-    if (/^-(?:i?name|i?path|i?wholename|i?regex)$/.test(previous)) return "text";
-    if (FILTERS.has(name) && /^-[A-Za-z]*e$|^--(?:regexp|expression)$/.test(previous)) return "text";
+    if (SKIPS_WITH_VALUE.test(text) || SKIPS.test(previous)) return "text";
+    if (name === "find" && /^-(?:i?name|i?path|i?wholename|i?regex)$/.test(previous)) return "text";
+    if ((GREPS.has(name) || name === "sed") && /^-[A-DF-Za-dg-z]*e$|^--(?:regexp|expression)$/.test(previous)) return "text";
+    if (writesMessage && (/^--(?:message|title|body)=/.test(text) || /^--(?:message|title|body)$/.test(previous))) return "text";
+    if (writesMessage && (command === "gh" ? /^-[tb]$/ : /^-[a-z]*m$/).test(previous)) return "text";
     if (name === "ssh" && !text.startsWith("-") && !/^-[A-Za-z]*[iFES]$/.test(previous)) return "text";
     return LISTS.has(name) ? "listed" : COPIES.has(name) ? "remote" : "path";
   };
+}
+
+/** Index of the operand that is a search pattern or program, or -1. */
+function filterOperand(words: ShellWord[], at: number, name: string): number {
+  const option = FILTERS.get(name);
+  if (option === undefined) return -1;
+  const args = words.map((w, i) => ({ ...w, i })).filter((w) => w.i > at && w.redirect === undefined);
+  const givesPattern = ({ text }: ShellWord): boolean => {
+    const long = text.split("=")[0]!;
+    return option.test(text) || (long.length > 2 && PATTERN_OPTIONS.some((known) => known.startsWith(long)));
+  };
+  if (args.some(givesPattern)) return -1;
+  // `grep -A 3 pattern`: the count is not the pattern.
+  const counts = (i: number): boolean => GREPS.has(name) && /^-[A-Za-z]*[ABCm]$/.test(words[i - 1]!.text);
+  const operands = args.filter((w) => !w.text.startsWith("-") && !counts(w.i));
+  // With one operand, yq reads it as the file.
+  return name === "yq" && operands.length < 2 ? -1 : (operands[0]?.i ?? -1);
 }
 
 /** Targets of an `rm` that is recursive, or may be: an argument the shell
@@ -753,9 +803,12 @@ function wordRoles(words: ShellWord[]): (i: number) => WordRole {
  * `rm -r` does not prompt. Found behind any wrapper (`sudo`, `env`, `xargs`). */
 function recursiveRmTargets(cmd: SimpleCommand): string[] {
   const first = cmd.words[commandIndex(cmd.words)];
-  if (first !== undefined && NAMES_RM.has(commandName(first.text))) return [];
   const at = cmd.words.findIndex((w) => w.redirect === undefined && commandName(w.text) === "rm");
-  if (at < 0) return [];
+  if (at < 0 || first === undefined) return [];
+  const name = commandName(first.text);
+  if (GREPS.has(name) || PRINTS.has(name)) return []; // `rm` is text
+  // `git rm` deletes tracked files only; `git submodule foreach rm` runs the real one.
+  if (name === "git" && !cmd.words.slice(0, at).some((w) => w.text === "foreach" || w.text === "run")) return [];
   const targets: string[] = [];
   let recursive = false;
   let options = true;
@@ -763,7 +816,7 @@ function recursiveRmTargets(cmd: SimpleCommand): string[] {
     if (redirect !== undefined) continue;
     if (options && text === "--") options = false;
     else if (options && text.startsWith("-")) {
-      if (/^-[^-]*r/i.test(text) || (text.length > 2 && "--recursive".startsWith(text))) recursive = true;
+      if (/^-[^-]*r/i.test(text) || text.includes(DYNAMIC) || (text.length > 2 && "--recursive".startsWith(text))) recursive = true;
     } else {
       if (options && text.startsWith(DYNAMIC)) recursive = true;
       targets.push(text);
@@ -772,10 +825,8 @@ function recursiveRmTargets(cmd: SimpleCommand): string[] {
   return recursive ? targets : [];
 }
 
-/** Commands that take `rm` as a subcommand or as text to search for. */
-const NAMES_RM = new Set(["git", "grep", "egrep", "fgrep", "rg"]);
 /** A last segment that names all or most of its directory (`*`, `.*`, `?*`, `.[!.]*`, `[a-z]*`). */
-const WHOLE_DIR = /^\.{0,2}(?:\?|\[(?:\[:\w+:\]|[^\]])+\])?\*+$/;
+const WHOLE_DIR = /^\.{0,2}(?:\?+|\[(?:\[:\w+:\]|[^\]])+\])?\*+$/;
 /** Emptying the temp dir is routine, so `/tmp/*` is not a delete of `/tmp`. */
 const EMPTYABLE = new Set(["/tmp"]);
 
@@ -794,14 +845,15 @@ function criticalTarget(
 }
 
 function criticalPath(abs: string, followLink: boolean, critical: FloorEntry[], realpath: Realpath): string | undefined {
-  if (WHOLE_DIR.test(basename(abs))) {
-    const dir = dirname(abs);
+  // `~/*`, and deeper: `~/*/*`, `~/**/*`.
+  for (let dir = abs; WHOLE_DIR.test(basename(dir)); ) {
+    dir = dirname(dir);
     const hit = hasGlob(dir)
-      ? critical.find((e) => globHits(dir, e, true))
+      ? critical.find((e) => globHits(dir, e, "exact"))
       : findEntry([unmask(dir), realpath.of(unmask(dir))], critical);
     if (hit !== undefined && !EMPTYABLE.has(hit.path)) return `${trimTrailingSlashes(hit.path)} (contents)`;
   }
-  if (hasGlob(abs)) return critical.find((e) => globHits(abs, e, true))?.path;
+  if (hasGlob(abs)) return critical.find((e) => globHits(abs, e, "exact") || globHits(abs, e, "parent"))?.path;
   const plain = unmask(abs);
   // `rm link` removes the link itself; `rm link/` reaches what it points to.
   const real = followLink ? realpath.of(plain) : join(realpath.of(dirname(plain)), basename(plain));
@@ -821,17 +873,32 @@ function findEntry(
   return entries.find((e) => (e.fold ? folded : paths).some((p) => e.forms.some((form) => matches(form, p))));
 }
 
-/** Does glob path `abs` (masked) match the entry — exactly, or with its
- * leading segments (a path beneath the entry)? */
-function globHits(abs: string, entry: FloorEntry, exact: boolean): boolean {
+/** Does glob path `abs` (masked) match the entry itself, a path `beneath` it
+ * (or itself), or a `parent` folder of it? */
+function globHits(abs: string, entry: FloorEntry, relation: "exact" | "beneath" | "parent"): boolean {
+  const raw = abs.split("/");
   const pattern = (entry.fold ? foldName(abs) : abs).split("/");
+  // Folding turns `[!A-Z]` into `[!a-z]`, so the pattern as written is tried too.
+  const matches = (name: string, i: number): boolean =>
+    hasGlob(pattern[i]!)
+      ? globSegmentMatches(pattern[i]!, name) || globSegmentMatches(raw[i]!, name)
+      : unmask(pattern[i]!) === name;
   return entry.forms.some((form) => {
     const names = form.split("/");
-    return (
-      (exact ? pattern.length === names.length : pattern.length >= names.length) &&
-      names.every((name, i) => (hasGlob(pattern[i]!) ? globSegmentMatches(pattern[i]!, name) : unmask(pattern[i]!) === name))
-    );
+    if (relation === "parent") return pattern.length < names.length && pattern.every((_, i) => matches(names[i]!, i));
+    return (relation === "exact" ? pattern.length === names.length : pattern.length >= names.length) && names.every(matches);
   });
+}
+
+/** Result of protectedWord for a word in a macOS alias namespace (isMacAliasPath). */
+const ALIAS = Symbol("macOS alias path");
+const ALIAS_NAMES = [".vol", ".nofollow", ".resolve"];
+
+/** Is `abs` (masked), or what it resolves to, a path below `/.vol` and the like? */
+function usesMacAlias(abs: string, realpath: Realpath): boolean {
+  if (!hasGlob(abs)) return isMacAliasPath(unmask(abs)) || isMacAliasPath(realpath.of(unmask(abs)));
+  const [, top, below] = abs.split("/");
+  return below !== undefined && ALIAS_NAMES.some((name) => globSegmentMatches(top!.toLowerCase(), name) || globSegmentMatches(top!, name));
 }
 
 /** The protected path `word` names or lies beneath, trying the whole word and
@@ -842,19 +909,22 @@ function protectedWord(
   cwd: string | undefined,
   entries: FloorEntry[],
   realpath: Realpath,
-): string | undefined {
+): string | typeof ALIAS | undefined {
   const plainWord = unmask(word);
   const literal = entries.find((e) => plainWord.includes(e.path));
   if (literal) return literal.path;
-  const parts = new Set(word.split(role === "remote" ? /[=,@]|:.*/s : /[=:,@]/));
+  // A web address is not split: what follows its `=` or `:` is not a local path.
+  const separator = /^https?:\/\//i.test(word) ? /(?!)/ : role === "remote" ? /[=,;@]|:.*/s : /[=:,;@]/;
+  const parts = new Set(word.split(separator));
   if (/^-[A-Za-z].*[./]/.test(word)) parts.add(word.slice(2));
   if (!word.startsWith("-")) parts.add(word);
   for (const part of parts) {
     if (part.startsWith("-") || (role === "text" && !part.startsWith("/"))) continue;
     for (const abs of candidates(part, cwd, realpath)) {
+      if (role !== "text" && usesMacAlias(abs, realpath)) return ALIAS;
       if (hasGlob(abs)) {
         if (role === "listed") continue;
-        const hit = entries.find((e) => globHits(abs, e, false));
+        const hit = entries.find((e) => globHits(abs, e, "beneath"));
         if (hit) return hit.path;
         continue;
       }

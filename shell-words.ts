@@ -11,7 +11,7 @@
 import { basename, isAbsolute, resolve } from "node:path";
 
 /** Stands for text only the shell can know (`$X`, `$(…)`). */
-export const DYNAMIC = "\uE100";
+export const DYNAMIC = "\uFDDF";
 
 export class TooComplexError extends Error {}
 
@@ -47,14 +47,15 @@ const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish
 /** Words that may precede the command word of a simple command. */
 const COMMAND_PREFIXES = new Set(["if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin"]);
 
-const MASK_BASE = 0xe000;
+/** Characters that are special only when unquoted. Masked as Unicode
+ * noncharacters, which no real text or file name holds. */
+const SPECIAL = "~*?[]{},";
+const MASK_BASE = 0xfdd0;
 
-/** Mask characters that are special only when unquoted. */
 export const mask = (s: string): string =>
-  s.replace(/[~*?[\]{},]/g, (c) => String.fromCharCode(MASK_BASE + c.charCodeAt(0)));
+  s.replace(/[~*?[\]{},]/g, (c) => String.fromCharCode(MASK_BASE + SPECIAL.indexOf(c)));
 
-export const unmask = (s: string): string =>
-  s.replace(/[\uE000-\uE07F]/g, (c) => String.fromCharCode(c.charCodeAt(0) - MASK_BASE));
+export const unmask = (s: string): string => s.replace(/[\uFDD0-\uFDD7]/g, (c) => SPECIAL[c.charCodeAt(0) - MASK_BASE]!);
 
 export const commandName = (word: string): string => basename(unmask(word)).toLowerCase();
 
@@ -64,6 +65,7 @@ export function commandIndex(words: ShellWord[]): number {
   for (let i = 0; i < words.length; i++) {
     const { text, redirect } = words[i]!;
     if (text === "function") i++;
+    else if (/^(?:time|command|builtin)$/.test(words[i - 1]?.text ?? "") && text.startsWith("-")) continue;
     else if (redirect === undefined && !COMMAND_PREFIXES.has(text) && !/^[A-Za-z_]\w*\+?=/.test(text)) return i;
   }
   return -1;
@@ -131,7 +133,8 @@ class Reader {
     let heredoc: { stripTabs: boolean; from: number } | undefined;
     // Around the last command, if it was a `cd`; and after a `cd … || …`.
     let beforeCd: { cwd: string | undefined } | undefined;
-    let afterOr: { cwd: string | undefined } | undefined;
+    let afterOr: { cwd: string | undefined; braces: number; ran: boolean } | undefined;
+    let braces = 0;
     let openCases = 0;
     const s = this.s;
 
@@ -157,8 +160,14 @@ class Reader {
         if (first === "cd" || first === "pushd" || first === "popd") {
           beforeCd = { cwd };
           cwd = this.cwdAfter(words, cwd);
+          if (afterOr) afterOr.cwd = cwd; // `cd x || cd y`
         } else {
           cwd = this.nestedShell(words, cwd);
+        }
+        if (afterOr) afterOr.ran = true;
+        for (const w of words) {
+          if (w.text === "{") braces++;
+          else if (w.text === "}") braces--;
         }
         if (first === "case" && words.at(-1)!.text !== "esac") openCases++;
         else if (first === "esac" && openCases > 0) openCases--;
@@ -166,6 +175,13 @@ class Reader {
       words = [];
       redirect = undefined;
       heredoc = undefined;
+    };
+
+    // The `y` of `cd x || y` ends at a separator outside its own braces.
+    const endOr = (): void => {
+      if (!afterOr?.ran || braces > afterOr.braces) return;
+      cwd = afterOr.cwd;
+      afterOr = undefined;
     };
 
     while (this.i < s.length) {
@@ -182,8 +198,8 @@ class Reader {
       } else if (c === "\n") {
         endCommand();
         this.i++;
-        if (afterOr) cwd = afterOr.cwd;
-        beforeCd = afterOr = undefined;
+        endOr();
+        beforeCd = undefined;
         const docs = this.pending;
         const isCode = this.lineHasShell;
         this.pending = [];
@@ -198,13 +214,12 @@ class Reader {
         this.i += double ? 2 : 1;
         if (beforeCd && c === "|" && double) {
           // `cd x || y`: y runs where the failed `cd` left it.
-          afterOr = { cwd };
+          afterOr = { cwd, braces, ran: false };
           cwd = beforeCd.cwd;
         } else if (beforeCd && (c === "|" || c === "&") && !double) {
           cwd = beforeCd.cwd; // a `cd` in a pipeline or background job
-        } else if (afterOr && !(c === "|")) {
-          cwd = afterOr.cwd;
-          afterOr = undefined;
+        } else if (c !== "|") {
+          endOr();
         }
         beforeCd = undefined;
       } else if (c === "(") {
@@ -382,7 +397,7 @@ class Reader {
       }
     }
     this.i++;
-    this.append(mask(text));
+    this.append(mask(text.split("\0")[0]!)); // bash ends the string at a NUL
   }
 
   private backtick(quoted: boolean, cwd: string | undefined): void {
@@ -464,7 +479,7 @@ class Reader {
   private cwdAfter(words: ShellWord[], cwd: string | undefined): string | undefined {
     const at = commandIndex(words);
     const name = words[at]!.text;
-    if (name === "popd") return this.dirs.pop();
+    if (name === "popd") return this.dirs.length > 0 ? this.dirs.pop() : cwd;
     if (name === "pushd") this.dirs.push(cwd);
     const args = words.slice(at + 1).filter((w) => w.redirect === undefined);
     const target = args.find((w) => !/^-[LPe@-]+$/.test(w.text))?.text;
@@ -561,20 +576,21 @@ export function globSegmentMatches(pattern: string, name: string): boolean {
 }
 
 /** Offset of the `]` closing the bracket at `from`, or -1. A `]` right after
- * the opening, or closing a class such as `[:alpha:]`, does not close it. */
+ * the opening, or closing a class such as `[:alpha:]` or `[=a=]`, does not close it. */
 function bracketEnd(pattern: string, from: number): number {
   let i = from + (/[!^]/.test(pattern[from + 1] ?? "") ? 2 : 1);
   if (pattern[i] === "]") i++;
   while (i < pattern.length && pattern[i] !== "]") {
-    const classEnd = pattern.startsWith("[:", i) ? pattern.indexOf(":]", i + 2) : -1;
+    const kind = pattern[i] === "[" && /[:=.]/.test(pattern[i + 1] ?? "") ? pattern[i + 1] : undefined;
+    const classEnd = kind === undefined ? -1 : pattern.indexOf(`${kind}]`, i + 2);
     i = classEnd < 0 ? i + 1 : classEnd + 2;
   }
   return i < pattern.length ? i : -1;
 }
 
 function bracketMatches(body: string, ch: string): boolean {
-  // A character class (`[[:alpha:]]`) is not modelled: assume it matches.
-  if (body.includes("[:")) return true;
+  // A character class (`[[:alpha:]]`, `[[=a=]]`) is not modelled: assume it matches.
+  if (/\[[:=.]/.test(body)) return true;
   const negated = /^[!^]/.test(body);
   const set = unmask(negated ? body.slice(1) : body);
   let found = false;

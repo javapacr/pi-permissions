@@ -262,16 +262,18 @@ The raw-text check matches a protected path or block pattern anywhere in the com
 
 For `rm`, any recursive spelling of a critical path blocks, in any flag order and behind any wrapper: `rm -r` without `-f` too, since it does not prompt when there is no terminal. `git rm` and searches for the word `rm` do not count. Emptying a critical directory (`/etc/*`, `~/*`) blocks as well, except `/tmp/*`, and so does deleting a parent of one (`~/..`). A command that nests more than about 30 levels deep, brace-expands past 256 KB of text, leaves more than 32 different heredocs unclosed, or makes the reader re-read it many times (nested unterminated quotes) is blocked as too complex to check.
 
-A relative path counts only where the command would open it. Search patterns (`grep .ssh f`, `jq .profile f`), `--exclude` and `find -name` values, `echo` text and remote paths (`scp k host:.ssh/x`) pass. `ls`, `du` and `stat` may sweep up a protected path with a glob (`ls -d ~/.*`), but not name one. If a protected file is a symlink, such as `~/.zshrc` linking to `~/dotfiles/zshrc`, the file it links to is protected too, as it already is for Read and Edit: `git add zshrc` in `~/dotfiles` blocks.
+A relative path counts only where the command would open it. The pattern of `grep`, `rg`, `sed`, `awk`, `jq` and `git grep`, `--exclude` and `find -name` values, `git` and `gh` messages, `echo` text and remote paths (`scp k host:.ssh/x`) pass. Other text that is exactly a protected name (`fd .ssh`, `sudo grep .ssh f`) still blocks when the cwd is home. `ls`, `du` and `stat` may sweep up a protected path with a glob (`ls -d ~/.*`), but not name one. If a protected file is a symlink, such as `~/.zshrc` linking to `~/dotfiles/zshrc`, the file it links to is protected too, as it already is for Read and Edit: `git add zshrc` in `~/dotfiles` blocks.
 
 Still **not** covered, because it needs shell evaluation or knowledge of another program:
 
 - values only the shell knows: other variables (`X=/etc; rm -rf $X`), command output (`rm -rf $(echo /etc)`), `${…}` edits, `{a..z}` sequences, extended globs, `cd -`, `CDPATH`, `cd "$X"` followed by a relative path;
 - whether a `cd` ran: it is assumed to have run and worked, except before `||` (`[ -d x ] && cd /tmp/x; cat ../.ssh/id`, a `cd` in an uncalled function);
-- code in other places: a script file, `source`d input, text piped to a shell (`printf … | sh`), `python -c`, `ssh host '…'`, aliases and functions defined earlier;
-- targets from stdin or another tool: `… | xargs rm -rf`, `find / -delete`, `tar -C ~ -c .ssh`, `rsync --delete`;
+- links the same command makes (`ln -s ~ h && cat h/.netrc`), and shell options (`shopt -s dotglob`);
+- code in other places: a script file, `source`d input, text piped to a shell (`printf … | sh`), code in another program's argument (`python -c`, `ssh host '…'`, `git rebase -x '…'`, `env -S '…'`), aliases and functions defined earlier;
+- targets from stdin or another tool: `… | xargs rm -rf`, `find / -delete`, `rsync --delete`;
+- programs that change folder themselves: `tar -C ~ -c .ssh`, `git -C ~ …`, `env -C ~ …`;
 - recursive reads of a parent directory (`grep -r x ~`, `cp -r ~ /x`);
-- a glob that matches a symlink (`cat k*/id_rsa` where `keys` links to `~/.ssh`): only the folders before the first glob are resolved;
+- a glob that matches a symlink (`cat k*/id_rsa` where `keys` links to `~/.ssh`, or `rm -rf */` where `build` links to `..`): only the folders before the first glob are resolved;
 - block patterns written another way: `dd of=/dev/sda if=x`, `tee /dev/sda`, a renamed fork bomb.
 
 `tests/fix-18-bash-floor.test.ts` has cases for both lists. On macOS, bash words under the automounter roots (`/home`, `/net`, `/Network`) are compared as text, without following symlinks, because each lookup there is slow.
@@ -283,7 +285,7 @@ The floor is add-only: entries from any pi scope (user, project, local) are merg
 macOS opens the same file through a few other paths. Path tools (`read`, `edit`, `write`, `grep`, `find`, `ls`) and bash handle them like this:
 
 - `/System/Volumes/Data/…`, in any case: treated as the normal path (`/System/Volumes/Data/Users/me` is `/Users/me`), so protected paths block and other files stay free. `grep` and `find` on `/System` or `/System/Volumes` block too when a protected path exists on that volume.
-- `/.vol/…`, `/.nofollow/…`, `/.resolve/…`: always blocked, protected file or not, because the path does not show which file it opens. Use the normal path. In bash this covers every word the command would open, not text such as `echo /.vol/x`, a search pattern or a commit message.
+- `/.vol/…`, `/.nofollow/…`, `/.resolve/…`: always blocked, protected file or not, because the path does not show which file it opens. Use the normal path. In bash this covers every word the command would open, not the text listed above, such as a search pattern or a `git commit -m` message.
 
 What stays uncovered:
 
