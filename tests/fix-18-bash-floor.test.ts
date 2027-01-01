@@ -373,6 +373,8 @@ test("#18: return ends a function (RC-a90aacf6445c)", () => {
   blocks([
     'f() { cd nope || { echo no; return 1; } >>"$LOG"; rm -rf *; }; f', "f() { if ! cd nope; then return 1; fi >/nope/log; rm -rf *; }; f",
     "f() { cd nope || { echo no; return 1; } >&9; rm -rf *; }; f", "f() { cd nope || { echo no; return 1; } {fd}>/nope/x; rm -rf *; }; f",
+    "f() { cd nope || { return 1; } 2>&- >&2; rm -rf *; }; f", "exec 2>&-; f() { cd nope || { return 1; } >&2; rm -rf *; }; f", "f() { cd nope || { return 1; } {a[0]}>/nope/x; rm -rf *; }; f",
+    `f() { cd nope || { return 1; } ${"0".repeat(70)}1>/nope/x; rm -rf *; }; f`,
     "f() { cd nope || command -v return; rm -rf *; }; f", "f() { cd nope || return --help; rm -rf *; }; f",
   ], RM, atHome);
   passes(["f() { cd nope || { echo no; return 1; } >&2; rm -rf *; }; f", "f() { if ! cd nope; then return 1; fi 2>/dev/null; rm -rf *; }; f"], atHome);
@@ -406,7 +408,8 @@ test("#18: break and continue do nothing in a subshell, function or pipe (RC-04b
   blocks(["for a in 1; do for b in 1; do cd ~; (while x; do break; done); break 2; done; cd /tmp; done; cat .netrc",
     // bash 3.2 leaves the function and the loop
     "for d in 1; do f() { cd ~; break; cd /tmp; }; f; done; cat .netrc", "for d in 1; do f() { cd ~; break 2; }; f; cd proj; done; cat .netrc",
-    "for a in 1; do for b in 1; do f() { cd ~; break 2; }; f; done; cd proj; done; cat .netrc", "for a in 1; do for b in 1; do f() { cd ~; x && break 2; for c in 1; do :; done; cd /tmp; }; f; done; cd /tmp; done; cat .netrc",
+    "for a in 1; do for b in 1; do f() { cd ~; break 2; }; f; done; cd proj; done; cat .netrc", "for a in 1; do for b in 1; do f() { g() { cd ~; break 2; }; g; }; f; done; cd proj; done; cat .netrc",
+    "for a in 1; do for b in 1; do f() { cd ~; x && break 2; for c in 1; do :; done; cd /tmp; }; f; done; cd /tmp; done; cat .netrc",
     "for a in 1; do for b in 1; do cd ~; x && break 2; (while x; do break; done); cd /tmp; done; cd /tmp; done; cat .netrc"], PROTECTED);
   passes(["for d in build; do cd build || continue; rm -rf *; done", "for d in build; do (cd build || exit; rm -rf *); done", "for d in a; do (for e in b; do cd build || break; rm -rf *; done); done"], atHome);
 });

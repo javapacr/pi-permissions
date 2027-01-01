@@ -52,8 +52,9 @@ const MAX_FOLDER_CHECKS = 100_000;
 const GLOB_CHECKS = 6;
 /** How many times as much a word of an `rm` costs. */
 const RM_COST = 4;
-/** Redirects that always work. One digit each, so that this cannot backtrack. */
-const SAFE_REDIRECTS = /^(?:\s*(?:\d?[<>]&[012-]|(?:\d?>>?|&>)\s*\/dev\/null)(?=\s|$))+\s*$/;
+/** Redirects that always work while no stream is closed. One digit each, so that this cannot backtrack. */
+const GROUP_REDIRECT = /(?:\d*|\{\w[^\s{}]*\})[<>]|&>/y;
+const SAFE_REDIRECTS = /^(?:\s*(?:\d?[<>]&[012]|(?:\d?>>?|&>)\s*\/dev\/null)(?=\s|$))+\s*$/;
 /** File names are at most 255 bytes. */
 const MAX_GLOB_SEGMENT = 256;
 /** Reader steps allowed per input character. One pass needs at most one; nested
@@ -163,6 +164,8 @@ class Reader {
   private compounds = 0;
   /** Heredoc delimiters already found to have no closing line. */
   private readonly unclosed = new Set<string>();
+  /** After `2>&-`, even `>&2` fails. */
+  private readonly closesStream: boolean;
   private readonly s: string;
   private readonly home: string;
   private readonly out: SimpleCommand[];
@@ -171,6 +174,7 @@ class Reader {
 
   constructor(s: string, home: string, out: SimpleCommand[], budget: Budget, depth: number) {
     this.s = s;
+    this.closesStream = /[<>]&\s*-/.test(s);
     this.home = home;
     this.out = out;
     this.budget = budget;
@@ -294,12 +298,13 @@ class Reader {
     if (compound === undefined) return simple!;
     // What may follow a compound command: redirects, for every command in it.
     this.blanks();
-    if (/^(?:\d*[<>]|&>|\{\w+\}[<>])/.test(this.s.slice(this.i, this.i + 64))) {
+    GROUP_REDIRECT.lastIndex = this.i;
+    if (GROUP_REDIRECT.test(this.s)) {
       const from = this.i;
       this.simple(this.union(cwds, compound.next, compound.inside ?? []));
       if (this.shells > shells) this.lineHasShell = true;
       // When the redirect fails, a `return` in the group does not run.
-      if (this.returnCount > returnCount && !SAFE_REDIRECTS.test(this.s.slice(from, this.i))) {
+      if (this.returnCount > returnCount && (this.closesStream || !SAFE_REDIRECTS.test(this.s.slice(from, this.i)))) {
         return { ok: compound.ok, fail: this.union(compound.fail, cwds), next: this.union(compound.next, cwds) };
       }
     }
@@ -529,7 +534,7 @@ class Reader {
       return next;
     });
     this.functions--;
-    if (this.loops > 0) this.farBreaks = this.union(this.farBreaks, far);
+    if (this.loops > 0 || this.functions > 0) this.farBreaks = this.union(this.farBreaks, far);
     const after = this.union(cwds, ends, this.returns);
     this.returns = outer;
     return stay(after);
