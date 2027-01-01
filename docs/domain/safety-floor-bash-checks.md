@@ -39,7 +39,7 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 
 - `readShell` returns each simple command with its words and every folder it may run in (`cwds`).
 - It handles quoting, `$'…'`, redirects, heredocs, braces, `~`, subshells, substitutions, and code given to a shell or `eval`.
-- It follows `cd`, `pushd` and `popd`. A plain `cd` replaces the set of folders. One next to `||`, `|` or `&` may not run or may not last, so it only adds to the set (`cd x || exit` is the exception). Do not try to work out where such a branch ends: three attempts each let something through.
+- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. A plain `cd` is assumed to work unless `||`, `if` or `!` asks.
 
 ### What it does not evaluate
 
@@ -50,7 +50,7 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 ### Masking
 
 - A quoted `~ * ? [ ] { } ,` is not special. The reader swaps it for a Unicode noncharacter (`mask`), so brace, tilde and glob logic skip it.
-- `unmask` restores the text before it is compared or looked up. A word or folder that is still masked is not a real path. `$PWD` and `~+` become `.`, which is resolved against every folder in the set.
+- `unmask` restores the text before it is compared or looked up. A word or folder that is still masked is not a real path. `$PWD` and `~+` stay a marker until `inFolder` fills in each possible folder.
 
 ### Bounds and fail-closed
 
@@ -102,7 +102,7 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 
 ## How to Extend / Modify
 
-- **New shell syntax:** teach `Reader` to consume it. Check it against real bash. A reader that falls out of step with bash hides the rest of the command.
+- **New shell syntax:** teach `Reader` to consume it. Check it against real bash: generate harmless commands that print `$PWD`, run them, and compare with `cwds`. Hand-picked cases missed a bypass in three review rounds; the comparison found them at once. A reader that falls out of step with bash hides the rest of the command.
 - **New command that takes code:** add it to `SHELLS`.
 - **False block:** give the word a role in `wordRoles`, only if the command cannot open it. Add both the pass case and the nearest case that must still block.
 - **New expansion:** resolve it only if the value is certain without running anything. Else leave `DYNAMIC`.

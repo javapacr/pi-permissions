@@ -21,6 +21,7 @@ import {
   commandName,
   globSegmentMatches,
   hasGlob,
+  inFolder,
   mask,
   readShell,
   unmask,
@@ -707,7 +708,7 @@ function checkShellWords(
     for (const target of recursiveRmTargets(cmd)) {
       critical ??= opts.criticalDeletePaths.map((p) => floorEntry(trimTrailingSlashes(expandHome(p, opts.home)), foldCache, entryRealpath));
       for (const at of cmd.cwds) {
-        const hit = criticalTarget(target, at, critical, realpath);
+        const hit = criticalTarget(inFolder(target, at), at, critical, realpath);
         if (hit !== undefined) return `critical rm -rf — rm -rf ${hit} — recursive delete of a critical path`;
       }
     }
@@ -726,7 +727,7 @@ function checkShellWords(
         const key = `${at ?? ""}\0${role}\0${text}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const reason = wordReason(text, role, at, entries, realpath, opts.home);
+        const reason = wordReason(inFolder(text, at), role, at, entries, realpath, opts.home);
         if (reason !== undefined) return reason;
       }
     }

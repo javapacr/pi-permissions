@@ -13,6 +13,9 @@ import { basename, isAbsolute, resolve } from "node:path";
 /** Stands for text only the shell can know (`$X`, `$(…)`). */
 export const DYNAMIC = "\uFDDF";
 
+/** Stands for `$PWD` and `~+`. See {@link inFolder}. */
+const HERE = "\uFDDE";
+
 export class TooComplexError extends Error {}
 
 export type ShellWord = {
@@ -50,8 +53,6 @@ const MAX_BRACE_CHARS = 1 << 18;
 /** Commands whose arguments are themselves shell code. */
 const SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "trap", "watch"]);
 /** Words that may precede the command word of a simple command. */
-/** Words that open a compound command. */
-const OPENERS = new Set(["{", "if", "while", "until", "for", "select", "case"]);
 const COMMAND_PREFIXES = new Set(["if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin"]);
 
 /** Characters that are special only when unquoted. Masked as Unicode
@@ -85,23 +86,45 @@ export function commandIndex(words: ShellWord[]): number {
 export function readShell(command: string, home: string, cwd: string | undefined): SimpleCommand[] {
   const out: SimpleCommand[] = [];
   new Reader(command, home, out, { braceChars: MAX_BRACE_CHARS, steps: 10_000 + STEPS_PER_CHAR * command.length }, 0).list(
-    undefined,
     [cwd === undefined ? undefined : mask(cwd)],
-    false,
   );
   return out;
 }
 
+/** Where the shell may be after a command: when it succeeded, when it failed, and
+ * when the next one runs whatever happened. Empty after `exit`. */
+type Flow = {
+  ok: Cwds;
+  fail: Cwds;
+  next: Cwds;
+  /** Only `cd`s joined by `&&`. They are assumed to work, unless `||` asks. */
+  cd?: boolean;
+};
+
+const stay = (cwds: Cwds): Flow => ({ ok: cwds, fail: cwds, next: cwds });
+
+function union(...sets: Cwds[]): Cwds {
+  const all = [...new Set(sets.flat())];
+  if (all.length > MAX_CWDS) throw new TooComplexError();
+  return all;
+}
+
+/** What ends a list: an unquoted `)`, or one of these words in command position
+ * (`;;` stands for every `case` arm ending). */
+type End = { close?: boolean; stops?: readonly string[] };
+
 /** What is left of the work one command may cost, shared by nested readers. */
 type Budget = { braceChars: number; steps: number };
 
-type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean };
+type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds };
 
 class Reader {
   private i = 0;
   private word = "";
   /** A word is open, even if empty (`''`). */
   private open = false;
+  /** Inside `((…))`, where `<<` is a shift. */
+  private arithmetic = false;
   /** An unterminated `"` was found: later ones are dropped, not read as quotes. */
   private ignoreDoubleQuotes = false;
   /** The same for an unterminated `${`. */
@@ -110,7 +133,7 @@ class Reader {
   private pending: Heredoc[] = [];
   private lineHasShell = false;
   /** Folders left by `pushd`. */
-  private readonly dirs: Cwds[] = [];
+  private dirs: Cwds[] = [];
   /** Heredoc delimiters already found to have no closing line. */
   private readonly unclosed = new Set<string>();
   private readonly s: string;
@@ -128,30 +151,239 @@ class Reader {
     if (depth > MAX_DEPTH) throw new TooComplexError();
   }
 
-  /** Read commands up to an unquoted `close` or the end of the text. A `cd`
-   * inside affects only this list, as in a subshell; the folders it may end in
-   * are returned for `eval`, which runs in the current shell. */
-  list(close: ")" | undefined, startCwds: Cwds, arithmetic: boolean): Cwds {
+  /** Read commands up to `end` or the end of the text. */
+  list(start: Cwds, end: End = {}): Flow & { stop?: string } {
     if (++this.depth > MAX_DEPTH) throw new TooComplexError();
     const saved = { word: this.word, open: this.open };
     this.word = "";
     this.open = false;
-    let cwds = startCwds;
-    let words: ShellWord[] = [];
+    let cwds = start;
+    let last = stay(start);
+    let exited = false;
+    let stop: string | undefined;
+    const s = this.s;
+    while (this.i < s.length) {
+      this.step();
+      this.blanks();
+      const c = s[this.i];
+      if (c === undefined) break;
+      if (c === "\n") {
+        this.newline();
+        continue;
+      }
+      if (c === ")") {
+        this.i++;
+        if (end.close) break;
+        continue;
+      }
+      if (c === ";") {
+        const arm = /^;(?:;&|;|&)/.exec(s.slice(this.i, this.i + 3))?.[0];
+        this.i += arm?.length ?? 1;
+        if (arm === undefined || !end.stops?.includes(";;")) continue;
+        stop = ";;";
+        break;
+      }
+      const word = this.peekWord();
+      if (end.stops?.includes(word)) {
+        this.i += word.length;
+        stop = word;
+        break;
+      }
+      const from = this.i;
+      const dirs = [...this.dirs];
+      last = this.andOr(cwds);
+      if (s[this.i] === "&" && s[this.i + 1] !== "&") {
+        this.i++;
+        this.dirs = dirs;
+        last = stay(cwds); // it ran in the background
+      }
+      if (last.next.length === 0) exited = true; // the rest is still checked
+      else cwds = last.next;
+      if (this.i === from) this.i++; // a stray operator
+    }
+    this.word = saved.word;
+    this.open = saved.open;
+    this.depth--;
+    return exited ? { ok: [], fail: [], next: [], stop } : { ok: last.ok, fail: last.fail, next: cwds, stop };
+  }
+
+  /** `a && b || c`, left to right. */
+  private andOr(cwds: Cwds): Flow {
+    let left = this.pipeline(cwds);
+    for (;;) {
+      this.blanks();
+      const op = this.s.slice(this.i, this.i + 2);
+      if (op !== "&&" && op !== "||") return left;
+      this.i += 2;
+      this.lines();
+      const from = op === "&&" ? left.ok : left.fail;
+      const right = this.pipeline(from.length > 0 ? from : cwds);
+      if (from.length === 0) continue; // `exit && x`: x never runs
+      left =
+        op === "&&"
+          ? { ok: right.ok, fail: union(left.fail, right.fail), next: left.cd ? right.next : union(left.next, right.next), cd: left.cd && right.cd }
+          : { ok: union(left.ok, right.ok), fail: right.fail, next: union(left.next, right.next) };
+    }
+  }
+
+  /** `a | b`: each part runs in a subshell, so a `cd` in it does not last. */
+  private pipeline(cwds: Cwds): Flow {
+    this.blanks();
+    let inverted = false;
+    while (this.peekWord() === "!") {
+      this.i++;
+      this.blanks();
+      inverted = !inverted;
+    }
+    const dirs = [...this.dirs];
+    let flow = this.command(cwds);
+    this.blanks();
+    while (this.s[this.i] === "|" && this.s[this.i + 1] !== "|") {
+      this.step();
+      this.i += this.s[this.i + 1] === "&" ? 2 : 1;
+      this.lines();
+      this.dirs = [...dirs];
+      this.command(cwds);
+      this.blanks();
+      this.dirs = dirs;
+      flow = stay(cwds);
+    }
+    return inverted ? { ok: flow.fail, fail: flow.ok, next: flow.next } : flow;
+  }
+
+  private command(cwds: Cwds): Flow {
+    const s = this.s;
+    this.blanks();
+    if (s[this.i] === "(") {
+      this.i++;
+      this.subshell(cwds, s[this.i] === "(");
+      return this.redirects(cwds, stay(cwds));
+    }
+    const word = this.peekWord();
+    switch (word) {
+      case "time": {
+        this.i += word.length;
+        this.blanks();
+        while (this.peekWord().startsWith("-")) {
+          this.i += this.peekWord().length;
+          this.blanks();
+        }
+        // In macOS's bash 3.2, `if time cd x` leaves the shell where it was.
+        const timed = this.command(cwds);
+        return { ok: union(timed.ok, cwds), fail: union(timed.fail, cwds), next: union(timed.next, cwds) };
+      }
+      case "{": {
+        this.i++;
+        const body = this.list(cwds, { stops: ["}"] });
+        return this.redirects(cwds, { ok: body.next, fail: union(body.fail, body.next), next: body.next });
+      }
+      case "if":
+        this.i += word.length;
+        return this.redirects(cwds, this.ifBranches(cwds));
+      case "while":
+      case "until": {
+        this.i += word.length;
+        const test = this.list(cwds, { stops: ["do", "done"] });
+        const [enter, leave] = word === "while" ? [test.ok, test.fail] : [test.fail, test.ok];
+        const body = test.stop === "do" ? this.list(enter.length > 0 ? enter : cwds, { stops: ["done"] }) : stay(cwds);
+        return this.redirects(cwds, stay(union(leave, body.next)));
+      }
+      case "for":
+      case "select": {
+        this.simple(cwds); // its words may name paths
+        this.separators();
+        if (this.peekWord() !== "do") return stay(cwds);
+        this.i += 2;
+        const body = this.list(cwds, { stops: ["done"] });
+        return this.redirects(cwds, stay(union(cwds, body.next)));
+      }
+      case "case":
+        return this.caseArms(cwds);
+      case "function":
+        this.i += word.length;
+        this.blanks();
+        this.i += this.peekWord().length;
+        this.blanks();
+        if (/^\(\s*\)/.test(s.slice(this.i, this.i + 8))) this.i = s.indexOf(")", this.i) + 1;
+        return this.functionBody(cwds);
+      default:
+        return this.simple(cwds);
+    }
+  }
+
+  private subshell(cwds: Cwds, arithmetic: boolean): void {
+    const outer = { dirs: this.dirs, arithmetic: this.arithmetic };
+    this.dirs = [...outer.dirs];
+    this.arithmetic = arithmetic;
+    this.list(cwds, { close: true });
+    this.dirs = outer.dirs;
+    this.arithmetic = outer.arithmetic;
+  }
+
+  /** After `if` or `elif`, up to `fi`. */
+  private ifBranches(cwds: Cwds): Flow {
+    const test = this.list(cwds, { stops: ["then", "fi"] });
+    if (test.stop !== "then") return stay(union(cwds, test.next));
+    const yes = this.list(test.ok.length > 0 ? test.ok : cwds, { stops: ["elif", "else", "fi"] });
+    const otherwise = test.fail.length > 0 ? test.fail : cwds;
+    let no: Cwds = test.fail;
+    if (yes.stop === "elif") no = this.ifBranches(otherwise).next;
+    else if (yes.stop === "else") no = this.list(otherwise, { stops: ["fi"] }).next;
+    return stay(union(test.ok.length > 0 ? yes.next : [], no));
+  }
+
+  /** `case word in pattern) … ;; esac` */
+  private caseArms(cwds: Cwds): Flow {
+    const s = this.s;
+    this.simple(cwds, true); // `case word in`
+    let after = cwds; // no arm may match
+    while (this.i < s.length) {
+      this.step();
+      this.separators();
+      if (this.peekWord() === "esac") {
+        this.i += 4;
+        break;
+      }
+      // The pattern, up to its `)`.
+      while (this.i < s.length && s[this.i] !== ")") {
+        this.step();
+        if (/[\s(|;&<>]/.test(s[this.i]!)) this.i++;
+        else this.wordPart(cwds);
+      }
+      this.word = "";
+      this.open = false;
+      this.i++;
+      const arm = this.list(cwds, { stops: [";;", "esac"] });
+      after = union(after, arm.next);
+      if (arm.stop === "esac") break;
+    }
+    return this.redirects(cwds, stay(after));
+  }
+
+  /** A function may be called later, so a `cd` in it may or may not have run. */
+  private functionBody(cwds: Cwds): Flow {
+    this.lines();
+    return stay(union(cwds, this.command(cwds).next));
+  }
+
+  /** What may follow a compound command: redirects, whose targets are checked. */
+  private redirects(cwds: Cwds, flow: Flow): Flow {
+    this.blanks();
+    if (/^(?:\d*[<>]|&>)/.test(this.s.slice(this.i, this.i + 9))) this.simple(cwds);
+    return flow;
+  }
+
+  /** A simple command: its words up to an unquoted separator. */
+  private simple(cwds: Cwds, caseHeader = false): Flow {
+    const s = this.s;
+    const words: ShellWord[] = [];
     let redirect: ShellWord["redirect"];
     let heredoc: { stripTabs: boolean; from: number } | undefined;
-    // Whether a `cd` here may not run, or runs in a subshell: after `||` or `|`,
-    // up to the next separator. A compound command there keeps it for the whole
-    // list, because where it ends is not worked out.
-    let unsure = "no" as "no" | "next" | "chain" | "always";
-    let openCases = 0;
-    const s = this.s;
-
     const endWord = (): void => {
       if (!this.open) return;
       if (heredoc !== undefined) {
         const quoted = /['"\\]/.test(s.slice(heredoc.from, this.i));
-        this.pending.push({ delimiter: unmask(this.word), quoted, stripTabs: heredoc.stripTabs });
+        this.pending.push({ delimiter: unmask(this.word), quoted, stripTabs: heredoc.stripTabs, cwds });
       } else {
         for (const text of this.expandBraces(this.word)) words.push({ text: this.expandTilde(text), redirect });
       }
@@ -160,74 +392,32 @@ class Reader {
       redirect = undefined;
       heredoc = undefined;
     };
-    const endCommand = (): void => {
-      endWord();
-      if (words.length > 0) {
-        this.budget.steps -= 4 * words.length * (cwds.length - 1);
-        this.out.push({ words, cwds });
-        if (unsure === "next") unsure = OPENERS.has(words[0]!.text) ? "always" : "chain";
-        const first = words[commandIndex(words)]?.text;
-        if (first === "cd" || first === "pushd" || first === "popd") {
-          const after = this.cwdsAfter(words, cwds);
-          // `cd x || exit` goes on only from x.
-          const uncertain = unsure !== "no" || /^(?:\|\|(?!\s*(?:exit|return)\b)|\|(?!\|)|&(?![&>]))/.test(s.slice(this.i, this.i + 64));
-          cwds = uncertain ? [...new Set([...cwds, ...after])] : after;
-          if (cwds.length > MAX_CWDS) throw new TooComplexError();
-        } else {
-          cwds = this.nestedShell(words, cwds);
-        }
-        if (first === "case" && words.at(-1)!.text !== "esac") openCases++;
-        else if (first === "esac" && openCases > 0) openCases--;
-      }
-      words = [];
-      redirect = undefined;
-      heredoc = undefined;
-    };
-
-    const separator = (): void => {
-      if (unsure === "chain") unsure = "no";
-    };
-    const orPipe = (): void => {
-      if (unsure !== "always") unsure = "next";
-    };
 
     while (this.i < s.length) {
       this.step();
       const c = s[this.i]!;
       const next = s[this.i + 1];
-      if (c === close) {
-        endCommand();
-        this.i++;
-        if (openCases === 0) break; // else it ends a `case` pattern
-      } else if (c === " " || c === "\t" || c === "\r") {
+      if (c === " " || c === "\t" || c === "\r") {
         endWord();
         this.i++;
-      } else if (c === "\n") {
-        endCommand();
-        this.i++;
-        separator();
-        const docs = this.pending;
-        const isCode = this.lineHasShell;
-        this.pending = [];
-        this.lineHasShell = false;
-        for (const doc of docs) this.heredocBody(doc, isCode, cwds);
+        if (caseHeader && words.at(-1)?.text === "in" && words.length > 2) break;
       } else if (c === "&" && next === ">") {
         endWord();
         this.i++;
-      } else if (c === ";" || c === "|" || c === "&" || c === ")") {
-        endCommand();
-        const double = next === c;
-        this.i += double ? 2 : 1;
-        if (c === "|") orPipe();
-        else if (c !== "&" || !double) separator();
+      } else if (c === "\n" || c === ";" || c === "|" || c === "&" || c === ")") {
+        break;
       } else if (c === "(") {
-        endCommand();
+        const named = this.open;
+        endWord();
+        if (named && words.length === 1 && /^\(\s*\)/.test(s.slice(this.i, this.i + 8))) {
+          this.i = s.indexOf(")", this.i) + 1;
+          return this.functionBody(cwds);
+        }
         this.i++;
-        this.list(")", cwds, arithmetic);
-        if (unsure === "next") unsure = "chain";
+        this.subshell(cwds, s[this.i] === "("); // an array, or `for ((…))`
       } else if ((c === "<" || c === ">") && next === "(") {
         this.i += 2;
-        this.list(")", cwds, false);
+        this.subshell(cwds, false);
         this.append(DYNAMIC);
       } else if (c === "<" || c === ">") {
         // A bare number glued to the operator is a file descriptor.
@@ -239,22 +429,81 @@ class Reader {
         const op = /^(?:<<<|<<-|<<|<&|<>|<|>>|>\||>&|>)/.exec(s.slice(this.i, this.i + 3))![0];
         this.i += op.length;
         redirect = op === "<<<" ? op : c;
-        if ((op === "<<" || op === "<<-") && !arithmetic) {
+        if ((op === "<<" || op === "<<-") && !this.arithmetic) {
           while (s[this.i] === " " || s[this.i] === "\t") this.i++;
           heredoc = { stripTabs: op === "<<-", from: this.i };
         }
       } else if (c === "#" && !this.open) {
-        const end = s.indexOf("\n", this.i);
-        this.i = end < 0 ? s.length : end;
+        this.comment();
       } else {
         this.wordPart(cwds);
       }
     }
-    endCommand();
-    this.word = saved.word;
-    this.open = saved.open;
-    this.depth--;
-    return cwds;
+    endWord();
+    if (words.length === 0) return stay(cwds);
+    this.out.push({ words, cwds });
+    this.budget.steps -= 8 * words.length * (cwds.length - 1);
+    this.step();
+    return this.effect(words, cwds);
+  }
+
+  /** Where a simple command leaves the shell. */
+  private effect(words: ShellWord[], cwds: Cwds): Flow {
+    const first = words[commandIndex(words)]?.text;
+    if (first === "cd" || first === "pushd" || first === "popd") {
+      const after = this.cwdsAfter(words, cwds);
+      return { ok: after, fail: cwds, next: after, cd: true };
+    }
+    if (first === "exit") return stay([]);
+    return this.nestedShell(words, cwds);
+  }
+
+  /** The next word as written, without reading it. */
+  private peekWord(): string {
+    return /^[^\s;&|<>()]{0,9}/.exec(this.s.slice(this.i, this.i + 9))![0];
+  }
+
+  private comment(): void {
+    const end = this.s.indexOf("\n", this.i);
+    this.i = end < 0 ? this.s.length : end;
+  }
+
+  /** Skip spaces, joined lines and a comment. */
+  private blanks(): void {
+    const s = this.s;
+    for (;;) {
+      const c = s[this.i];
+      if (c === " " || c === "\t" || c === "\r") this.i++;
+      else if (c === "\\" && s[this.i + 1] === "\n") this.i += 2;
+      else break;
+    }
+    if (s[this.i] === "#") this.comment();
+  }
+
+  /** Skip blanks and line ends. */
+  private lines(): void {
+    for (this.blanks(); this.s[this.i] === "\n"; this.blanks()) {
+      this.step();
+      this.newline();
+    }
+  }
+
+  /** Skip blanks, line ends and `;`. */
+  private separators(): void {
+    for (this.lines(); this.s[this.i] === ";"; this.lines()) {
+      this.step();
+      this.i++;
+    }
+  }
+
+  /** Pass a line end and the heredoc bodies that start after it. */
+  private newline(): void {
+    this.i++;
+    const docs = this.pending;
+    const isCode = this.lineHasShell;
+    this.pending = [];
+    this.lineHasShell = false;
+    for (const doc of docs) this.heredocBody(doc, isCode, doc.cwds);
   }
 
   private step(): void {
@@ -333,7 +582,7 @@ class Reader {
     const next = s[this.i + 1];
     if (next === "(") {
       this.i += 2;
-      this.list(")", cwds, s[this.i] === "(");
+      this.subshell(cwds, s[this.i] === "(");
       this.append(DYNAMIC);
     } else if (next === "{" && this.ignoreParameters) {
       this.i += 2;
@@ -370,7 +619,7 @@ class Reader {
   private variable(name: string): string {
     if (name === "HOME") return mask(this.home);
     if (name === "USER") return mask(basename(this.home));
-    if (name === "PWD") return "."; // resolved against every folder the shell may be in
+    if (name === "PWD") return HERE;
     return DYNAMIC;
   }
 
@@ -412,28 +661,28 @@ class Reader {
     this.append(DYNAMIC);
   }
 
-  private nested(script: string, cwds: Cwds): Cwds {
-    return new Reader(script, this.home, this.out, this.budget, this.depth).list(undefined, cwds, false);
+  private nested(script: string, cwds: Cwds): Flow {
+    return new Reader(script, this.home, this.out, this.budget, this.depth).list(cwds);
   }
 
   /** Read the shell code passed to `bash -c`, `eval` and the like. Returns the
-   * folders the shell may be in after it, which only `eval` can change. */
-  private nestedShell(words: ShellWord[], cwds: Cwds): Cwds {
+   * shell's folders after it, which only `eval` can change. */
+  private nestedShell(words: ShellWord[], cwds: Cwds): Flow {
     const at = words.findIndex((w) => {
       const name = commandName(w.text);
       return w.redirect === undefined && (name === "eval" || SHELLS.has(name));
     });
-    if (at < 0) return cwds;
+    if (at < 0) return stay(cwds);
     this.lineHasShell = true;
     if (commandName(words[at]!.text) === "eval") {
       const args = words.slice(at + 1).filter((w) => w.redirect === undefined);
-      return args.length > 0 ? this.nested(args.map((w) => unmask(w.text)).join(" "), cwds) : cwds;
+      return args.length > 0 ? this.nested(args.map((w) => unmask(w.text)).join(" "), cwds) : stay(cwds);
     }
     for (const { text, redirect } of words) {
       const code = unmask(text);
       if ((redirect === undefined || redirect === "<<<") && /[\s<>{;&|$`(]/.test(code)) this.nested(code, cwds);
     }
-    return cwds;
+    return stay(cwds);
   }
 
   /** Skip a heredoc body. Fed to a shell it is code; otherwise only the
@@ -489,7 +738,7 @@ class Reader {
     if (target === undefined) return [mask(this.home)];
     if (target === "") return cwds;
     if (target === "-" || /^[+-]\d+$/.test(target) || target.includes(DYNAMIC)) return [undefined];
-    return [...new Set(cwds.map((cwd) => absolutePath(target, cwd)))];
+    return [...new Set(cwds.map((cwd) => absolutePath(inFolder(target, cwd), cwd)))];
   }
 
   /** `{a,b}` expansion of one word. `{a..b}` sequences are left as text. */
@@ -519,7 +768,7 @@ class Reader {
   private expandTilde(word: string): string {
     return word.replace(/(^|[=:])~(\+|[A-Za-z_][\w.-]*)?(?=$|[/:])/g, (_all, before: string, who?: string) => {
       if (who === undefined || who === basename(this.home)) return before + mask(this.home);
-      return before + (who === "+" ? "." : DYNAMIC);
+      return before + (who === "+" ? HERE : DYNAMIC);
     });
   }
 }
@@ -541,6 +790,9 @@ function firstBraceGroup(s: string): { start: number; end: number; cuts: number[
   }
   return best && { start: best[0]!, end: best.at(-1)!, cuts: best };
 }
+
+/** `text` with `$PWD` and `~+` filled in for a command that runs in `cwd`. */
+export const inFolder = (text: string, cwd: string | undefined): string => text.replaceAll(HERE, cwd ?? DYNAMIC);
 
 export const hasGlob = (text: string): boolean => /[*?[]/.test(text);
 

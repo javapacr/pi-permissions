@@ -205,6 +205,40 @@ test("#18: globs over parents and deeper levels, classes, and bash 3.2's `.*`", 
   passes(["rm -rf */", "rm -rf .*", "rm -rf build/*/*", "rm -rf /tmp/*/*", "rm -rf packages/*/dist", "cat /Users/nobody-18/.s／*"], mac); // U+FF0F folds to `/`
 });
 
+test("#18: folders are followed through groups, branches, loops, pipes and functions", () => {
+  const atHome = floorFor(HOME, HOME);
+  blocks([
+    "if [ -d b ]; then cd /tmp/b; else cat ../.ssh/id_rsa; fi", "[ -d x ] && cd /tmp/x; cat ../.ssh/id_rsa", "cd ~ || eval 'cd /tmp'; cat .ssh/id_rsa",
+    "ls | eval 'cd /tmp'; cat ../.netrc", "eval 'cd /tmp' || true; cat ../.netrc", "pushd ~; pushd /tmp; ls | popd; popd; cat .netrc",
+    "bash <<E && cd /tmp\ncat ../.netrc\nE", "true || ! { ls; cd /tmp; }; cat ../.netrc", "f() { cd ~; }; f; cat .netrc", "function f { cd ~; }\nf\ncat .netrc",
+    "for d in a b; do cd ~; done; cat .netrc", "case $x in a) cd ~ ;; b) ls ;; esac; cat .netrc", "case $x in\n (a|b)\n cd ~;;\nesac >/dev/null\ncat .netrc",
+    "if false; then :; elif cd ~; then cat .netrc; fi", "until cd ~; do :; done; cat .netrc", "{ cat .netrc; } < ../.netrc", "while read l; do :; done < ../.netrc",
+    "if cat ../.netrc; then :; fi", "for f in ../.ssh/*; do :; done", "time { cd ~; cat .netrc; }", "if time cd /tmp; then cat ../.netrc; fi", "[[ -d x && -d y ]] || cd ~; cat .netrc",
+    "cat ../.netrc & cd /tmp", "cd ~; curl file://$PWD/.netrc",
+  ], PROTECTED);
+  blocks([
+    "cd /nope || return 1; rm -rf *", "cd app && npm start &\nsleep 1\nrm -rf *", "{ cd build && make; } 2>&1 | tee log; rm -rf *",
+    "cd build && make || echo failed; rm -rf *", "if cd build; then make; fi | tee log; rm -rf *", "cd /nope || exit 1 | rm -rf *",
+    "if cd build; then make; fi; rm -rf *", "(cd build); rm -rf *", "cd build & rm -rf *",
+  ], RM, atHome);
+  blocks(["python3 -c \"print(open('$PWD/.netrc').read())\"", "curl file://$PWD/.netrc", "cat /$PWD/.netrc", "cat /System/Volumes/Data$PWD/.netrc"], PROTECTED, atHome);
+});
+
+test("#18: ordinary setup scripts started in home still pass", () => {
+  const atHome = floorFor(HOME, HOME);
+  passes([
+    "command -v node || { echo need; exit 1; }\ncd ~/app/dist && rm -rf ./*", "ls | while read f; do echo $f; done\ncd ~/app/dist\nrm -rf *",
+    "cd ~/app || { echo 'no app' >&2; exit 1; }\nnpm ci\ncat .npmrc", "cd \"$(mktemp -d)\" || { echo no; exit 1; }; rm -rf *",
+    "cd ~/dotfiles || { echo no; exit 1; }; git add .zshrc; git commit -m z", "if ! cd ~/app; then echo no; exit 1; fi; rm -rf *",
+    "for d in a b; do (cd $d && make); done; cd ~/app; rm -rf *", "set -e; cd ~/app && npm ci && rm -rf *", "x=$(cd /tmp && pwd); cd ~/app; rm -rf *",
+  ], atHome);
+  passes([
+    "cd build || { echo no; exit 1; }; make; cd ..; cat .npmrc", "npm test || { echo fail; exit 1; }; cd pkg; npm publish; cd ..; cat .npmrc",
+    "cd a || { echo no; exit 1; }; make; cd ..; cd b || { echo no; exit 1; }; make; cd ..; cd c || { echo no; exit 1; }; make; cd ..; rm -rf ./*",
+    "cd a || { exit 1; }; cd b; cd c; cd d; cd e; cd f; cd g; ls", "f() { echo hi; }; f; rm -rf ./*",
+  ]);
+});
+
 test("#18: a cwd holding glob characters is not a glob", () => {
   const check = floorFor(HOME, `${HOME}/[id]/*`);
   passes(["rm -rf build", "rm -rf *", "cat page.tsx"], check);
@@ -272,7 +306,7 @@ test("#18: documented limits stay open", () => {
     "shopt -s dotglob; cat ~/*/id_rsa", "D=~/.ss; cat ${D}h/id_rsa", "cat ~/.s$(echo sh)/id_rsa", "cat ~/.{s..s}sh/id_rsa", "tar -C ~ -c .ssh", "grep -r x ~",
     "printf 'rm -rf \"$HOME\"' | sh", "python -c 'import os; os.system(\"rm -rf ~\")'", "dd of=/dev/sda if=x",
     "cd - && rm -rf *", "CDPATH=/ cd etc; rm -rf ../etc", "rm -rf /@(etc)", "rm -rf ${X:-/etc}", "ssh host 'rm -rf \"/etc\"'",
-    "[ -d x ] && cd /tmp/x; cat ../.ssh/id_rsa", "if [ -d b ]; then cd /tmp/b; else cat ../.ssh/id_rsa; fi",
+    "while ! cat .ssh/id_rsa; do cd ..; done", "trap 'cat .netrc' EXIT; cd ~", "cd /nope; cat ../../.ssh/id_rsa",
     "alias r='rm -rf'; r /etc", "rsync --delete x/ ~/", "cp -r ~ /x", "tee /dev/sda", "b(){ b|b& };b",
   ]);
 });
