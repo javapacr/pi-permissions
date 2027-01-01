@@ -84,7 +84,12 @@ import {
 } from "./spawn.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 
+type SpawnRecord = { agentName: string; cwd: string };
+/** Session entry holding one SpawnRecord. */
+const SPAWNED_ENTRY = "pi-permissions/spawned";
+
 type UiContext = {
+  sessionManager?: { getSessionId(): string; getEntries(): readonly object[] };
   ui: any;
   hasUI?: boolean;
   cwd?: string;
@@ -180,19 +185,38 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   /**
    * Agents this session started, for children that see other files than it
-   * does. Every session records its own starts only.
+   * does. Every session records its own starts only, in its session file too:
+   * after a restart it can resume a child without naming the agent.
    */
-  const spawned = new Map<string, { agentName: string; cwd: string }>();
+  const spawned = new Map<string, SpawnRecord>();
+  const addSpawn = (record: SpawnRecord): boolean => {
+    const key = JSON.stringify([record.agentName, record.cwd]);
+    if (spawned.has(key)) return false;
+    spawned.set(key, record);
+    return true;
+  };
+  const restoreSpawned = (ctx: UiContext) => {
+    for (const entry of ctx.sessionManager?.getEntries() ?? []) {
+      const { customType, data } = entry as { customType?: unknown; data?: Partial<SpawnRecord & { sessionId: string }> | null };
+      // A forked session file also holds the entries of the session it came from.
+      if (customType !== SPAWNED_ENTRY || data?.sessionId !== ctx.sessionManager?.getSessionId()) continue;
+      if (typeof data?.agentName === "string" && typeof data.cwd === "string") addSpawn({ agentName: data.agentName, cwd: data.cwd });
+    }
+  };
   /**
    * Their modes by full name, looked up again each time, so an edited agent file
    * counts from the next start. One name can mean different agents in different
-   * directories: the strictest mode counts. A removed directory (a worktree)
-   * no longer does.
+   * directories: the strictest mode counts. A missing directory (a removed
+   * worktree) counts only when it is the agent's only one.
    */
-  const recordedModes = () => strictestModes(...[...spawned.values()].filter(({ cwd }) => existsSync(cwd)).map(({ agentName, cwd }) => {
-    const agent = agentInput(agentName, cwd);
-    return { [agentDefinition(agent)?.names[0] ?? agentName]: resolveChildMode(agent) };
-  }));
+  const recordedModes = () => {
+    const modesOf = (records: SpawnRecord[]) => strictestModes(...records.map(({ agentName, cwd }) => {
+      const agent = agentInput(agentName, cwd);
+      return { [agentDefinition(agent)?.names[0] ?? agentName]: resolveChildMode(agent) };
+    }));
+    const records = [...spawned.values()];
+    return { ...modesOf(records.filter(({ cwd }) => !existsSync(cwd))), ...modesOf(records.filter(({ cwd }) => existsSync(cwd))) };
+  };
   const publishParentPolicy = () => {
     publishSpawnPolicy({ mode, agentModes: configAgentModes(childrenKeys), spawnedModes: recordedModes() });
   };
@@ -288,6 +312,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const cwd = resolve(ctx.cwd ?? process.cwd());
     const loaded = await reloadState(cwd);
     cache.clear();
+    restoreSpawned(ctx);
 
     if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(ctx.getSystemPrompt?.())) isChild = true;
     if (!isChild) {
@@ -486,7 +511,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     for (const spawn of spawns) {
       const agent = agentInput(spawn.agent, spawnCwd(cwd, spawn.cwd));
       const childSpawnMode = resolveChildMode({ ...agent, onRemoved: (warning) => warnOnce(warning, ctx) });
-      if (spawn.agent) spawned.set(JSON.stringify([spawn.agent, agent.cwd]), { agentName: spawn.agent, cwd: agent.cwd });
+      if (spawn.agent && addSpawn({ agentName: spawn.agent, cwd: agent.cwd })) {
+        pi.appendEntry?.(SPAWNED_ENTRY, { agentName: spawn.agent, cwd: agent.cwd, sessionId: ctx.sessionManager?.getSessionId() });
+      }
       // A resumed child always runs in the background.
       if (childSpawnMode === "bypassPermissions" || resumed || (batch.length > 0 && offered)) continue;
       if (runsForeground(spawn.async, agent, agent.agentDir, !isChild)) {

@@ -33,6 +33,9 @@ export type HarnessOptions = {
   env?: Record<string, string>;
   /** Tools pi.getAllTools() reports; default: pi-subagents' launch offer is registered. */
   tools?: string[];
+  /** Session entries: read at session_start, appended by the extension. Share the array to simulate a restart. */
+  entries?: Array<{ customType: string; data: unknown }>;
+  sessionId?: string;
   /** ctx.getSystemPrompt() result. */
   systemPrompt?: string;
   /** Fake fs.watch — FS5 hot-reload tests fire events deterministically. */
@@ -104,7 +107,9 @@ export function boot(opts: HarnessOptions = {}) {
     },
   };
 
+  const entries = opts.entries ?? [];
   const stubPi = {
+    appendEntry: (customType: string, data: unknown) => void entries.push({ customType, data }),
     registerFlag: (name: string, _def: unknown) => {
       registrations.flags.push(name);
     },
@@ -124,7 +129,7 @@ export function boot(opts: HarnessOptions = {}) {
     },
   };
 
-  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, getSystemPrompt: () => opts.systemPrompt ?? "" });
+  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager: { getEntries: () => entries, getSessionId: () => opts.sessionId ?? "s1" }, getSystemPrompt: () => opts.systemPrompt ?? "" });
 
   let booted: Promise<void> | undefined;
   const ensureBooted = () => (booted ??= extension(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));

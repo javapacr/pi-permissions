@@ -396,6 +396,35 @@ test("#23 a child that cannot see its file still honours a stricter inherited mo
   });
 });
 
+test("#23 a restarted session still knows the agents it started, for a resume", async () => {
+  const entries: HarnessOptions["entries"] = [{ customType: "pi-permissions/spawned", data: null }];
+  const opts = { entries, flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent", "subagent_resume"] } } };
+  await withHarness(opts, async (h) => {
+    await h.sessionStart();
+    for (let i = 0; i < 2; i++) assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+    assert.equal(entries.length, 2, "one entry per agent and directory");
+  });
+  await withHarness(opts, async (h) => {
+    await h.sessionStart();
+    assert.deepEqual(readSpawnPolicy()?.spawnedModes, { worker: "default" }, "before any call");
+    assert.equal(await h.toolCall("subagent_resume", { id: "x", message: "go on" }), undefined);
+    assert.deepEqual(readSpawnPolicy()?.spawnedModes, { worker: "default" }, "the first session's directory is gone, its record counts");
+  });
+  await withHarness({ ...opts, sessionId: "fork" }, async (h) => {
+    await h.sessionStart();
+    assert.deepEqual(readSpawnPolicy()?.spawnedModes, {}, "a forked session file: not its own starts");
+  });
+});
+
+test("#23 a lone child hands looser config pins on", async () => {
+  const policy = JSON.stringify({ pid: 1, mode: "default", agentModes: { worker: "bypassPermissions" } });
+  await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: policy } }, async (h) => {
+    await h.sessionStart();
+    for (let i = 0; i < 2; i++) await h.agentStart({ customPrompt: tag("scout") });
+    assert.equal(readSpawnPolicy()?.agentModes.worker, "bypassPermissions");
+  });
+});
+
 test("#23 a removed worktree does not tighten later starts", async () => {
   await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
     const tree = mkdtempSync(join(h.home, "wt-"));
