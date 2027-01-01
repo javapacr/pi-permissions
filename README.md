@@ -127,6 +127,8 @@ The `production-support` mode was removed. Old configs keep loading, each with a
 - Allow rules now apply. The old mode ignored them; `default` does not, so a call that matches one runs without a prompt unless a deny or ask rule or the safety floor also matches. Check your `allow` lists for rules broader than you want.
 - A `productionSupport` key is ignored.
 
+Agent files are also read more fully than before: `permissionMode` now takes effect in files with CRLF line endings and when a ` # comment` follows the value. Both used to be ignored, so a `permissionMode: bypassPermissions` written that way starts to apply, with no warning. Check your agent files for it.
+
 Per-agent modes, old or current, are resolved for single-agent `subagent` calls only; `tasks`, `chain` and `subagent_workflow` spawns skip them, so an old per-agent value there neither applies nor warns at spawn ([#23](https://github.com/javapacr/pi-permissions/issues/23)).
 
 ## Bundled defaults
@@ -206,6 +208,14 @@ Children have no TUI, so they can never prompt. Policy (decision D8):
 
   The child then enforces rules + floor even when the parent session runs no permission extension (floor semantics — no inheritance available).
 - Children run **without watchers** — per-spawn processes read fresh state at startup; the mode snapshot stays fixed for the process. `workflowScript`-spawned children receive no automatic injection (pass `extensionBindings` explicitly per spawn if needed).
+
+### Known gaps
+
+- **Foreground subagents may run without these rules.** Read from the pi-subagents 0.91.0 source, not tested in a live session: only background children load your installed extensions and get `PI_SUBAGENT_CHILD=1`. A foreground child loads pi-permissions only when it is listed for that agent (for example in `subagentOnlyExtensions`). Even then it isn't recognised as a child, so it ignores the inherited mode and starts in `defaultMode`, or in bypass when none is set.
+- **Per-agent modes come from the parent only.** pi-subagents 0.91.0 doesn't set `PI_SUBAGENT_CHILD_AGENT`, so a child can't look up its own `children.agentModes` entry or `permissionMode`. It uses the mode the parent injected.
+- **Aliases must be on one line** (`aliases: helper, hand`). A YAML block list isn't recognised, so spawning by such an alias ignores that file's `permissionMode`.
+- **Unknown mode values are skipped without a warning** in `children.agentModes` and `permissionMode`; the next source in the resolution order applies. Check the spelling of a mode that seems to have no effect.
+- **An agent file with no closing `---` still supplies its `permissionMode`**, although pi-subagents skips the file and may run another agent of the same name.
 
 ## Status bar, hot-reload, diagnostics
 
