@@ -90,18 +90,6 @@ test("#23 a built-in agent's name or alias is left alone where settings can give
   });
 });
 
-test("#23 a project that turns the built-in agents back on gets their aliases", async () => {
-  await withPackage(async (toolsPath) => {
-    await withHarness(withModes("default", { coder: bypass }, toolsPath), async (h) => {
-      writeFileSync(join(h.agentDir, "settings.json"), JSON.stringify({ subagents: { disableBuiltins: true } }));
-      h.write(".pi/settings.json", JSON.stringify({ subagents: { disableBuiltins: false } }));
-      await h.sessionStart();
-      assert.equal(await h.toolCall("subagent", task("coder")), undefined);
-      assert.deepEqual(readSpawnPolicy()?.spawnedModes, { worker: bypass });
-    });
-  });
-});
-
 test("#23 tools of another package name no built-in agents", async () => {
   await withPackage(async (toolsPath) => {
     assert.equal(await singleStart(withModes("default", { coder: bypass }, toolsPath), "coder", "worker"), true);

@@ -231,10 +231,9 @@ function subagentSettings(filePath: string): SubagentSettings | undefined {
  * are not read here, can hold another agent of that name.
  */
 function builtinsDecide(root: string | undefined, agentDir: string): boolean {
-  const user = subagentSettings(join(agentDir, "settings.json"));
-  const project = root ? subagentSettings(join(root, ".pi", "settings.json")) : undefined;
-  const scanned = [user, project].some((settings) => Array.isArray(settings?.agentScanDirs) && settings.agentScanDirs.length > 0);
-  return !scanned && (project?.disableBuiltins ?? user?.disableBuiltins) !== true;
+  const files = [join(agentDir, "settings.json"), ...(root ? [join(root, ".pi", "settings.json")] : [])];
+  return files.map(subagentSettings).every((settings) => settings?.disableBuiltins !== true
+    && !(Array.isArray(settings?.agentScanDirs) && settings.agentScanDirs.length > 0));
 }
 
 /**
