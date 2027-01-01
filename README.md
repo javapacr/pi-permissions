@@ -268,6 +268,7 @@ Still **not** covered, because it needs shell evaluation or knowledge of another
 
 - values only the shell knows: other variables (`X=/etc; rm -rf $X`), command output (`rm -rf $(echo /etc)`), `${…}` edits, `{a..z}` sequences, extended globs, `cd -`, `CDPATH`, `cd "$X"` followed by a relative path;
 - a `cd` that fails: a plain `cd x; …` (also `mkdir x && cd x; …`) is assumed to work, so its failure is followed only where the command asks (`cd x || …`, `if cd x`). Where several folders are possible, each later command is checked from all of them: `cd x || true; rm -rf *` started in home blocks, `cd x || exit` does not;
+- a function or script of yours that exits: after `cd x && die; rm -rf *`, a failed `cd` is not followed;
 - a second round of a loop in a folder the first one moved to, and a `trap` or function that runs later in another folder;
 - links the same command makes (`ln -s ~ h && cat h/.netrc`), and shell options (`shopt -s dotglob`);
 - code in other places: a script file, `source`d input, text piped to a shell (`printf … | sh`), code in another program's argument (`python -c`, `ssh host '…'`, `git rebase -x '…'`, `env -S '…'`), aliases and functions defined earlier;
@@ -277,6 +278,8 @@ Still **not** covered, because it needs shell evaluation or knowledge of another
 - a glob that matches a symlink (`cat k*/id_rsa` where `keys` links to `~/.ssh`, or `rm -rf */` where `build` links to `..`): only the folders before the first glob are resolved;
 - a few rare forms tracked in [#43](https://github.com/javapacr/pi-permissions/issues/43), such as a `cd` inside `<(…)` inside `[[ … ]]`;
 - block patterns written another way: `dd of=/dev/sda if=x`, `tee /dev/sda`, a renamed fork bomb.
+
+`exit`, `return`, `break` and `continue` end the reading only when they are sure to run: the plain command, with a number at most, without a redirect on it or on a group around it, and not redefined as a function or alias in the same command. After any other form, such as `cd x || { echo no; exit 1; } >&2` or `cd x || exit $?`, later commands are checked from both folders. Started in home, `rm -rf *` after it blocks even though the command would have stopped. Put the redirect on the `echo` (`cd x || { echo no >&2; exit 1; }`) or write a plain number, and it passes.
 
 This second check is for the `bash` tool only. Commands of the `powershell` tool get the raw-text check, as before, because PowerShell has other quoting and other commands.
 

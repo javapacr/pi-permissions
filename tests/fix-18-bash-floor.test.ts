@@ -377,7 +377,6 @@ test("#18: return ends a function (RC-a90aacf6445c)", () => {
     `f() { cd nope || { return 1; } ${"0".repeat(70)}1>/nope/x; rm -rf *; }; f`,
     "f() { cd nope || command -v return; rm -rf *; }; f", "f() { cd nope || return --help; rm -rf *; }; f",
   ], RM, atHome);
-  passes(["f() { cd nope || { echo no; return 1; } >&2; rm -rf *; }; f", "f() { if ! cd nope; then return 1; fi 2>/dev/null; rm -rf *; }; f"], atHome);
   passes(["deploy() { cd ~/app || return 1; rm -rf *; }; deploy"], atHome);
   blocks([
     "f() { cd ~; return; }; f; cat .netrc", "f() { for i in 1; do cd ~; return; done; cd /tmp; }; f; cat .netrc",
@@ -385,6 +384,67 @@ test("#18: return ends a function (RC-a90aacf6445c)", () => {
     "f() { cd ~ & return; }; cat ../.netrc", "f() { :; }; cd build || return 1; cat ../.netrc", "f() { bash -c 'cd build || return 1; cat ../.netrc'; }; f",
     "f() { return | cat ../.netrc; }; f",
   ], PROTECTED);
+});
+
+test("#18: what follows a return, exit, break or continue that may not run is checked", () => {
+  // Real bash 3.2 and 5.3 reach the last command in the first folder when `nope` is missing.
+  const inFunction = (...lines: string[]) => lines.map((line) => `f() { ${line}; rm -rf *; }; f`);
+  const inLoop = (...lines: string[]) => lines.map((line) => `for i in 1; do ${line}; rm -rf *; done`);
+  const onTop = (...lines: string[]) => lines.map((line) => `${line}; rm -rf *`);
+  blocks([
+    // After `&&`, the folder where the `cd` failed counts too.
+    ...inFunction(
+      "cd nope && { return 1; } 2>&-", "cd nope && { return 1; } >&2", "cd nope && { return 1; } {a[0]}>/dev/null", "cd nope && return 2>/dev/null",
+      "cd nope && { return 1; } >>log", "cd nope && { x && { return 1; } >>log; }", "cd nope && mkdir x && return >log", "cd nope && return 1",
+    ),
+    // No redirect is trusted, however the stream was closed.
+    ...inFunction("cd nope || { return 1; } >&2", "if ! cd nope; then return 1; fi 2>/dev/null").flatMap((c) => [c, `exec 3>&2-; ${c}`, `exec 2>&"-"; ${c}`, `exec 2>&-; eval '${c}'`, `exec 2>&-; bash -c '${c}'`]),
+    ...onTop(
+      "cd nope || exit >/nope/x", "cd nope || exit 1 2>/dev/null", "cd nope || { echo no; exit 1; } >>/nope/log", "cd nope && { exit 1; } >&2", "if ! cd nope; then exit 1; fi >log",
+      "while ! cd nope; do exit 1; done >log", "case x in x) cd nope || exit 1;; esac >log", "{ cd nope || { exit 1; } >log; }",
+    ),
+    "cd nope || exit 1 <<E\nE\nrm -rf *", "cd nope || { exit 1; } <<E\nE\nrm -rf *",
+    ...inLoop(
+      "cd nope || break >/nope/x", "cd nope || { continue; } >/nope/x", "cd nope && { break; } >&2", "cd nope && continue 2>/dev/null",
+      "cd nope && for j in 1; do break 2 >log; done", "cd nope && { break 2; } >log",
+    ),
+    // Anything but the plain command, with a number at most.
+    ...onTop("cd nope || command -v exit", "cd nope || exit 1 2", "cd nope || exit $X", "cd nope || X=1 exit", "cd nope && time exit", "cd nope && return 1", "cd nope && break", "cd nope && true && exit", "cd nope && true && exit 1 2>/dev/null", "cd nope || eval 'exit 1' >/nope/x", "cd nope || echo eval 'exit 1'"),
+    ...inFunction("cd nope && command return 1", "cd nope && time return 1", "cd nope && ! return 1", "cd nope && eval 'return 1'", "cd nope || builtin return 1", "cd nope && eval 'x && return'"),
+    ...inLoop("cd nope || command -v continue", "cd nope && eval break", "cd nope || break 0"),
+  ], RM, atHome);
+  // Redefined, before or after, or in nested code.
+  const redefined = (word: string) => [
+    `${word}() { :; }`, `${word} () { :; }`, `function ${word} { :; }`, `function ${word}() { :; }`, `\\${word}() { :; }`, `shopt -s expand_aliases\nalias ${word}=true`, `alias x=y '${word}'=true`, "alias $X",
+    `enable -n ${word}`, `builtin enable -n ${word}`, `eval '${word}() { :; }'`, `export 'BASH_FUNC_${word}%%=() { :; }'`,
+  ];
+  for (const word of ["return", "exit", "break", "continue"]) {
+    const use = word === "return" ? inFunction : word === "exit" ? onTop : inLoop;
+    for (const definition of redefined(word)) blocks(use(`cd nope || ${word}`).map((c) => `${definition}\n${c}`), RM, atHome);
+    blocks([`g() { ${use(`cd nope || ${word}`)}; }; ${word}() { :; }; g`], RM, atHome);
+  }
+  blocks(["f() { cd nope && { return 1; } 2>&-; cat .netrc; }; f"], PROTECTED, atHome);
+  blocks(["for i in 1; do cd ~; eval break; cd /tmp; done; cat .netrc", "f() { cd ~; eval 'return 1'; cd /tmp; }; f; cat .netrc", "for a in 1; do for b in 1; do cd ~; eval 'break 2'; done; cd /tmp; done; cat .netrc"], PROTECTED);
+  // In a pipe or in the background, bash 5 ignores `break`.
+  blocks([
+    "for i in 1; do { cd nope || break; rm -rf *; } | cat; done", "for i in 1; do { cd nope || continue; rm -rf *; } & done", "for i in 1; do coproc { cd nope || break; rm -rf *; }; done",
+    "for a in 1; do for b in 1; do { cd nope || break 2; rm -rf *; } |& cat; done; done",
+  ], RM, atHome);
+  // The plain forms are certain.
+  passes([
+    ...inFunction("cd nope || return", "cd nope || return 1", "cd nope || { echo no >&2; return 1; }", "if ! cd nope; then echo no; return 1; fi", "cd nope || { { return 1; }; }"),
+    ...onTop("cd nope || exit", "cd nope || exit 1", "cd nope || { echo no >&2; exit 1; }", "if ! cd nope; then exit 1; fi"),
+    ...inLoop("cd nope || break", "cd nope || continue", "cd nope || { echo no; continue 1; }"),
+    // A redirect that fails skips all of these, the `rm` too.
+    "(cd nope || exit 1; rm -rf *) >log 2>&1", "f() { cd nope || return 1; rm -rf *; } >log; f", "for i in 1; do cd nope || continue; rm -rf *; done >log", "{ cd nope || exit 1; rm -rf *; } 2>&1",
+    // These leave only a loop, a subshell or a function.
+    "cd app && for f in a b; do [ -f $f ] || continue; done >log; rm -rf *", "cd app && for f in a b; do x || { echo no; continue; } >&2; done; rm -rf *", "cd app && (x || exit 1) >log; rm -rf *", "cd app && f() { x || return 1; } >&2; rm -rf *", "cd app && { x || exit 1; } | tee log; rm -rf *",
+    "for d in a b; do cd nope || continue; rm -rf *; done | tee log", "for d in a b; do cd nope || continue; rm -rf *; done &", "for d in a; do cd nope || continue; ls | while read -r f; do x || break; done; rm -rf *; done",
+    "alias ll=ls; cd nope || exit 1; rm -rf *", "echo exit return; git commit -m 'alias exit=1'; cd nope || exit 1; rm -rf *",
+    "eval 'cd nope || exit 1; rm -rf *'", "eval 'f() { cd nope || return 1; rm -rf *; }'; f",
+  ], atHome);
+  // In a project, redirects cost nothing.
+  passes(["f() { cd app || { echo no; return 1; } >&2; rm -rf ./*; }; f", "cd app || { echo no; exit 1; } >&2; rm -rf ./*"]);
 });
 
 test("#18: rtk and mise exec prefixes keep the command's text arguments (RC-599076b73a7c)", () => {

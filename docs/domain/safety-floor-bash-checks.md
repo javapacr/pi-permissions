@@ -39,7 +39,7 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 
 - `readShell` returns each simple command with its words and every folder it may run in (`cwds`).
 - It handles quoting, `$'…'`, redirects, heredocs, braces, `~`, subshells, substitutions, and code given to a shell or `eval`.
-- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. `return` ends a function. `break` and `continue` count only inside a loop of the same subshell or function: elsewhere bash 5 ignores them and bash 3.2 stops, so the reader goes on. A plain `cd`, `mkdir` or `git clone` is assumed to work unless `||`, `if` or `!` asks.
+- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. `exit`, `return`, `break` and `continue` stop a flow only when they are certain to run (`jump`): the plain command with a number at most, no redirect, not redefined in the command (`redefines`; the text is read again when one is found). All others count as both run and not run. Any redirect on a compound command may fail and skip it (`ifSkipped`); nobody tries to work out which ones can. `break` and `continue` count only inside a loop of the same subshell or function: elsewhere bash 5 ignores them and bash 3.2 stops, so the reader goes on. A plain `cd`, `mkdir` or `git clone` is assumed to work unless `||`, `if` or `!` asks.
 
 ### What it does not evaluate
 
@@ -107,7 +107,7 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 - **New command that takes code:** add it to `SHELLS`.
 - **False block:** give the word a role in `wordRoles`, only if the command cannot open it. Add both the pass case and the nearest case that must still block.
 - **New expansion:** resolve it only if the value is certain without running anything. Else leave `DYNAMIC`.
-- **Less reading:** a word role or a flow that ends (`stay([])`) can open a bypass. Ask when the shell or the tool does something else: a failed redirect skips `return`, and an option before the skip option may take it as a value.
+- **Less reading:** a word role or a flow that ends (`stay([])`) can open a bypass. Ask when the shell or the tool does something else: a failed redirect skips `return`, so only an allowlisted form may end a flow. Two attempts to list the redirects that cannot fail were both bypassed. And an option before the skip option may take it as a value.
 - **Loops over input:** charge them to the budget (`step`, or `checkFolders` for work per folder), or a crafted command can stall the floor. Charge what it costs: a glob, a `$PWD`, an `rm` target or a folder path of thousands of characters is many times dearer than a plain word.
 - **Changed coverage:** update the README lists.
 - **Tests:** `tests/fix-18-bash-floor.test.ts` has blocked cases, passing cases, documented limits and bounds. `tests/fix-33-bash-alias-paths.test.ts` covers alias and deep-link words.

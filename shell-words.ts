@@ -52,9 +52,8 @@ const MAX_FOLDER_CHECKS = 100_000;
 const GLOB_CHECKS = 6;
 /** How many times as much a word of an `rm` costs. */
 const RM_COST = 4;
-/** Redirects that always work while no stream is closed. One digit each, so that this cannot backtrack. */
+/** A redirect after a compound command. */
 const GROUP_REDIRECT = /(?:\d*|\{\w[^\s{}]*\})[<>]|&>/y;
-const SAFE_REDIRECTS = /^(?:\s*(?:\d?[<>]&[012]|(?:\d?>>?|&>)\s*\/dev\/null)(?=\s|$))+\s*$/;
 /** File names are at most 255 bytes. */
 const MAX_GLOB_SEGMENT = 256;
 /** Reader steps allowed per input character. One pass needs at most one; nested
@@ -65,6 +64,8 @@ const MAX_BRACE_CHARS = 1 << 18;
 
 /** Commands whose arguments are themselves shell code. */
 const SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "trap", "watch"]);
+/** Commands that leave a shell, function or loop, and the numbers they surely take. */
+const JUMPS = new Map([["exit", /^\d{1,3}$/], ["return", /^\d{1,3}$/], ["break", /^[1-9]$/], ["continue", /^[1-9]$/]]);
 /** Words that may precede the command word of a simple command. */
 const COMMAND_PREFIXES = new Set(["if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin"]);
 
@@ -97,15 +98,21 @@ export function commandIndex(words: ShellWord[]): number {
 /** Every simple command in `command`, including those in substitutions,
  * subshells, `bash -c`/`eval` strings and heredocs fed to a shell. */
 export function readShell(command: string, home: string, cwd: string | undefined): SimpleCommand[] {
-  const out: SimpleCommand[] = [];
-  new Reader(command, home, out, {
-    braceChars: MAX_BRACE_CHARS,
-    steps: 10_000 + STEPS_PER_CHAR * command.length,
-    folderChecks: MAX_FOLDER_CHECKS,
-  }, 0).list(
-    [cwd === undefined ? undefined : mask(cwd)],
-  );
-  return out;
+  const redefined = new Set<string>();
+  for (;;) {
+    const known = redefined.size;
+    const out: SimpleCommand[] = [];
+    new Reader(command, home, out, {
+      braceChars: MAX_BRACE_CHARS,
+      steps: 10_000 + STEPS_PER_CHAR * command.length,
+      folderChecks: MAX_FOLDER_CHECKS,
+      redefined,
+    }, 0).list(
+      [cwd === undefined ? undefined : mask(cwd)],
+    );
+    if (redefined.size === known) return out;
+    // `exit() { …; }` also counts for an `exit` before it: read again, knowing that.
+  }
 }
 
 /** Where the shell may be after a command: when it succeeded, when it failed, and
@@ -129,7 +136,19 @@ type End = { close?: boolean; stops?: readonly string[] };
 type Dirs = { cwds: Cwds; below: Dirs } | undefined;
 
 /** What is left of the work one command may cost, shared by nested readers. */
-type Budget = { braceChars: number; steps: number; folderChecks: number };
+type Budget = {
+  braceChars: number;
+  steps: number;
+  folderChecks: number;
+  /** The {@link JUMPS} not to trust anywhere, because the command redefines them or
+   * because of {@link Reader.ranInSubshell}. */
+  readonly redefined: Set<string>;
+};
+
+/** How many {@link JUMPS} were read, how many of them may not run, and how many are
+ * `break` or `continue`. */
+type JumpCount = { all: number; unsure: number; ofLoop: number };
+const noJumps = (): JumpCount => ({ all: 0, unsure: 0, ofLoop: 0 });
 
 type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds };
 
@@ -158,14 +177,17 @@ class Reader {
   /** Open loops in this subshell or function: in bash 5, `break` does nothing outside one. */
   private loops = 0;
   private functions = 0;
-  private returnCount = 0;
+  /** In `eval` code, the loops and functions around it. */
+  private outerLoops = 0;
+  private outerFunctions = 0;
+  /** Jumps out of what is being read, and those that only end the current loop. */
+  private jumps: JumpCount = noJumps();
+  private loopJumps: JumpCount = noJumps();
   /** How many commands so far run shell code. */
   private shells = 0;
   private compounds = 0;
   /** Heredoc delimiters already found to have no closing line. */
   private readonly unclosed = new Set<string>();
-  /** After `2>&-`, even `>&2` fails. */
-  private readonly closesStream: boolean;
   private readonly s: string;
   private readonly home: string;
   private readonly out: SimpleCommand[];
@@ -174,7 +196,6 @@ class Reader {
 
   constructor(s: string, home: string, out: SimpleCommand[], budget: Budget, depth: number) {
     this.s = s;
-    this.closesStream = /[<>]&\s*-/.test(s);
     this.home = home;
     this.out = out;
     this.budget = budget;
@@ -222,9 +243,11 @@ class Reader {
       }
       const from = this.i;
       const dirs = this.dirs;
+      const before = this.jumpCount();
       last = this.andOr(cwds);
       if (s[this.i] === "&" && s[this.i + 1] !== "&") {
         this.i++;
+        this.ranInSubshell(before);
         this.dirs = dirs;
         last = stay(cwds); // it ran in the background
       }
@@ -248,7 +271,10 @@ class Reader {
       this.i += 2;
       this.lines();
       const from = op === "&&" ? left.ok : left.fail;
+      const before = this.jumpCount();
       const right = this.pipeline(from.length > 0 ? from : cwds);
+      // `cd x && return >log`: what follows runs when the `cd` failed, or when the `return` did.
+      const unsure = this.jumpCount().unsure > before.unsure;
       if (from.length === 0) continue; // `exit && x`: x never runs
       left =
         op === "&&"
@@ -256,7 +282,11 @@ class Reader {
               ok: right.ok,
               fail: this.union(left.fail, right.fail),
               // `mkdir x && exit`: what follows runs only when mkdir failed.
-              next: !left.assumed ? this.union(left.next, right.next) : right.next.length > 0 ? right.next : left.fail,
+              next: this.union(
+                unsure || right.next.length === 0 ? left.fail : [],
+                left.assumed ? [] : left.next,
+                right.next,
+              ),
               assumed: left.assumed && right.assumed,
             }
           : { ok: this.union(left.ok, right.ok), fail: right.fail, next: this.union(left.ok, right.next) };
@@ -273,8 +303,15 @@ class Reader {
       inverted = !inverted;
     }
     const dirs = this.dirs;
+    const before = this.jumpCount();
+    const saved = [{ ...this.jumps }, { ...this.loopJumps }] as const;
     let flow = this.command(cwds);
+    if (inverted) flow = this.ifSkipped(flow, before, cwds);
     this.blanks();
+    if (this.s[this.i] === "|" && this.s[this.i + 1] !== "|") {
+      this.ranInSubshell(before);
+      [this.jumps, this.loopJumps] = saved;
+    }
     while (this.s[this.i] === "|" && this.s[this.i + 1] !== "|") {
       this.step();
       this.i += this.s[this.i + 1] === "&" ? 2 : 1;
@@ -290,7 +327,8 @@ class Reader {
 
   private command(cwds: Cwds): Flow {
     if (++this.compounds > MAX_COMPOUNDS) throw tooDeep();
-    const { shells, returnCount } = this;
+    const { shells } = this;
+    const before = this.jumpCount();
     this.blanks();
     const compound = this.compound(cwds);
     const simple = compound === undefined ? this.simple(cwds) : undefined;
@@ -300,15 +338,30 @@ class Reader {
     this.blanks();
     GROUP_REDIRECT.lastIndex = this.i;
     if (GROUP_REDIRECT.test(this.s)) {
-      const from = this.i;
       this.simple(this.union(cwds, compound.next, compound.inside ?? []));
       if (this.shells > shells) this.lineHasShell = true;
-      // When the redirect fails, a `return` in the group does not run.
-      if (this.returnCount > returnCount && (this.closesStream || !SAFE_REDIRECTS.test(this.s.slice(from, this.i)))) {
-        return { ok: compound.ok, fail: this.union(compound.fail, cwds), next: this.union(compound.next, cwds) };
-      }
+      // When a redirect fails, nothing in the group runs. Any redirect may fail.
+      return this.ifSkipped(compound, before, cwds);
     }
     return compound;
+  }
+
+  /** Jumps read so far; `left` counts those that leave more than the current loop. */
+  private jumpCount(): JumpCount & { left: number } {
+    return { left: this.jumps.all, all: this.jumps.all + this.loopJumps.all, unsure: this.jumps.unsure + this.loopJumps.unsure, ofLoop: this.jumps.ofLoop + this.loopJumps.ofLoop };
+  }
+
+  /** What was read since `before` runs in a subshell, which shows only after it. There
+   * `break` may do nothing: read again, trusting none. */
+  private ranInSubshell(before: JumpCount): void {
+    if (this.jumpCount().ofLoop > before.ofLoop) this.budget.redefined.add("break").add("continue");
+  }
+
+  /** `flow`, or staying in `cwds` when a jump was read since `before`: it may not have run. */
+  private ifSkipped(flow: Flow, before: JumpCount & { left: number }, cwds: Cwds): Flow {
+    if (this.jumpCount().all === before.all) return flow;
+    (this.jumps.all > before.left ? this.jumps : this.loopJumps).unsure++;
+    return { ok: this.union(flow.ok, cwds), fail: this.union(flow.fail, cwds), next: this.union(flow.next, cwds) };
   }
 
   /** Read a compound command, or nothing when a simple one starts here. `inside`
@@ -329,7 +382,8 @@ class Reader {
           this.blanks();
         }
         // In macOS's bash 3.2, `if time cd x` leaves the shell where it was.
-        const timed = this.command(cwds);
+        const before = this.jumpCount();
+        const timed = this.ifSkipped(this.command(cwds), before, cwds);
         return { ok: this.union(timed.ok, cwds), fail: this.union(timed.fail, cwds), next: this.union(timed.next, cwds) };
       }
       case "[[":
@@ -378,17 +432,23 @@ class Reader {
         this.i += word.length;
         this.blanks();
         if (/^\w+\s+[{(]/.test(s.slice(this.i, this.i + 80))) this.skipWord();
-        this.command(cwds);
+        this.contained(() => {
+          this.command(cwds);
+          this.ranInSubshell(noJumps());
+        });
         return stay(cwds);
       case "case":
         return this.caseArms(cwds);
-      case "function":
+      case "function": {
         this.i += word.length;
         this.blanks();
+        const name = this.i;
         this.skipWord();
+        this.redefines(s.slice(name, this.i).replace(/[\\'"\n]/g, ""));
         this.blanks();
         this.emptyParentheses();
         return this.functionBody(cwds);
+      }
       default:
         return undefined;
     }
@@ -435,11 +495,13 @@ class Reader {
   /** Read a loop; returns where the shell may be after it, with the places it was
    * left early. */
   private leaving(read: () => Cwds): Cwds {
-    const outer = this.breaks;
+    const { breaks: outer, loopJumps } = this;
     this.breaks = [];
+    this.loopJumps = noJumps();
     this.loops++;
     const ends = this.union(read(), this.breaks);
     this.loops--;
+    this.loopJumps = loopJumps;
     this.breaks = this.union(outer, this.farBreaks);
     if (this.loops === 0 && this.functions === 0) this.farBreaks = [];
     return ends;
@@ -449,9 +511,19 @@ class Reader {
   private outsideLoops<T>(read: () => T): T {
     const outer = { loops: this.loops, farBreaks: this.farBreaks };
     this.loops = 0;
-    const result = read();
+    const result = this.contained(read);
     this.loops = outer.loops;
     this.farBreaks = outer.farBreaks;
+    return result;
+  }
+
+  /** Read what no jump can leave. */
+  private contained<T>(read: () => T): T {
+    const outer = [this.jumps, this.loopJumps] as const;
+    this.jumps = noJumps();
+    this.loopJumps = noJumps();
+    const result = read();
+    [this.jumps, this.loopJumps] = outer;
     return result;
   }
 
@@ -548,6 +620,7 @@ class Reader {
     const words: ShellWord[] = header === undefined || header === "case" ? [] : [{ text: header }];
     let redirect: ShellWord["redirect"];
     let heredoc: { stripTabs: boolean; from: number } | undefined;
+    let redirected = false;
     const endWord = (): void => {
       if (!this.open) return;
       if (heredoc !== undefined) {
@@ -580,6 +653,7 @@ class Reader {
         endWord();
         if (header === "case" && words.length > 2 && words.at(-1)!.text === "in") break;
         if (!array && header === undefined && words.length === 1 && this.emptyParentheses()) {
+          this.redefines(words[0]!.text);
           return this.functionBody(cwds);
         }
         this.i++;
@@ -599,6 +673,7 @@ class Reader {
         endWord();
         const op = /^(?:<<<|<<-|<<|<&|<>|<|>>|>\||>&|>)/.exec(s.slice(this.i, this.i + 3))![0];
         this.i += op.length;
+        redirected = true;
         redirect = op === "<<<" ? op : c;
         if ((op === "<<" || op === "<<-") && !this.arithmetic) {
           while (s[this.i] === " " || s[this.i] === "\t") this.i++;
@@ -613,7 +688,7 @@ class Reader {
     endWord();
     if (words.length === 0) return stay(cwds);
     this.emit(words, cwds);
-    return header === undefined ? this.effect(words, cwds) : stay(cwds);
+    return header === undefined ? this.effect(words, cwds, redirected) : stay(cwds);
   }
 
   private emit(words: ShellWord[], cwds: Cwds): void {
@@ -668,28 +743,53 @@ class Reader {
   }
 
   /** Where a simple command leaves the shell. */
-  private effect(words: ShellWord[], cwds: Cwds): Flow {
-    const first = words[commandIndex(words)]?.text;
+  private effect(words: ShellWord[], cwds: Cwds, redirected: boolean): Flow {
+    const at = commandIndex(words);
+    const first = words[at]?.text ?? "";
     if (first === "cd" || first === "pushd" || first === "popd") {
       const after = this.cwdsAfter(words, cwds);
       return { ok: after, fail: cwds, next: after, assumed: true };
     }
-    if (first === "exit") return stay([]);
-    if (first === "return" && this.functions > 0) {
-      this.returns = this.union(this.returns, cwds);
-      this.returnCount++;
-      // It does not run when its redirect fails, nor in `command -v return` or `return --help`.
-      return stay(words.some((w) => w.redirect !== undefined || /^-.*[a-z]/i.test(w.text)) ? cwds : []);
-    }
-    if ((first === "break" || first === "continue") && (this.loops > 0 || this.functions > 0)) {
-      this.breaks = this.union(this.breaks, cwds);
-      if (words.length > commandIndex(words) + 1) this.farBreaks = this.union(this.farBreaks, cwds);
-      if (this.loops > 0) return stay([]);
-      // In bash 3.2, one in a function ends the function and the loop that calls it.
-      this.returns = this.union(this.returns, cwds);
+    if (JUMPS.has(first)) return this.jump(first, words, cwds, redirected);
+    if (first === "alias" || first === "enable") {
+      for (const { text } of words.slice(at + 1)) this.redefines(text.split("=")[0]!);
     }
     if (first === "mkdir" || (first === "git" && words[commandIndex(words) + 1]?.text === "clone")) return { ...stay(cwds), assumed: true };
-    return this.nestedShell(words, cwds);
+    for (const { text } of words) {
+      const imported = /^BASH_FUNC_(\w+)/.exec(text)?.[1]; // how bash exports a function
+      if (imported !== undefined) this.redefines(imported);
+    }
+    const before = this.jumpCount();
+    return this.ifSkipped(this.nestedShell(words, cwds), before, cwds); // `eval 'exit 1' >log`
+  }
+
+  /** `exit`, `return`, `break` and `continue`. Only the plain command, with a number
+   * at most, is certain to run. What follows any other is read as if it may not have. */
+  private jump(name: string, words: ShellWord[], cwds: Cwds, redirected: boolean): Flow {
+    const args = words.slice(1);
+    const plain = words[0]!.text === name && !redirected && args.length <= 1 && args.every((w) => JUMPS.get(name)!.test(w.text));
+    const ofLoop = name === "break" || name === "continue";
+    const inside = name === "exit" || (ofLoop ? this.loops > this.outerLoops : this.functions > this.outerFunctions);
+    const certain = plain && inside && !this.budget.redefined.has(name);
+    const near = ofLoop && this.loops > 0 && plain && (args[0]?.text ?? "1") === "1";
+    const count = near ? this.loopJumps : this.jumps;
+    count.all++;
+    if (ofLoop) count.ofLoop++;
+    if (!certain) count.unsure++;
+    if (ofLoop && (this.loops > 0 || this.functions > 0)) {
+      this.breaks = this.union(this.breaks, cwds);
+      if (!near) this.farBreaks = this.union(this.farBreaks, cwds);
+    }
+    // In bash 3.2, `break` in a function, outside a loop, ends the function and the loop that calls it.
+    if (this.functions > 0 && (name === "return" || (ofLoop && this.loops === 0))) this.returns = this.union(this.returns, cwds);
+    return certain ? stay([]) : this.nestedShell(words, cwds);
+  }
+
+  /** Note a function or alias called `name` (masked), which may stand for one of {@link JUMPS}. */
+  private redefines(name: string): void {
+    const known = unmask(name);
+    if (JUMPS.has(known)) this.budget.redefined.add(known);
+    else if (name.includes(DYNAMIC) || hasGlob(name)) for (const jump of JUMPS.keys()) this.budget.redefined.add(jump);
   }
 
   /** The next word as written, without reading it. */
@@ -920,13 +1020,23 @@ class Reader {
     this.append(DYNAMIC);
   }
 
-  /** Read `script` as shell code. Only `eval` code shares this shell's `pushd` stack. */
+  /** Read `script` as shell code. Only `eval` code shares this shell's `pushd` stack,
+   * loops and functions. */
   private nested(script: string, cwds: Cwds, sameShell = false): Flow {
     const reader = new Reader(script, this.home, this.out, this.budget, this.depth);
     if (!sameShell) return reader.list(cwds);
     reader.dirs = this.dirs;
+    reader.loops = reader.outerLoops = this.loops;
+    reader.functions = reader.outerFunctions = this.functions;
     const flow = reader.list(cwds);
     this.dirs = reader.dirs;
+    this.breaks = this.union(this.breaks, reader.breaks);
+    this.farBreaks = this.union(this.farBreaks, reader.farBreaks);
+    this.returns = this.union(this.returns, reader.returns);
+    for (const count of ["all", "unsure", "ofLoop"] as const) {
+      this.jumps[count] += reader.jumps[count];
+      this.loopJumps[count] += reader.loopJumps[count];
+    }
     return flow;
   }
 
