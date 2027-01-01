@@ -28,7 +28,7 @@ export type SpawnPolicy = {
   mode: PermissionMode;
   /** The publisher's `children.agentModes`. */
   agentModes: Record<string, PermissionMode>;
-  /** Modes of agents the publisher itself started that had their own; see ResolveModeInput. */
+  /** The mode of every agent the publisher itself started, by full name; see resolveChildMode. */
   spawnedModes?: Record<string, PermissionMode>;
   /** Set by a child: what it was itself handed, for siblings in the same runner. */
   upstream?: Handed | null;

@@ -296,8 +296,8 @@ export function agentNames(input: AgentOverrideInput): string[] {
 export type ResolveModeInput = AgentOverrideInput & {
   /** `children.agentModes` handed down by the parent (spawn policy). */
   policyModes?: Record<string, PermissionMode>;
-  /** In a child: modes its parent recorded for the agents it started (spawn policy), by full name. */
-  spawnedModes?: Record<string, PermissionMode>;
+  /** In a child: the mode its parent recorded when it started this agent (spawn policy). */
+  recorded?: PermissionMode | undefined;
   /** The mode an agent without its own one gets. */
   inherited?: PermissionMode | undefined;
   onRemoved?: (warning: string) => void;
@@ -312,11 +312,9 @@ function currentMode(mode: PermissionMode, source: string, onRemoved?: (warning:
 
 /**
  * The named agent's own mode: config `children.agentModes` (the strictest entry
- * when several of its names have one) > frontmatter `permissionMode`. The mode the
- * parent recorded stands in for an agent file this child cannot see; a visible
- * file it can only tighten, as it may come from another project's agent.
+ * when several of its names have one) > frontmatter `permissionMode`.
  */
-export function perAgentMode(input: ResolveModeInput): PermissionMode | undefined {
+function perAgentMode(input: ResolveModeInput): PermissionMode | undefined {
   if (!input.agentName) return undefined;
   const config = configAgentModes(input.children);
   let winner: { name: string; mode: PermissionMode } | undefined;
@@ -328,12 +326,8 @@ export function perAgentMode(input: ResolveModeInput): PermissionMode | undefine
     if (mode && (!winner || strictestMode(mode, winner.mode) !== winner.mode)) winner = { name, mode };
   }
   if (winner) return currentMode(winner.mode, `children.agentModes.${winner.name}`, input.onRemoved);
-  const definition = agentDefinition(input);
-  const fullName = definition?.names[0] ?? input.agentName;
-  const spawned = input.spawnedModes && Object.hasOwn(input.spawnedModes, fullName) ? input.spawnedModes[fullName] : undefined;
-  const own = validModeOrUndefined(definition?.fields["permissionMode"]) ?? (definition && spawned ? input.inherited : undefined);
-  const mode = strictestMode(own, spawned);
-  return mode && currentMode(mode, `permissionMode of agent ${input.agentName}`, input.onRemoved);
+  const frontmatter = validModeOrUndefined(agentDefinition(input)?.fields["permissionMode"]);
+  return frontmatter && currentMode(frontmatter, `permissionMode of agent ${input.agentName}`, input.onRemoved);
 }
 
 /**
@@ -341,10 +335,17 @@ export function perAgentMode(input: ResolveModeInput): PermissionMode | undefine
  * the agent's own mode > inherited snapshot > rules-on-bypass floor. A winning
  * source that names the removed mode (#21) yields its fallback, and
  * `onRemoved` gets the warning.
+ *
+ * A child may see other files than its parent did (a worktree, another
+ * project), so the mode the parent recorded for it also counts: the stricter of
+ * the two, or the recorded one alone when the child sees neither a mode nor a
+ * file for itself.
  */
 export function resolveChildMode(input: ResolveModeInput): PermissionMode {
-  return perAgentMode(input)
-    ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);
+  const own = perAgentMode(input);
+  if (input.recorded && !own && !agentDefinition(input)) return input.recorded;
+  const mode = own ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);
+  return strictestMode(mode, input.recorded)!;
 }
 
 /** Reason when an ask-rule (or ask decision) fail-closes in a child. */
