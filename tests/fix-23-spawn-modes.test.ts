@@ -419,6 +419,24 @@ test("#23 a resumed child is held to the mode its first start resolved, without 
   }
 });
 
+test("#23 the modes in a binding only tighten, without a tag too", async () => {
+  for (const [parent, bound, name, blocked] of [
+    ["default", "bypassPermissions", "worker", true],
+    ["bypassPermissions", "default", undefined, true],
+    ["bypassPermissions", "default", "scout", false],
+  ] as const) {
+    const env = {
+      [SPAWN_POLICY_ENV]: JSON.stringify({ pid: 1, mode: parent, agentModes: {} }),
+      PI_SUBAGENT_EXTENSION_BINDINGS: JSON.stringify({ [NS]: { mode: parent, agents: { worker: bound } } }),
+    };
+    await withHarness({ child: true, env }, async (h) => {
+      await h.sessionStart();
+      await h.agentStart({ customPrompt: name ? tag(name) : "no tag" });
+      assert.equal(await bashBlocked(h), blocked, `${parent} ${bound} ${name}`);
+    });
+  }
+});
+
 test("#23 a start that was refused is not recorded", async () => {
   await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
     await h.sessionStart();
