@@ -148,7 +148,8 @@ test("#18: cd that may fail, sit in a pipeline, take a glob or name a shell", ()
     "cd ''; cat ../.netrc", "popd; cat ../.ssh/id_rsa", "time -p cd ~; cat .netrc",
   ], PROTECTED);
   blocks(["cd /e* && rm -rf *", "cd / || (exit 1); rm -rf *", "cd ~ || cd /tmp; rm -rf *", "yes | { cd ~ && rm -rf *; }", "cd ~ && cd build || cd ~; rm -rf *",
-    "cd ~ || { if [ -t 1 ]; then echo no; fi }; rm -rf *", "(case $1 in a) cd /x || cd ~ ;; b) ;; esac; rm -rf *)", "cd ~ || { mkdir -p ~/w; cd ~/w; }; rm -rf *"], RM);
+    "cd ~ || { if [ -t 1 ]; then echo no; fi }; rm -rf *", "(case $1 in a) cd /x || cd ~ ;; b) ;; esac; rm -rf *)",
+    "FLAG=$((1 << 2))\ncd ~\nrm -rf *\ncase $1 in\n1) echo a;;\n2) echo b;;\nesac", "if [[ $l =~ ^(a|b)#x ]]; then :; fi; cd ~; rm -rf *", "cd ~ || { mkdir -p ~/w; cd ~/w; }; rm -rf *"], RM);
   // Started in home, the shell may still be there.
   const atHome = floorFor(HOME, HOME);
   blocks(["cd ~/work/app || cd ~; cat .aws/credentials", "cd work/x || true; cat .netrc"], PROTECTED, atHome);
@@ -218,7 +219,14 @@ test("#18: folders are followed through groups, branches, loops, pipes and funct
     "for ((i=0;i<3;i++)) do cd ~; cat .netrc; done", "for ((;;)) { cd ~; cat .netrc; }", "for x do cd ~; cat .netrc; done", "for x\ndo cd ~; cat .netrc; done",
     "case x in x) cd ~ ;& y) cat .netrc;; esac", "{ cd ~; bash; } <<E\ncat .netrc\nE", "{\nbash\n} <<E\ncat ../.netrc\nE", "case x in(x) cd ~;; esac; cat .netrc",
     "(kw=(if for while); cd /tmp); cat ../.netrc", "for x in 1; do cd ~; break; cd /tmp; done; cat .netrc", "coproc { cd ~; cat .netrc; }", "coproc P { cd ~; cat .netrc; }",
-    "files=(../.ssh/id_rsa)", "cd ~; pushd /tmp; eval popd; cat .netrc", "cd ~; eval 'pushd /tmp'; popd; cat .netrc", "[[ -d x && -d y ]] || cd ~; cat .netrc",
+    "files=(../.ssh/id_rsa)",
+    "bytes=$((n<<10))\ncat ../.netrc\npython3 - <<E\n10\nE", "((m=1<<2))\ncat ../.netrc\n2", "if ((f<<1)); then :; fi\ncat ../.netrc\n1", "n=$[1<<2]\ncat ../.netrc\n2]",
+    "[[ $l =~ ^([[:space:]]*)#(.*)$ ]] && x=1; cat ../.netrc", "while read -r l; do [[ $l =~ ^( *)# ]] && continue; echo \"$l\"; done < f; cat ../.netrc",
+    "[[ $l == @(a|b)#* ]]; cat ../.netrc", "ls !(a)#b; cat ../.netrc", "if [[ $w =~ ^(if|while)$ ]]; then cd /tmp; fi; cat ../.netrc", "if [[ -d x ]] then cd ~; cat .netrc; fi",
+    "[[ -f ../.netrc ]]", "case x\nin (x) cat ../.netrc\n;; esac", "case $l in @(a)#*) ;; esac; cat ../.netrc", "git commit -m clone && cd /tmp; cat ../.netrc", "[[ a == b; cat ../.netrc", "while cd ~ && break; do :; done; cat .netrc", "while x; do\\\n cd ~; break; done; cat .netrc",
+    "{ cd ~; break; }; cat .netrc", "{ cd ~; mkdir x && exit; }; cat .netrc", "for a in 1; do for b in 1; do cd ~; break 2; done; cd /tmp; done; cat .netrc",
+    "f() { cd ~; return; cd /tmp; }; f; cat .netrc", "case x in x) cd ~ ;;& y) :;; *) cat .netrc;; esac", "(cd ~; bash) <<E\ncat .netrc\nE",
+    "cat <<\\\nE\n$(cat ../.netrc)\nE", "f(            ) { cd ~; cat .netrc; }", "cd ~; pushd /tmp; eval popd; cat .netrc", "cd ~; eval 'pushd /tmp'; popd; cat .netrc", "[[ -d x && -d y ]] || cd ~; cat .netrc",
     "cat ../.netrc & cd /tmp", "cd ~; curl file://$PWD/.netrc",
   ], PROTECTED);
   blocks([
@@ -334,7 +342,7 @@ test("#18: past its bounds the reader blocks, and it stays fast", () => {
   passes([
     reread(5), substitutions(30), `echo ${"{a,b}".repeat(12)}`,
     `echo ${"{".repeat(100_000)}`, `echo ${"'".repeat(100_001)}`, `echo ${'"$(('.repeat(10)}`, `ls ~/${"*a".repeat(20_000)}`,
-    `echo ${"\\\"".repeat(100_000)}`, `cat <<A\n${"x <<A\n".repeat(20_000)}`, `echo ${"a ".repeat(20_000)}`, `echo ${"`".repeat(10_001)}`, "cd a;".repeat(20_000), "pushd /a;".repeat(60_000),
+    `echo ${"\\\"".repeat(100_000)}`, `cat <<A\n${"x <<A\n".repeat(20_000)}`, `echo ${"a ".repeat(20_000)}`, `echo ${"`".repeat(10_001)}`, "cd a;".repeat(20_000), "[[ a ".repeat(20_000), Array.from({ length: 50 }, (_, i) => `x=$((1<<${i}))\n`).join(""), "pushd /a;".repeat(60_000),
     `${"cd /a||cd /b;".repeat(18)}echo '${"~".repeat(600_000)}'`, `${"cd x || { mkdir -p x; cd x; }\n".repeat(6)}${"echo hi there\n".repeat(300)}`,
     `ls ${Array.from({ length: 100 }, (_, i) => `${i}/${"a/".repeat(2_000)}..`).join(" ")}`, `ls /x${"[[:".repeat(40_000)}`,
   ]);

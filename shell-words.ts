@@ -135,12 +135,17 @@ class Reader {
   private ignoreDoubleQuotes = false;
   /** The same for an unterminated `${`. */
   private ignoreParameters = false;
+  /** A `[[` without its `]]` was found: later ones are read as plain words. */
+  private openTests = false;
   /** Heredocs opened on the current line, and whether a shell runs on it. */
   private pending: Heredoc[] = [];
   private lineHasShell = false;
   private dirs: Dirs;
-  /** Where `break` and `continue` left the loop being read. */
+  /** Where `break`, `continue` and `return` left the loop or function being read,
+   * and where `break 2` left the ones around it. */
   private breaks: Cwds = [];
+  private farBreaks: Cwds = [];
+  private loops = 0;
   /** How many commands so far run shell code. */
   private shells = 0;
   private compounds = 0;
@@ -234,7 +239,8 @@ class Reader {
           ? {
               ok: right.ok,
               fail: union(left.fail, right.fail),
-              next: left.assumed ? right.next : union(left.next, right.next),
+              // `mkdir x && exit`: what follows runs only when mkdir failed.
+              next: !left.assumed ? union(left.next, right.next) : right.next.length > 0 ? right.next : left.fail,
               assumed: left.assumed && right.assumed,
             }
           : { ok: union(left.ok, right.ok), fail: right.fail, next: union(left.ok, right.next) };
@@ -277,19 +283,19 @@ class Reader {
     // What may follow a compound command: redirects, for every command in it.
     this.blanks();
     if (/^(?:\d*[<>]|&>)/.test(this.s.slice(this.i, this.i + 9))) {
-      this.simple(union(cwds, compound.next));
+      this.simple(union(cwds, compound.next, compound.inside ?? []));
       if (this.shells > shells) this.lineHasShell = true;
     }
     return compound;
   }
 
-  /** Read a compound command, or nothing when a simple one starts here. */
-  private compound(cwds: Cwds): Flow | undefined {
+  /** Read a compound command, or nothing when a simple one starts here. `inside`
+   * is where a subshell moved to. */
+  private compound(cwds: Cwds): (Flow & { inside?: Cwds }) | undefined {
     const s = this.s;
     if (s[this.i] === "(") {
       this.i++;
-      this.subshell(cwds, s[this.i] === "(");
-      return stay(cwds);
+      return { ...stay(cwds), inside: this.subshell(cwds, this.arithmetic || s[this.i] === "(") };
     }
     const word = this.peekWord();
     switch (word) {
@@ -304,6 +310,8 @@ class Reader {
         const timed = this.command(cwds);
         return { ok: union(timed.ok, cwds), fail: union(timed.fail, cwds), next: union(timed.next, cwds) };
       }
+      case "[[":
+        return this.test(cwds);
       case "{": {
         this.i++;
         const body = this.list(cwds, { stops: ["}"] });
@@ -315,10 +323,14 @@ class Reader {
       case "while":
       case "until": {
         this.i += word.length;
-        const test = this.list(cwds, { stops: ["do", "done"] });
-        const [enter, leave] = word === "while" ? [test.ok, test.fail] : [test.fail, test.ok];
-        if (test.stop !== "do") return stay(union(leave, cwds));
-        return stay(union(leave, this.loopBody(enter.length > 0 ? enter : cwds, "done")));
+        return stay(
+          this.leaving(true, () => {
+            const test = this.list(cwds, { stops: ["do", "done"] });
+            const [enter, leave] = word === "while" ? [test.ok, test.fail] : [test.fail, test.ok];
+            if (test.stop !== "do") return union(leave, cwds);
+            return union(leave, this.list(enter.length > 0 ? enter : cwds, { stops: ["done"] }).next);
+          }),
+        );
       }
       case "for":
       case "select":
@@ -353,29 +365,72 @@ class Reader {
         this.blanks();
         this.skipWord();
         this.blanks();
-        if (/^\(\s*\)/.test(s.slice(this.i, this.i + 8))) this.i = s.indexOf(")", this.i) + 1;
+        this.emptyParentheses();
         return this.functionBody(cwds);
       default:
         return undefined;
     }
   }
 
-  /** Read a loop's body; returns where the loop may end. */
+  /** `[[ … ]]`, where `(`, `|`, `<` and `#` are not shell syntax. Nothing is read
+   * when it does not end. */
+  private test(cwds: Cwds): Flow | undefined {
+    const s = this.s;
+    const start = this.i;
+    if (this.openTests) return undefined;
+    const words: ShellWord[] = [{ text: "[[" }];
+    const endWord = (): void => {
+      if (this.open) words.push({ text: this.expandTilde(this.word) });
+      this.word = "";
+      this.open = false;
+    };
+    this.i += 2;
+    while (this.i < s.length) {
+      this.step();
+      if (!this.open && this.peekWord() === "]]") {
+        this.i += 2;
+        this.emit(words, cwds);
+        return stay(cwds);
+      }
+      if (/[\s()|&<>;]/.test(s[this.i]!)) {
+        endWord();
+        this.i++;
+      } else {
+        this.wordPart(cwds);
+      }
+    }
+    this.openTests = true;
+    this.word = "";
+    this.open = false;
+    this.i = start;
+    return undefined;
+  }
+
   private loopBody(cwds: Cwds, stop: string): Cwds {
+    return this.leaving(true, () => this.list(cwds, { stops: [stop] }).next);
+  }
+
+  /** Read a loop or function; returns where the shell may be after it, with the
+   * places it was left early. */
+  private leaving(loop: boolean, read: () => Cwds): Cwds {
     const outer = this.breaks;
     this.breaks = [];
-    const body = this.list(cwds, { stops: [stop] });
-    const ends = union(body.next, this.breaks);
-    this.breaks = outer;
+    if (loop) this.loops++;
+    const ends = union(read(), this.breaks);
+    if (loop) this.loops--;
+    this.breaks = union(outer, this.farBreaks);
+    if (this.loops === 0) this.farBreaks = [];
     return ends;
   }
 
-  private subshell(cwds: Cwds, arithmetic: boolean): void {
+  /** Read up to the closing `)`; returns where the subshell ended. */
+  private subshell(cwds: Cwds, arithmetic: boolean): Cwds {
     const outer = { dirs: this.dirs, arithmetic: this.arithmetic };
     this.arithmetic = arithmetic;
-    this.list(cwds, { close: true });
+    const { next } = this.list(cwds, { close: true });
     this.dirs = outer.dirs;
     this.arithmetic = outer.arithmetic;
+    return next;
   }
 
   /** After `if` or `elif`, up to `fi`. */
@@ -399,6 +454,8 @@ class Reader {
   private caseArms(cwds: Cwds): Flow {
     const s = this.s;
     this.simple(cwds, "case");
+    this.lines();
+    if (this.peekWord() === "in") this.i += 2; // `in` on its own line
     let after: Cwds = [];
     let matchesAll = false;
     let from = cwds;
@@ -410,9 +467,14 @@ class Reader {
         break;
       }
       const start = this.i;
-      while (this.i < s.length && s[this.i] !== ")") {
+      if (s[this.i] === "(") this.i++;
+      // Up to the `)` that ends the pattern, past those of `@(a|b)`.
+      for (let depth = 0; this.i < s.length; ) {
         this.step();
-        if (/[\s(|;&<>]/.test(s[this.i]!)) this.i++;
+        const c = s[this.i]!;
+        if (c === "(") depth++;
+        else if (c === ")" && depth-- === 0) break;
+        if (/[\s()|;&<>]/.test(c)) this.i++;
         else this.wordPart(cwds);
       }
       if (/^\(?\s*\*\s*$/.test(s.slice(start, Math.min(this.i, start + 64)))) matchesAll = true;
@@ -422,7 +484,7 @@ class Reader {
       const arm = this.list(from, { stops: [";;", "esac"] });
       after = union(after, arm.next);
       if (arm.stop === undefined || arm.stop === "esac") break;
-      from = arm.stop === ";;" ? cwds : union(cwds, arm.next); // `;&` goes on into the next arm
+      if (arm.stop !== ";;") from = union(from, arm.next); // `;&` and `;;&` go on into a later arm
     }
     return stay(matchesAll ? after : union(cwds, after));
   }
@@ -430,7 +492,7 @@ class Reader {
   /** A function may be called later, so a `cd` in it may or may not have run. */
   private functionBody(cwds: Cwds): Flow {
     this.lines();
-    return stay(union(cwds, this.command(cwds).next));
+    return stay(union(cwds, this.leaving(false, () => this.command(cwds).next)));
   }
 
   /** A simple command: its words up to an unquoted separator. The header of a
@@ -444,7 +506,7 @@ class Reader {
     const endWord = (): void => {
       if (!this.open) return;
       if (heredoc !== undefined) {
-        const quoted = /['"\\]/.test(s.slice(heredoc.from, this.i));
+        const quoted = /['"\\]/.test(s.slice(heredoc.from, this.i).replace(/\\\n/g, ""));
         this.pending.push({ delimiter: unmask(this.word), quoted, stripTabs: heredoc.stripTabs, cwds });
       } else {
         for (const text of this.expandBraces(this.word)) words.push({ text: this.expandTilde(text), redirect });
@@ -472,13 +534,13 @@ class Reader {
         const array = this.open && this.word.endsWith("=");
         endWord();
         if (header === "case" && words.length > 2 && words.at(-1)!.text === "in") break;
-        if (!array && header === undefined && words.length === 1 && /^\(\s*\)/.test(s.slice(this.i, this.i + 8))) {
-          this.i = s.indexOf(")", this.i) + 1;
+        if (!array && header === undefined && words.length === 1 && this.emptyParentheses()) {
           return this.functionBody(cwds);
         }
         this.i++;
         if (array) this.arrayItems(cwds);
-        else this.subshell(cwds, s[this.i] === "(");
+        else this.subshell(cwds, this.arithmetic || s[this.i] === "(");
+        if (/[^\s;&|)]/.test(s[this.i] ?? ")")) this.append(DYNAMIC); // the word goes on: `(a|b)#c`
       } else if ((c === "<" || c === ">") && next === "(") {
         this.i += 2;
         this.subshell(cwds, false);
@@ -505,10 +567,14 @@ class Reader {
     }
     endWord();
     if (words.length === 0) return stay(cwds);
+    this.emit(words, cwds);
+    return header === undefined ? this.effect(words, cwds) : stay(cwds);
+  }
+
+  private emit(words: ShellWord[], cwds: Cwds): void {
     this.out.push({ words, cwds });
     this.budget.steps -= 8 * words.length * (cwds.length - 1);
     this.step();
-    return header === undefined ? this.effect(words, cwds) : stay(cwds);
   }
 
   /** The items of `name=(…)`, past the closing `)`. */
@@ -530,17 +596,30 @@ class Reader {
       return { ok: after, fail: cwds, next: after, assumed: true };
     }
     if (first === "exit") return stay([]);
-    if (first === "break" || first === "continue") {
+    if (first === "return") this.breaks = union(this.breaks, cwds); // outside a function it does nothing
+    if ((first === "break" || first === "continue") && this.loops > 0) {
       this.breaks = union(this.breaks, cwds);
+      if (words.length > commandIndex(words) + 1) this.farBreaks = union(this.farBreaks, cwds);
       return stay([]);
     }
-    if (first === "mkdir" || (first === "git" && words.some((w) => w.text === "clone"))) return { ...stay(cwds), assumed: true };
+    if (first === "mkdir" || (first === "git" && words[commandIndex(words) + 1]?.text === "clone")) return { ...stay(cwds), assumed: true };
     return this.nestedShell(words, cwds);
   }
 
   /** The next word as written, without reading it. */
   private peekWord(): string {
-    return /^[^\s;&|<>()]{0,9}/.exec(this.s.slice(this.i, this.i + 9))![0];
+    const word = /^[^\s;&|<>()]{0,9}/.exec(this.s.slice(this.i, this.i + 9))![0];
+    // `do\<newline>` is `do`.
+    return word.endsWith("\\") && this.s[this.i + word.length] === "\n" ? word.slice(0, -1) : word;
+  }
+
+  /** Pass the `()` of a function definition, if one is here. */
+  private emptyParentheses(): boolean {
+    const empty = /\(\s*\)/y;
+    empty.lastIndex = this.i;
+    if (!empty.test(this.s)) return false;
+    this.i = empty.lastIndex;
+    return true;
   }
 
   private skipWord(): void {
@@ -636,7 +715,7 @@ class Reader {
   }
 
   /** Double-quoted text up to `close`; false when the text ends first. */
-  private quotedUntil(close: '"' | "}" | undefined, cwds: Cwds, singleQuotes = false): boolean {
+  private quotedUntil(close: '"' | "}" | "]" | undefined, cwds: Cwds, singleQuotes = false): boolean {
     const s = this.s;
     while (this.i < s.length) {
       this.step();
@@ -691,6 +770,13 @@ class Reader {
       this.word = before;
       this.append(known ? this.variable(known[1]!) : DYNAMIC);
       this.depth--;
+    } else if (next === "[") {
+      this.i += 2; // `$[1 << 2]`
+      const before = this.word;
+      const start = this.i;
+      if (!this.quotedUntil("]", cwds)) this.i = start;
+      this.word = before;
+      this.append(DYNAMIC);
     } else if (next === "'" && !quoted) {
       this.i += 2;
       this.ansiC();
