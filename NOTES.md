@@ -353,7 +353,10 @@ Date: 2026-08-28 (system clock) · Charge: `~/.pi/tmp/fs4-charge.md`
     child-side (post-decode) → idempotent double-resolution, and the
     override still applies when the parent session doesn't run this
     extension at all.
-  - `frontmatterAgentMode`: light agent-definition scan (project
+  - `frontmatterAgentMode` (superseded by #23: `agentDefinition` in child.ts
+    picks the file pi-subagents runs, git-root policy included; the lookup
+    described here lives on in earlier-pins.ts, where it can only tighten):
+    light agent-definition scan (project
     `.pi/agents`/`.agents` nearest-first walk up to home, then user
     `~/.agents` + `<agentDir>/agents`, then the shared npm-store
     pi-subagents `agents/` dir). Matches filename stem, frontmatter
@@ -490,7 +493,8 @@ to the same array — handler-order caveat in judgment call 4.
   supports it). Documented; parking lot if it matters.
 - **No live mode tracking** (D8 ships snapshot-at-spawn; parking lot).
 - Frontmatter scan approximates pi-subagents' project-root resolution
-  (nearest-wins default mirrored; `git-root` policy mode not).
+  (nearest-wins default mirrored; `git-root` policy mode not). Superseded by
+  #23: `projectRoot` in child.ts mirrors both.
 - Built-in agent dir scan relies on the shared npm-store layout
   (`<agentDir>/npm/node_modules/pi-subagents/agents`); a
   differently-installed pi-subagents just means no builtin override.

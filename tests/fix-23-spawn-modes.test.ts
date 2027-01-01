@@ -627,6 +627,22 @@ test("#23 a mode change and a config reload drop approvals and keep the records"
   }
 });
 
+test("#23 saving an allow rule from a tasks prompt keeps the answers just given; a changed ask rule drops them", async () => {
+  for (const edit of [false, true]) {
+    await withHarness({ fakeWatch: true, flags: { "permission-mode": "default" }, projectConfig: { permissions: { ask: ["Agent(worker)"] } } }, async (h) => {
+      await h.sessionStart();
+      h.choices.push("Allow now", "Allow in project directory");
+      assert.equal(await h.toolCall("subagent", { tasks: [task("worker"), task("scout")] }), undefined);
+      if (edit) h.write(".pi/permissions.json", JSON.stringify({ permissions: { ask: ["Agent(worker)", "Agent(other)"] } }));
+      h.fireWatchEvent(join(h.cwd, ".pi"), "permissions.json");
+      h.dialogs.length = 0;
+      h.choices.push("Allow now", "Allow now");
+      assert.equal(await h.toolCall("subagent_launch", launch("worker")), undefined);
+      assert.deepEqual(h.dialogs.map(({ title }) => title), [...(edit ? ["🔒 Agent(worker)"] : []), "🔒 subagent_launch"]);
+    });
+  }
+});
+
 // ---------------------------------------------------------- Agent rules
 
 for (const [form, call] of FORMS) {

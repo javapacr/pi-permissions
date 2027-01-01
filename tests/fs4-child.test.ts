@@ -2,11 +2,12 @@
  * FS4 acceptance — child mode inheritance (D8) + degradation matrix.
  *
  * Unit: binding decode edge cases, override precedence (config agentModes >
- * agent frontmatter permissionMode > inherited snapshot > bypass floor),
+ * agent frontmatter permissionMode > parent's mode > bypass floor; a binding
+ * caps them all),
  * agent-file matching. Factory: the full inherited-mode × tool matrix via
  * the harness (every prompt-decision path terminates fail-closed, zero
  * dialogs), ask-rule fail-close, allow-rule consultation,
- * and per-agent overrides beating the inherited snapshot.
+ * and per-agent overrides beating the parent's mode.
  */
 
 import assert from "node:assert/strict";
@@ -24,6 +25,8 @@ import { withHarness, type Harness } from "./harness.ts";
 
 const bash = (command: string) => ({ command });
 const binding = (mode: string) => JSON.stringify({ [BINDINGS_NAMESPACE]: { mode } });
+/** The mode of the parent session, as its environment hands it down. */
+const policy = (mode: string) => JSON.stringify({ pid: 1, mode, agentModes: {} });
 
 const ALL_MODES = ["default", "acceptEdits", "bypassPermissions"] as const;
 
@@ -242,7 +245,7 @@ test("CHILD: config agentModes override beats inherited snapshot (default parent
   await withHarness({
     child: true,
     env: {
-      PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"),
+      PI_PERMISSIONS_SPAWN_POLICY: policy("default"),
       PI_SUBAGENT_CHILD_AGENT: "worker",
     },
     projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
@@ -257,7 +260,7 @@ test("CHILD: frontmatter permissionMode beats inherited snapshot (default parent
   await withHarness({
     child: true,
     env: {
-      PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"),
+      PI_PERMISSIONS_SPAWN_POLICY: policy("default"),
       PI_SUBAGENT_CHILD_AGENT: "worker",
     },
   }, async (h) => {
@@ -265,6 +268,17 @@ test("CHILD: frontmatter permissionMode beats inherited snapshot (default parent
     await h.sessionStart();
     assert.equal(await h.toolCall("write", { path: `${h.cwd}/x.txt`, content: "x" }), undefined, "acceptEdits override frees write");
     assert.equal((await h.toolCall("bash", bash("curl x"))).block, true, "bash still fail-closes under acceptEdits override");
+  });
+});
+
+test("CHILD: no override loosens a binding", async () => {
+  await withHarness({
+    child: true,
+    env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"), PI_SUBAGENT_CHILD_AGENT: "worker" },
+    projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
+  }, async (h) => {
+    await h.sessionStart();
+    assert.equal((await h.toolCall("bash", bash("curl x"))).block, true);
   });
 });
 

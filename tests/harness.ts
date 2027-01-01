@@ -35,6 +35,8 @@ export type HarnessOptions = {
   tools?: string[];
   /** ctx.getSystemPrompt() result. */
   systemPrompt?: string;
+  /** Session directory relative to the home directory; default: a separate temp dir. */
+  cwdInHome?: string;
   /** Fake fs.watch — FS5 hot-reload tests fire events deterministically. */
   fakeWatch?: boolean;
 };
@@ -42,7 +44,8 @@ export type HarnessOptions = {
 export function boot(opts: HarnessOptions = {}) {
   const home = mkdtempSync(join(tmpdir(), "piperm-h-"));
   const agentDir = mkdtempSync(join(tmpdir(), "piperm-a-"));
-  const cwd = mkdtempSync(join(tmpdir(), "piperm-c-"));
+  const cwd = opts.cwdInHome === undefined ? mkdtempSync(join(tmpdir(), "piperm-c-")) : join(home, opts.cwdInHome);
+  mkdirSync(cwd, { recursive: true });
 
   if (opts.projectConfig !== undefined) {
     mkdirSync(join(cwd, ".pi"), { recursive: true });

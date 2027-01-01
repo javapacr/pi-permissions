@@ -1,7 +1,9 @@
 /**
  * pi-permissions — Claude-Code-parity permission engine for pi.
  *
- * #23: spawn coverage for tasks, chain and workflows lives in spawn.ts.
+ * #23: spawn coverage for tasks, chain and workflows lives in spawn.ts. A
+ * `subagent` call's binding never exceeds the mode its child got before #23
+ * (limitedMode), and no child exceeds its binding.
  * FS4: pi-subagents enforcement — child mode inheritance (D8 snapshot via
  * input.extensionBindings → PI_SUBAGENT_EXTENSION_BINDINGS, Step-0-verified),
  * per-agent permissionMode overrides, Agent(name) spawn gating in the parent,
@@ -56,6 +58,7 @@ import {
   CHILD_AGENT_ENV,
   childAskReason,
   childModeReason,
+  currentMode,
   agentDefinition,
   configAgentModes,
   injectModeBinding,
@@ -65,6 +68,7 @@ import {
   strictestMode,
   strictestModes,
 } from "./child.ts";
+import { earlierPin } from "./earlier-pins.ts";
 import {
   LAUNCH_TOOL,
   agentRules,
@@ -86,7 +90,8 @@ import {
 } from "./spawn.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 
-type SpawnRecord = { agentName: string; cwd: string };
+/** `from`: the directory of the session that starts the agent; `cwd`: the one the agent runs in. */
+type SpawnRecord = { agentName: string; cwd: string; from: string };
 
 type UiContext = {
   ui: any;
@@ -118,19 +123,23 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const home = homedir();
   // A foreground child that loads this extension itself is found at session_start:
   // it runs in the parent's process, without the env marker.
-  let isChild = process.env.PI_SUBAGENT_CHILD === "1";
+  const ownProcessChild = process.env.PI_SUBAGENT_CHILD === "1";
+  let isChild = ownProcessChild;
 
   // FS4 child-side inheritance inputs, read once at load (snapshot at child
   // startup — never live-tracked): the parent's binding on this spawn, which a
   // workflow script can also write, and the parent's spawn policy, which it
-  // cannot. The stricter one counts.
+  // cannot. The stricter one counts, and nothing in the child loosens the binding.
   const spawnPolicy = readSpawnPolicy();
   const handed = handedPolicy(spawnPolicy);
-  const inheritedMode = strictestMode(readInheritedMode(), handed?.mode);
+  const bindingMode = readInheritedMode();
+  const inheritedMode = strictestMode(bindingMode, handed?.mode);
   const boundModes = readBoundModes();
   // Strict until session_start: pi-subagents can auto-resume a workflow before our handler has run.
   if (!isChild && spawnPolicy?.pid !== process.pid) publishSpawnPolicy({ mode: "default", agentModes: {} });
-  let childAgentName = process.env[CHILD_AGENT_ENV]?.trim() || undefined;
+  const envAgentName = process.env[CHILD_AGENT_ENV]?.trim() || undefined;
+  let childAgentName = envAgentName;
+  let startupLimit: PermissionMode | undefined; // foreground child: the mode it starts in as a session of its own
   let childMode: PermissionMode = "bypassPermissions"; // floor until resolved
   let childModeWarning: string | undefined; // children have no UI: added to block reasons
 
@@ -155,6 +164,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const agentCache = new AskCache();
   /** Children of an approved `tasks` call, by agent and task: an `Agent` ask rule doesn't prompt again at their launch. */
   const approvedLaunches = new Map<string, number>();
+  /** The same children; kept when approvals are dropped, because their mode limit stays. */
+  const batchLaunches = new Set<string>();
   const launchKey = (agent: unknown, task: unknown) => JSON.stringify([agent, task]);
 
   const reloadState = async (cwd: string) => {
@@ -190,18 +201,36 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    * does. Every session records its own starts only.
    */
   const spawned = new Map<string, SpawnRecord>();
-  const modesOf = (records: SpawnRecord[]) => strictestModes(...records.map(({ agentName, cwd }) => {
-    const agent = agentInput(agentName, cwd);
-    return { [agentDefinition(agent)?.names[0] ?? agentName]: resolveChildMode(agent) };
-  }));
+  /**
+   * The mode of an agent this session starts. What the earlier lookup finds for
+   * the called name in the session's own directory counts too, whatever
+   * directory the agent runs in.
+   */
+  const startMode = ({ agentName, cwd, from }: SpawnRecord, onRemoved?: (warning: string) => void) => {
+    const pin = earlierPin({ ...agentInput(agentName, from), onRemoved });
+    return { pin, mode: strictestMode(resolveChildMode({ ...agentInput(agentName, cwd), onRemoved }), pin)! };
+  };
+  /**
+   * The same under a `subagent` call's limit, which is what such a child got
+   * before #23: in a batch this session's mode, for a single start the mode the
+   * earlier lookup finds, else this session's.
+   */
+  const limitedMode = (start: SpawnRecord, batch: boolean, onRemoved?: (warning: string) => void): PermissionMode => {
+    const { pin, mode: own } = startMode(start, onRemoved);
+    return strictestMode(own, pin && !batch ? undefined : isChild ? childMode : mode)!;
+  };
+  const modesOf = (records: SpawnRecord[], modeOf: (record: SpawnRecord) => PermissionMode) => strictestModes(...records.map((record) => (
+    { [agentDefinition(agentInput(record.agentName, record.cwd))?.names[0] ?? record.agentName]: modeOf(record) }
+  )));
 
   /**
    * Their modes by full name, looked up again each time, so an edited agent file
    * counts from the next start. One name can mean different agents in different
    * directories: the strictest mode counts. A removed directory (a worktree)
-   * no longer does.
+   * no longer does. Without the limit of a `subagent` call: the binding carries
+   * that, and the children that rely on this record are those without a binding.
    */
-  const recordedModes = () => modesOf([...spawned.values()].filter(({ cwd }) => existsSync(cwd)));
+  const recordedModes = () => modesOf([...spawned.values()].filter(({ cwd }) => existsSync(cwd)), (record) => startMode(record).mode);
   const publishParentPolicy = () => {
     publishSpawnPolicy({ mode, agentModes: configAgentModes(childrenKeys), spawnedModes: recordedModes() });
   };
@@ -214,6 +243,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    */
   const setChildMode = (cwd: string) => {
     childModeWarning = undefined;
+    const onRemoved = (warning: string) => {
+      childModeWarning = warning;
+    };
     /** This child's entry in a map by full name; without a name it might be any of them. */
     const mine = (modes: Record<string, PermissionMode> = {}) => {
       if (!childAgentName) return strictestMode(...Object.values(modes));
@@ -231,11 +263,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       inherited: strictestMode(inheritedMode, pins),
       home,
       agentDir: getPiAgentDir(),
-      onRemoved: (warning) => {
-        childModeWarning = warning;
-      },
+      onRemoved,
     });
-    childMode = strictestMode(resolved, mine(boundModes))!;
+    const limits = [bindingMode, mine(boundModes)].map((limit) => limit && currentMode(limit, "mode inherited from the parent session", onRemoved));
+    // Older pi-subagents name the agent in the environment; the earlier lookup applied to that name.
+    const pin = earlierPin({ agentName: envAgentName, cwd, children: childrenKeys, home, agentDir: getPiAgentDir(), onRemoved });
+    childMode = strictestMode(resolved, ...limits, pin, startupLimit)!;
   };
 
   /**
@@ -308,7 +341,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     agentCache.clear();
 
     if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(ctx.getSystemPrompt?.())) isChild = true;
-    if (!isChild) {
+    if (!ownProcessChild) {
       // Flags/config resolve the startup mode (no persistence across
       // restarts; D4 hard default bypassPermissions, defaultMode honored).
       if (pi.getFlag("dangerously-skip-permissions") === true) {
@@ -337,7 +370,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
           modeOrigin = loaded.keys.defaultMode && mode === loaded.keys.defaultMode ? "config" : "hard-default";
         }
       }
-    } else {
+    }
+    if (isChild) {
+      if (!ownProcessChild) startupLimit = mode;
       setChildMode(cwd);
     }
 
@@ -505,8 +540,14 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       : [{ agent: targets[0]!.agent, cwd: input?.cwd, async: input?.async }];
     for (const spawn of spawns) {
       const agent = agentInput(spawn.agent, spawnCwd(cwd, spawn.cwd));
-      const childSpawnMode = resolveChildMode({ ...agent, onRemoved: (warning) => warnOnce(warning, ctx) });
-      if (spawn.agent) starts.push({ agentName: spawn.agent, cwd: agent.cwd });
+      const onRemoved = (warning: string) => warnOnce(warning, ctx);
+      const start = spawn.agent ? { agentName: spawn.agent, cwd: agent.cwd, from: cwd } : undefined;
+      const inBatch = batch.length > 0 || (toolName === LAUNCH_TOOL && batchLaunches.has(launchKey(input?.agent, input?.task)));
+      let childSpawnMode = agent.inherited;
+      if (start) {
+        starts.push(start);
+        childSpawnMode = toolName === LAUNCH_TOOL && !inBatch ? startMode(start, onRemoved).mode : limitedMode(start, inBatch, onRemoved);
+      }
       // A resumed child always runs in the background.
       if (childSpawnMode === "bypassPermissions" || resumed || (batch.length > 0 && offered)) continue;
       if (runsForeground(spawn.async, agent, agent.agentDir, !isChild)) {
@@ -517,30 +558,34 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   };
 
   /**
-   * FS4 Agent(name) spawn support: after a `subagent` call is allowed, merge
-   * the child's resolved mode snapshot into input.extensionBindings under our
-   * namespace (config agentModes > agent frontmatter permissionMode > the
-   * spawning session's CURRENT effective mode — the D8 snapshot; a child's own
-   * childMode, so grandchildren inherit through the chain). The
-   * mode of each agent the call names goes along as that child's upper bound; a
-   * batch's own `mode` is the inherited one.
+   * FS4 Agent(name) spawn support: after a `subagent` call is allowed, bind the
+   * child to its mode by merging it into input.extensionBindings under our
+   * namespace (D8 snapshot; a child's own childMode is what it hands on, so
+   * grandchildren inherit through the chain). The binding's `mode` is an upper
+   * limit for every child of the call, by whatever name it knows itself; for a
+   * batch that is this session's mode. `agents` holds the limit of each agent
+   * the call names.
    * Best-effort: a frozen input never breaks the spawn itself. Workflows get no
    * binding (pi-subagents refuses one on a workflow that resumes a child); the
    * spawn policy covers them.
    */
-  const allowAgentSpawn = (input: Record<string, unknown> | undefined, target: CanonicalTarget, cwd: string, ctx: UiContext, starts: SpawnRecord[]) => {
+  const allowAgentSpawn = (input: Record<string, unknown> | undefined, target: CanonicalTarget, cwd: string, starts: SpawnRecord[]) => {
     if (target.piTool !== "subagent") return;
     const batch = batchAgents(input);
-    injectModeBinding(input, resolveChildMode({
-      ...agentInput(batch.length > 0 ? undefined : target.agent, spawnCwd(cwd, input?.cwd)),
-      onRemoved: (warning) => warnOnce(warning, ctx),
-    }), modesOf(starts));
+    const isBatch = batch.length > 0;
+    const agents = modesOf(starts, (start) => limitedMode(start, isBatch));
+    const limit = strictestMode(isChild ? childMode : mode, earlierPin(agentInput(target.agent, cwd)))!;
+    injectModeBinding(input, isBatch || !starts[0] ? limit : limitedMode(starts[0], false), agents);
     if (!launchesOffered()) return;
     for (const { agent, task } of batch) {
       const key = launchKey(agent, task);
       approvedLaunches.set(key, (approvedLaunches.get(key) ?? 0) + 1);
+      batchLaunches.add(key);
     }
   };
+
+  /** The rules that can prompt for or block a launch. */
+  const askedSpecs = () => JSON.stringify(rules.filter(({ action }) => action !== "allow").map(({ action, spec }) => [action, spec]));
 
   /** Take one approval given on the `tasks` call that started this workflow child. */
   const takeApproval = (toolName: string, input: Record<string, unknown> | undefined): boolean => {
@@ -582,10 +627,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     // last sync), and refresh the status-bar rule counts.
     if (!isChild && watcher.isDirty()) {
       watcher.clearDirty();
+      const before = askedSpecs();
       await reloadState(cwd);
       cache.clear();
       agentCache.clear();
-      approvedLaunches.clear();
+      // An allow rule saved from a dialog also lands here; it takes no answer back.
+      if (askedSpecs() !== before) approvedLaunches.clear();
       publishParentPolicy();
       watcher.sync(watchedConfigFiles(cwd));
       notifyWarnings(ctx);
@@ -614,7 +661,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     if (blocked) return blocked;
     for (const start of starts) spawned.set(JSON.stringify([start.agentName, start.cwd]), start);
     if (starts.length > 0) (isChild ? publishChildPolicy : publishParentPolicy)();
-    allowAgentSpawn(event.input, target, cwd, ctx, starts);
+    allowAgentSpawn(event.input, target, cwd, starts);
     return undefined;
   });
 }
