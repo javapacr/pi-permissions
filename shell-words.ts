@@ -43,8 +43,11 @@ const STEPS_PER_CHAR = 16;
 const MAX_BRACE_CHARS = 1 << 18;
 
 /** Commands whose arguments are themselves shell code. */
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "trap", "watch"]);
+const SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "trap", "watch"]);
 /** Words that may precede the command word of a simple command. */
+/** Words that open and close a compound command, in command position. */
+const OPENERS = new Set(["{", "if", "while", "until", "for", "select", "case"]);
+const CLOSERS = new Set(["}", "fi", "done", "esac"]);
 const COMMAND_PREFIXES = new Set(["if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin"]);
 
 /** Characters that are special only when unquoted. Masked as Unicode
@@ -62,13 +65,26 @@ export const commandName = (word: string): string => basename(unmask(word)).toLo
 /** Index of the command word: past redirects, assignments, words such as `then`
  * and `function NAME`. -1 when there is none. */
 export function commandIndex(words: ShellWord[]): number {
+  let optionsOf = false; // after `time`, `command` or `builtin`
   for (let i = 0; i < words.length; i++) {
     const { text, redirect } = words[i]!;
+    if (redirect !== undefined || (optionsOf && text.startsWith("-"))) continue;
+    optionsOf = /^(?:time|command|builtin)$/.test(text);
     if (text === "function") i++;
-    else if (/^(?:time|command|builtin)$/.test(words[i - 1]?.text ?? "") && text.startsWith("-")) continue;
-    else if (redirect === undefined && !COMMAND_PREFIXES.has(text) && !/^[A-Za-z_]\w*\+?=/.test(text)) return i;
+    else if (!COMMAND_PREFIXES.has(text) && !/^[A-Za-z_]\w*\+?=/.test(text)) return i;
   }
   return -1;
+}
+
+/** How many compound commands `words` opens, less those it closes. */
+function compoundDepth(words: ShellWord[]): number {
+  let depth = 0;
+  for (const { text } of words) {
+    if (OPENERS.has(text)) depth++;
+    else if (CLOSERS.has(text)) depth--;
+    if (!COMMAND_PREFIXES.has(text)) break;
+  }
+  return words[0]?.text === "case" && words.at(-1)!.text === "esac" ? depth - 1 : depth;
 }
 
 /** Every simple command in `command`, including those in substitutions,
@@ -131,10 +147,12 @@ class Reader {
     let words: ShellWord[] = [];
     let redirect: ShellWord["redirect"];
     let heredoc: { stripTabs: boolean; from: number } | undefined;
-    // Around the last command, if it was a `cd`; and after a `cd … || …`.
+    // Where the last command started, if it was a `cd`.
     let beforeCd: { cwd: string | undefined } | undefined;
-    let afterOr: { cwd: string | undefined; braces: number; ran: boolean } | undefined;
-    let braces = 0;
+    // The open `cd x || y` commands: where `x` leads, and where `y` starts.
+    const ors: { cwd: string | undefined; start: string | undefined; compounds: number; ran: boolean }[] = [];
+    let compounds = 0;
+    let piped = false;
     let openCases = 0;
     const s = this.s;
 
@@ -159,16 +177,12 @@ class Reader {
         beforeCd = undefined;
         if (first === "cd" || first === "pushd" || first === "popd") {
           beforeCd = { cwd };
-          cwd = this.cwdAfter(words, cwd);
-          if (afterOr) afterOr.cwd = cwd; // `cd x || cd y`
+          if (!piped) cwd = this.cwdAfter(words, cwd); // `x | cd y` runs in a subshell
         } else {
           cwd = this.nestedShell(words, cwd);
         }
-        if (afterOr) afterOr.ran = true;
-        for (const w of words) {
-          if (w.text === "{") braces++;
-          else if (w.text === "}") braces--;
-        }
+        for (const or of ors) or.ran = true;
+        compounds += compoundDepth(words);
         if (first === "case" && words.at(-1)!.text !== "esac") openCases++;
         else if (first === "esac" && openCases > 0) openCases--;
       }
@@ -177,11 +191,14 @@ class Reader {
       heredoc = undefined;
     };
 
-    // The `y` of `cd x || y` ends at a separator outside its own braces.
+    // The `y` of `cd x || y` ends at a separator outside its own compounds. The
+    // shell is then where `x` leads or, when `y` changed folder, maybe there.
     const endOr = (): void => {
-      if (!afterOr?.ran || braces > afterOr.braces) return;
-      cwd = afterOr.cwd;
-      afterOr = undefined;
+      for (let or = ors.at(-1); or?.ran && compounds <= or.compounds; or = ors.at(-1)) {
+        ors.pop();
+        if (cwd !== or.start) this.nested(s.slice(this.i), cwd, close);
+        cwd = or.cwd;
+      }
     };
 
     while (this.i < s.length) {
@@ -198,13 +215,14 @@ class Reader {
       } else if (c === "\n") {
         endCommand();
         this.i++;
-        endOr();
         beforeCd = undefined;
+        piped = false;
         const docs = this.pending;
         const isCode = this.lineHasShell;
         this.pending = [];
         this.lineHasShell = false;
         for (const doc of docs) this.heredocBody(doc, isCode, cwd);
+        endOr();
       } else if (c === "&" && next === ">") {
         endWord();
         this.i++;
@@ -213,8 +231,8 @@ class Reader {
         const double = next === c;
         this.i += double ? 2 : 1;
         if (beforeCd && c === "|" && double) {
-          // `cd x || y`: y runs where the failed `cd` left it.
-          afterOr = { cwd, braces, ran: false };
+          // y runs where the failed `cd` left it.
+          ors.push({ cwd, start: beforeCd.cwd, compounds, ran: false });
           cwd = beforeCd.cwd;
         } else if (beforeCd && (c === "|" || c === "&") && !double) {
           cwd = beforeCd.cwd; // a `cd` in a pipeline or background job
@@ -222,10 +240,12 @@ class Reader {
           endOr();
         }
         beforeCd = undefined;
+        piped = c === "|" && !double;
       } else if (c === "(") {
         endCommand();
         this.i++;
         this.list(")", cwd, arithmetic);
+        for (const or of ors) or.ran = true;
       } else if ((c === "<" || c === ">") && next === "(") {
         this.i += 2;
         this.list(")", cwd, false);
@@ -413,8 +433,8 @@ class Reader {
     this.append(DYNAMIC);
   }
 
-  private nested(script: string, cwd: string | undefined): string | undefined {
-    return new Reader(script, this.home, this.out, this.budget, this.depth).list(undefined, cwd, false);
+  private nested(script: string, cwd: string | undefined, close?: ")"): string | undefined {
+    return new Reader(script, this.home, this.out, this.budget, this.depth).list(close, cwd, false);
   }
 
   /** Read the shell code passed to `bash -c`, `eval` and the like. Returns the
@@ -483,7 +503,14 @@ class Reader {
     if (name === "pushd") this.dirs.push(cwd);
     const args = words.slice(at + 1).filter((w) => w.redirect === undefined);
     const target = args.find((w) => !/^-[LPe@-]+$/.test(w.text))?.text;
-    if (target === undefined) return name === "cd" ? mask(this.home) : undefined;
+    if (target === undefined && name === "pushd") {
+      this.dirs.pop(); // `pushd` alone swaps the two latest folders
+      const previous = this.dirs.pop();
+      this.dirs.push(cwd);
+      return previous;
+    }
+    if (target === undefined) return mask(this.home);
+    if (target === "") return cwd;
     if (target === "-" || /^[+-]\d+$/.test(target) || target.includes(DYNAMIC)) return undefined;
     return absolutePath(target, cwd);
   }

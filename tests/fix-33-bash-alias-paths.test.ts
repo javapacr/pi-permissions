@@ -41,7 +41,7 @@ test("#33 bash blocks /.vol, /.nofollow and /.resolve paths", async () => {
     if (process.platform === "darwin") await blocks(h, ALIAS, ["cat key"]);
     await passes(h, [
       'git commit -m "/.vol/ paths are blocked"', "git commit -am '/.vol/: block'", 'git commit -m "fix(floor):/.vol/x"', 'gh pr create --body "/.vol/ is blocked"',
-      "git grep -n '/.vol/'", "curl 'https://github.com/?a=/.vol/x'", "echo /.vol/1/2", "grep -rn /.vol/ src", 'git commit -m "fix: block /.vol/ paths"', "cat .vol/x", "cat /.volume/x", "ls -d /.*", "rm -rf ./.resolve/x",
+      "git grep -n '/.vol/'", "curl 'https://github.com/?a=/.vol/x'", "echo /.vol/1/2", "grep -rn /.vol/ src", "git commit -sSm '/.vol/1'", "rg --type ts '/.vol/' src", 'git commit -m "fix: block /.vol/ paths"', "cat .vol/x", "cat /.volume/x", "ls -d /.*", "rm -rf ./.resolve/x",
     ]);
   });
 });
@@ -49,9 +49,10 @@ test("#33 bash blocks /.vol, /.nofollow and /.resolve paths", async () => {
 test("#24 bash treats /System/Volumes/Data paths as their normal path", macOnly, async () => {
   await withHarness({}, async (h) => {
     const data = "/System/Volumes/Data";
+    symlinkSync(data, join(h.cwd, "volume")); // `volume/..` is /System/Volumes, not /
     await blocks(h, RM, [
       `rm -rf ${data}/private/etc`, `rm -rf ${data}${h.home}`, `rm -rf ${data}`, `rm -rf ${data}/`, `rm -rf ${data}/*`, `rm -rf /system/volumes/data/usr`,
-      "rm -rf /System/Volumes", "rm -rf /System/Volumes/*", "rm -rf /System/Volumes/D*/private/etc", `cd ${data} && rm -rf usr`,
+      "rm -rf /System/Volumes", "rm -rf /System/Volumes/*", "rm -rf /System/Volumes/D*/private/etc", `cd ${data} && rm -rf usr`, "rm -rf volume/../Data/usr",
     ]);
     await blocks(h, PROTECTED, [
       `cat ${data}${h.home}/.s*/id`, `cat ${data}${h.home}/.s''sh/id`, `cat /System/Volumes/D*${h.home}/.ssh/id`, `cat /SYSTEM/volumes/data${h.home}/'.ssh'/id`,

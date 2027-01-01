@@ -1,0 +1,138 @@
+---
+domain: safety-floor-bash-checks
+parent: null
+type: domain
+related:
+  - safety-floor-path-checks
+last-reviewed: 2027-01-01
+---
+
+## Overview
+
+How the always-on safety floor judges a bash command. Path tools are covered in [safety-floor-path-checks](safety-floor-path-checks.md).
+
+Raw text was not enough. The shell rewrites a command before it runs. Quotes, escapes, `.` and `..`, globs, braces, `cd`, relative paths, symlinks and nested shells all let a command name a protected file without containing its name.
+
+So `makeSafetyFloor` runs two passes. Either one can block.
+
+1. **Raw text.** `$HOME` and `$USER` are substituted, then the text is matched: critical `rm -rf` forms, block patterns, protected paths (absolute and `~` form). It also hits inside quotes and comments.
+2. **Shell words** (`checkShellWords`). `readShell` splits the original command into simple commands and removes quoting as bash does. The same three checks run on the words.
+
+```mermaid
+flowchart TD
+    A[bash command] --> B{raw text matches?}
+    B -->|yes| X[block]
+    B -->|no| C[readShell]
+    C -->|too complex| X
+    C --> D{recursive rm of a critical path, or block pattern in a command?}
+    D -->|yes| X
+    D -->|no| E{word is an alias path, too deep, or protected?}
+    E -->|yes| X
+    E -->|no| F[rules and mode]
+```
+
+The user-facing lists of what is and is not covered are in [README: How the floor reads a bash command](../../README.md#how-the-floor-reads-a-bash-command).
+
+## Decisions & Constraints
+
+### What the reader resolves
+
+- `readShell` returns each simple command with its words and the folder it runs in.
+- It handles quoting, `$'…'`, redirects, heredocs, braces, `~`, subshells, substitutions, and code given to a shell or `eval`.
+- It follows `cd`, `pushd` and `popd`. It assumes a `cd` worked. After `cd x || cd y` it reads the rest of the command once from each folder.
+
+### What it does not evaluate
+
+- It runs nothing. The only variables it knows are `HOME`, `USER` and `PWD`. `USER` is taken to be the last segment of the home folder.
+- Any other expansion, and any substitution, becomes `DYNAMIC`, a marker for "only the shell knows". A substitution's own commands are still read.
+- A word that starts with `DYNAMIC` names no path. An `rm` argument that does may be `-r`, so it counts as recursive.
+
+### Masking
+
+- A quoted `~ * ? [ ] { } ,` is not special. The reader swaps it for a Unicode noncharacter (`mask`), so brace, tilde and glob logic skip it.
+- `unmask` restores the text before it is compared or looked up. A word or `cwd` that is still masked is not a real path.
+
+### Bounds and fail-closed
+
+- The command is agent input, so work is bounded: nesting depth (`MAX_DEPTH`), reader steps per input character, brace-expansion output, and distinct unclosed heredocs.
+- Past any of these the reader throws `TooComplexError` and the floor **blocks**.
+- Other limits do not block by themselves. A glob segment too long or a character class is assumed to match. A non-glob path over 4096 characters is dropped, because the kernel rejects it.
+- Broken syntax is not skipped. After an unterminated quote or heredoc, the rest is still read and checked.
+
+### Only safe to restrict
+
+`readShell` is an approximation. It assumes `cd` worked, hides values behind `DYNAMIC`, and does not see code in scripts or in other programs' arguments. Use it for deny or ask decisions only. **Never use it to widen an allow.** Today only the floor uses it.
+
+### When a word is text (`wordRoles`)
+
+A floor block cannot be overridden by rules or mode. A false block leaves the user stuck, so a word that only names a path must pass: `--exclude=.ssh`, `grep .profile f`, a commit message.
+
+| Role | Words | Effect |
+|---|---|---|
+| `text` | here-strings, a command word without `/`, `echo`/`printf` words, search patterns and programs, skip names, `find -name` values, `git`/`gh` messages, `ssh` operands | a relative path does not count |
+| `listed` | words of `ls`, `eza`, `du`, `stat` | a glob does not count |
+| `remote` | words of `scp`, `rsync`, `sftp` | what follows `:` is not split off |
+| `path` | everything else, and file redirect targets | all checks |
+
+- A word is `text` only where the command is known not to open it. When unsure, it is `path`.
+- `text` is not a free pass. A word that contains a protected absolute path blocks in any role. An absolute word is still resolved.
+
+### How words are resolved
+
+- `protectedWord` tries the whole word and the parts a program may read as a path (`--file=P`, `-iP`, `@P`, `P:/mnt`). Web addresses are not split.
+- `candidates` returns every place a part may reach:
+  - `absolutePath`: against the command's `cwd`, with `..` cut as text.
+  - `realGlob`: the folders before the first glob, resolved.
+  - `kernelPath`: `..` applied to the real folder before it, so `link/..` is the parent of the link's target.
+  - `.*` also read as `..`, as macOS bash 3.2 does.
+- `wordRealpath` is `realpathLenient` for many paths: it walks down from the root, memoizes, and stops at the first missing folder.
+- **Automount exception:** on macOS, paths under `/home`, `/net` and `/Network` are compared as written. Each lookup there is slow, and any word may name one.
+- A protected or critical entry is matched as written, by realpath and through `/System/Volumes/Data` (`floorEntry`), case-folded where the filesystem folds case.
+- **macOS alias words** (`/.vol` and the like) are blocked unless the word is `text`, also when written as a glob or reached through a link.
+- **Links past the path limit:** if any lookup for a word passes the kernel's limit, the command is blocked. Entries use a separate resolver, so a deep protected entry does not trigger this.
+
+### `rm` rules (`recursiveRmTargets`, `criticalTarget`)
+
+- Any word named `rm` starts the check, so wrappers (`sudo`, `env`, `xargs`) do not hide it. It is skipped for `grep`, `rg`, `echo`, `printf` and for `git` (unless `foreach` or `run` comes first).
+- These skips apply to the second pass only. The raw pass still blocks `rm -rf /etc` inside `git rm -rf /etc` or `echo rm -rf /etc`.
+- `-f` is not required: without a terminal `rm -r` does not prompt.
+- Blocked targets: a critical path, a parent of one (`~/..`), or a glob that matches either.
+- Emptying a critical folder (`/etc/*`, `~/*/*`) blocks too. `/tmp/*` is the exception.
+- `rm link` removes the link, so its target is not followed. `rm link/` follows it.
+
+## How to Extend / Modify
+
+- **New shell syntax:** teach `Reader` to consume it. Check it against real bash. A reader that falls out of step with bash hides the rest of the command.
+- **New command that takes code:** add it to `SHELLS`.
+- **False block:** give the word a role in `wordRoles`, only if the command cannot open it. Add both the pass case and the nearest case that must still block.
+- **New expansion:** resolve it only if the value is certain without running anything. Else leave `DYNAMIC`.
+- **Loops over input:** charge them to the budget (`step`), or a crafted command can stall the floor.
+- **Changed coverage:** update the README lists.
+- **Tests:** `tests/fix-18-bash-floor.test.ts` has blocked cases, passing cases, documented limits and bounds. `tests/fix-33-bash-alias-paths.test.ts` covers alias and deep-link words.
+
+## Related Domains
+
+- [safety-floor-path-checks](safety-floor-path-checks.md): the path-tool side; shares the alias, link and case-fold helpers
+- [README: How the floor reads a bash command](../../README.md#how-the-floor-reads-a-bash-command): covered and uncovered forms
+- [backlog item11](../backlog/item11.md): parked matcher gaps
+
+## Source Files
+
+- `shell-words.ts` — the shell reader, masking, bounds, glob matching
+- `safety.ts` — both passes, `wordRoles`, word resolution, `rm` checks
+
+## Evolution
+
+### Read bash commands as shell words (2027-01-01)
+
+**Why** — Matching raw text let quoting, relative paths, globs and nested shells reach protected files.
+
+**Invariants**
+
+- The second pass only adds blocks; the raw-text pass still runs.
+- A command past the reader's bounds is blocked.
+- The reader runs nothing.
+
+**Decisions**
+
+- Words that only name a path pass, because a floor block cannot be overridden.

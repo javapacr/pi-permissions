@@ -576,7 +576,8 @@ const AUTOMOUNT = process.platform === "darwin" ? /^(?:\/System\/Volumes\/Data)?
 
 type Realpath = {
   of(absolute: string): string;
-  /** The real path of a directory entry, or undefined when it does not exist. */
+  /** The real path of a directory entry, left on the data volume (see parentOf),
+   * or undefined when it does not exist. */
   existing(absolute: string): string | undefined;
   /** A path looked up so far that leads past the kernel's limit (see isTooDeepToResolve). */
   tooDeep?: string;
@@ -587,14 +588,16 @@ type Realpath = {
  * beneath an automount root are compared as written. Like realpathLenient, it
  * returns data-volume paths as their normal path (#24). */
 function wordRealpath(): Realpath {
-  const known = new Map<string, { real: string; exists: boolean }>();
-  const lookup = (p: string, realParent: string): { real: string; exists: boolean } => {
+  type Found = { real: string; raw?: string; exists: boolean };
+  const known = new Map<string, Found>();
+  const lookup = (p: string, realParent: string): Found => {
     let found = known.get(p);
     if (found === undefined) {
       found = { real: join(realParent, basename(p)), exists: false };
       try {
         if (lstatSync(p, { throwIfNoEntry: false }) !== undefined) {
-          found = { real: stripDataVolume(realpathSync.native(p)), exists: true };
+          const raw = realpathSync.native(p);
+          found = { real: stripDataVolume(raw), raw, exists: true };
         }
       } catch (error) {
         found.real = realpathLenient(p); // unreadable, or a dangling symlink
@@ -606,7 +609,7 @@ function wordRealpath(): Realpath {
     }
     return found;
   };
-  const walk = (p: string): { real: string; exists: boolean } => {
+  const walk = (p: string): Found => {
     if (AUTOMOUNT.test(p) || p.length > 4096) return { real: stripDataVolume(p), exists: false };
     let real = "/";
     for (let end = p.indexOf("/", 1); end > 0; end = p.indexOf("/", end + 1)) {
@@ -618,10 +621,7 @@ function wordRealpath(): Realpath {
   };
   const realpath: Realpath = {
     of: (p) => walk(p).real,
-    existing: (p) => {
-      const found = walk(p);
-      return found.exists ? found.real : undefined;
-    },
+    existing: (p) => walk(p).raw,
   };
   return realpath;
 }
@@ -640,9 +640,11 @@ function kernelPath(path: string, cwd: string | undefined, realpath: Realpath): 
   let dir = absolute ? "/" : realpath.existing(unmask(cwd!));
   for (const segment of segments) {
     if (dir === undefined) return undefined; // the kernel fails here too
-    dir = segment === ".." ? dirname(dir) : realpath.existing(join(dir, unmask(segment)));
+    dir = segment === ".." ? parentOf(dir) : realpath.existing(join(dir, unmask(segment)));
   }
-  return dir === undefined ? undefined : join(mask(dir), ...rest);
+  if (dir === undefined) return undefined;
+  // Only the last segment can still be `..` here.
+  return rest[0] === ".." ? mask(stripDataVolume(parentOf(dir))) : join(mask(stripDataVolume(dir)), ...rest);
 }
 
 /** Glob path `abs` with the directories before its first glob resolved. */
@@ -660,8 +662,12 @@ function candidates(path: string, cwd: string | undefined, realpath: Realpath): 
   const found = [abs, abs && realGlob(abs, realpath), kernelPath(path, cwd, realpath)];
   // macOS's bash 3.2 lets `.*` match `..` too.
   const segments = path.split("/");
-  const upward = segments.findIndex((segment, i) => i < segments.length - 1 && hasGlob(segment) && globSegmentMatches(segment, ".."));
-  if (upward >= 0) found.push(absolutePath([...segments.slice(0, upward), "..", ...segments.slice(upward + 1)].join("/"), cwd));
+  for (let i = 0, changed = 0; i < segments.length - 1 && changed < 8; i++) {
+    if (!hasGlob(segments[i]!) || !globSegmentMatches(segments[i]!, "..")) continue;
+    segments[i] = "..";
+    changed++;
+    found.push(absolutePath(segments.join("/"), cwd));
+  }
   return [...new Set(found.filter((p) => p !== undefined))];
 }
 
@@ -742,18 +748,27 @@ const PRINTS = new Set(["echo", "printf"]);
 const LISTS = new Set(["ls", "eza", "du", "stat"]);
 const COPIES = new Set(["scp", "rsync", "sftp"]);
 const GREPS = new Set(["grep", "egrep", "fgrep", "rg"]);
-/** Commands whose first operand is a pattern or program, unless an option gives
- * it: maps each to its short options that do. */
+/** Commands whose first operand is a pattern or program, with the short options
+ * that give it instead. Letters before them that take a value end the cluster.
+ * Not yq: it opens its first operand when that is a file. */
 const FILTERS = new Map([
-  ...[...GREPS, "sed", "awk"].map((name): [string, RegExp] => [name, /^-[A-Za-z]*[ef]/]),
-  ["jq", /^-[A-Za-z]*f/],
-  ["yq", /^-[A-Za-z]*f/],
+  ...[...GREPS].map((name): [string, RegExp] => [name, /^-[^ABCDTdefgmt-]*[ef]/]),
+  ["sed", /^-[^efi-]*[ef]/],
+  ["awk", /^-[^EFefv-]*[Eef]/], // gawk: -E file
+  ["jq", /^-[^f-]*f/],
 ]);
-const PATTERN_OPTIONS = ["--regexp", "--expression", "--file", "--from-file", "--source"];
+const PATTERN_OPTIONS = ["--regexp", "--expression", "--file", "--files", "--from-file", "--source"];
+/** `-e` of grep, rg and sed, with the pattern in the next word. */
+const PATTERN_NEXT = /^(?:-[^ABCDTdefgimt-]*e|--regexp|--expression)$/;
+/** Options of grep and rg whose value in the next word is not the pattern. */
+const GREP_VALUE_NEXT = /^(?:-[^ABCDTdefgmt-]*[ABCDTdgmt]|--(?:include|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context))$/;
 /** Options whose value is a name to skip. `--exclude-from` and the like name a file to read. */
 const SKIPS = /^--(?:exclude|exclude-dir|ignore-dir|ignore-glob|ignore-pattern)$/;
 const SKIPS_WITH_VALUE = /^--(?:exclude|ignore)(?![\w-]*(?:from|file|path)=)[\w-]*=/;
-const COMMITS = new Set(["commit", "tag", "merge", "stash", "notes"]);
+const FIND_NAMES = /^-(?:i?name|i?path|i?wholename|i?regex)$/;
+const GIT_MESSAGES = new Set(["commit", "tag", "merge", "stash", "notes"]);
+const GH_MESSAGES = new Set(["pr", "issue", "release"]);
+const MESSAGE = /^--(?:message|title|body|subject|notes)$/;
 
 /** The role of each word of a command. A floor block cannot be overridden, so
  * words that only name a path (`--exclude=.ssh`, `grep .profile f`) must not
@@ -761,41 +776,65 @@ const COMMITS = new Set(["commit", "tag", "merge", "stash", "notes"]);
 function wordRoles(words: ShellWord[]): (i: number) => WordRole {
   const at = commandIndex(words);
   const command = at < 0 ? "" : commandName(words[at]!.text);
-  const gitGrep = command === "git" && words[at + 1]?.text === "grep";
+  const sub = command === "git" || command === "gh" ? subcommandIndex(words, at) : -1;
+  const subcommand = words[sub]?.text ?? "";
+  const gitGrep = command === "git" && subcommand === "grep";
   const name = gitGrep ? "grep" : command;
-  const filter = filterOperand(words, gitGrep ? at + 1 : at, name);
-  const writesMessage = command === "gh" || (command === "git" && words.some((w, i) => i > at && COMMITS.has(w.text)));
+  const start = gitGrep ? sub : at;
+  const git = command === "git" && GIT_MESSAGES.has(subcommand);
+  const gh = command === "gh" && GH_MESSAGES.has(subcommand);
+
+  const takesText = (option: string): boolean =>
+    SKIPS.test(option) ||
+    (name === "find" && FIND_NAMES.test(option)) ||
+    ((GREPS.has(name) || name === "sed") && PATTERN_NEXT.test(option)) ||
+    ((git || gh) && MESSAGE.test(option)) ||
+    (git && /^-[A-Za-z]*m$/.test(option)) ||
+    (gh && /^-[bt]$/.test(option));
+  const texts = new Set([filterOperand(words, start, name)]);
+  for (let i = start + 1; i < words.length; i++) {
+    const { text } = words[i]!;
+    if (SKIPS_WITH_VALUE.test(text) || ((git || gh) && MESSAGE.test(text.split("=")[0]!)) || (git && /^-[A-Za-z]*m./.test(text))) texts.add(i);
+    // The next word is this option's value, so it is not read as an option itself.
+    if (takesText(text)) texts.add(++i);
+  }
+
   return (i) => {
     const { text, redirect } = words[i]!;
-    const previous = words[i - 1]?.text ?? "";
     if (redirect !== undefined) return redirect === "<<<" ? "text" : "path";
     if (i === at) return text.includes("/") ? "path" : "text";
-    if (i === filter || PRINTS.has(name)) return "text";
-    if (SKIPS_WITH_VALUE.test(text) || SKIPS.test(previous)) return "text";
-    if (name === "find" && /^-(?:i?name|i?path|i?wholename|i?regex)$/.test(previous)) return "text";
-    if ((GREPS.has(name) || name === "sed") && /^-[A-DF-Za-dg-z]*e$|^--(?:regexp|expression)$/.test(previous)) return "text";
-    if (writesMessage && (/^--(?:message|title|body)=/.test(text) || /^--(?:message|title|body)$/.test(previous))) return "text";
-    if (writesMessage && (command === "gh" ? /^-[tb]$/ : /^-[a-z]*m$/).test(previous)) return "text";
-    if (name === "ssh" && !text.startsWith("-") && !/^-[A-Za-z]*[iFES]$/.test(previous)) return "text";
+    if (texts.has(i) || PRINTS.has(name)) return "text";
+    if (name === "ssh" && !text.startsWith("-") && !/^-[A-Za-z]*[iFESo]$/.test(words[i - 1]?.text ?? "")) return "text";
     return LISTS.has(name) ? "listed" : COPIES.has(name) ? "remote" : "path";
   };
+}
+
+/** Index of the subcommand of `git` or `gh`, past global options (`git -C x commit`), or -1. */
+function subcommandIndex(words: ShellWord[], at: number): number {
+  for (let i = at + 1; i < words.length; i++) {
+    const { text } = words[i]!;
+    if (/^(?:-[CcR]|--git-dir|--work-tree|--namespace|--repo)$/.test(text)) i++;
+    else if (!text.startsWith("-")) return i;
+  }
+  return -1;
 }
 
 /** Index of the operand that is a search pattern or program, or -1. */
 function filterOperand(words: ShellWord[], at: number, name: string): number {
   const option = FILTERS.get(name);
   if (option === undefined) return -1;
-  const args = words.map((w, i) => ({ ...w, i })).filter((w) => w.i > at && w.redirect === undefined);
-  const givesPattern = ({ text }: ShellWord): boolean => {
+  let operand = -1;
+  for (let i = at + 1; i < words.length; i++) {
+    const { text, redirect } = words[i]!;
+    if (redirect !== undefined) continue;
+    // After `--`, an option is an operand.
+    if (text === "--") return operand >= 0 ? operand : words.findIndex((w, k) => k > i && w.redirect === undefined);
     const long = text.split("=")[0]!;
-    return option.test(text) || (long.length > 2 && PATTERN_OPTIONS.some((known) => known.startsWith(long)));
-  };
-  if (args.some(givesPattern)) return -1;
-  // `grep -A 3 pattern`: the count is not the pattern.
-  const counts = (i: number): boolean => GREPS.has(name) && /^-[A-Za-z]*[ABCm]$/.test(words[i - 1]!.text);
-  const operands = args.filter((w) => !w.text.startsWith("-") && !counts(w.i));
-  // With one operand, yq reads it as the file.
-  return name === "yq" && operands.length < 2 ? -1 : (operands[0]?.i ?? -1);
+    if (option.test(text) || (long.length > 2 && PATTERN_OPTIONS.some((known) => known.startsWith(long)))) return -1;
+    if (GREPS.has(name) && GREP_VALUE_NEXT.test(text)) i++;
+    else if (operand < 0 && !text.startsWith("-")) operand = i;
+  }
+  return operand;
 }
 
 /** Targets of an `rm` that is recursive, or may be: an argument the shell
@@ -877,7 +916,7 @@ function findEntry(
  * (or itself), or a `parent` folder of it? */
 function globHits(abs: string, entry: FloorEntry, relation: "exact" | "beneath" | "parent"): boolean {
   const raw = abs.split("/");
-  const pattern = (entry.fold ? foldName(abs) : abs).split("/");
+  const pattern = entry.fold ? raw.map(foldName) : raw; // by segment: folding can make a `/`
   // Folding turns `[!A-Z]` into `[!a-z]`, so the pattern as written is tried too.
   const matches = (name: string, i: number): boolean =>
     hasGlob(pattern[i]!)
@@ -914,7 +953,7 @@ function protectedWord(
   const literal = entries.find((e) => plainWord.includes(e.path));
   if (literal) return literal.path;
   // A web address is not split: what follows its `=` or `:` is not a local path.
-  const separator = /^https?:\/\//i.test(word) ? /(?!)/ : role === "remote" ? /[=,;@]|:.*/s : /[=:,;@]/;
+  const separator = /^https?:\/\//i.test(word) ? /(?!)/ : role === "remote" ? /[=,;@<]|:.*/s : /[=:,;@<]/;
   const parts = new Set(word.split(separator));
   if (/^-[A-Za-z].*[./]/.test(word)) parts.add(word.slice(2));
   if (!word.startsWith("-")) parts.add(word);
