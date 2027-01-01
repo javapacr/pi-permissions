@@ -314,7 +314,7 @@ export type ResolveModeInput = AgentOverrideInput & {
   recorded?: PermissionMode | undefined;
   /** In a child: the parent's own mode; a record that differs from it came from a mode set for the agent. */
   parentMode?: PermissionMode | undefined;
-  /** Short names and aliases the parent started agents by (spawn policy). */
+  /** In a child: short names and aliases the parent started this agent by (spawn policy). */
   startedAs?: string[];
   /** The mode an agent without its own one gets. */
   inherited?: PermissionMode | undefined;
@@ -345,8 +345,8 @@ function configuredMode(input: ResolveModeInput, names: Array<string | undefined
  * `onRemoved` gets the warning.
  *
  * An entry for the agent's short name or an alias may be meant for another
- * agent, so it only tightens. In a child that name counts as the one used when
- * the parent started an agent by it.
+ * agent, so it only tightens. In a child, such a name counts as the one used when
+ * the parent started this agent by it.
  *
  * A child may see other files than its parent did (a worktree, another
  * project), so the mode the parent recorded for it also counts: the stricter of

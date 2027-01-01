@@ -608,7 +608,7 @@ test("#23 a looping symlink does not hide the other agent files", async () => {
 });
 
 test("#23 a child's mode stays as it was when its agent file is edited while it runs", async () => {
-  await withHarness({ child: true, env: { PI_SUBAGENT_CHILD_AGENT: "worker", PI_SUBAGENT_EXTENSION_BINDINGS: binding("bypassPermissions") } }, async (h) => {
+  await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: JSON.stringify({ pid: 1, mode: "bypassPermissions", agentModes: {} }) } }, async (h) => {
     h.writeAgentDef("worker.md", { name: "worker", permissionMode: "acceptEdits" });
     await h.sessionStart();
     for (const pin of ["acceptEdits", "bypassPermissions"]) {
@@ -616,6 +616,43 @@ test("#23 a child's mode stays as it was when its agent file is edited while it 
       await h.agentStart({ customPrompt: tag("worker") });
       assert.equal(await bashBlocked(h), true, pin);
     }
+  });
+});
+
+test("#23 an entry for a short name loosens only the agent that was started by it", async () => {
+  const packaged = (name: string) => agentFile(`name: worker\npackage: ${name}\npermissionMode: default`);
+  const config = { children: { agentModes: { worker: "bypassPermissions" } } };
+  const runs = async (h: Harness, agent: string) => {
+    await h.agentStart({ customPrompt: tag(agent) });
+    return !(await bashBlocked(h));
+  };
+  for (const agent of ["one.worker", "two.worker"]) {
+    await childOf({ projectConfig: config }, async (h) => {
+      h.write(".pi/agents/w.md", packaged("two"));
+      assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+      assert.deepEqual(readSpawnPolicy()?.startedAs, { "two.worker": ["worker"] });
+    }, { agent }, async (h) => {
+      h.write(".pi/agents/w.md", packaged(agent.slice(0, 3)));
+      await h.agentStart({ customPrompt: tag("other") });
+      assert.equal(await runs(h, agent), agent === "two.worker", agent);
+    });
+  }
+  // A child hands on the names it used itself.
+  await withHarness({ child: true, projectConfig: config }, async (h) => {
+    h.write(".pi/agents/w.md", packaged("two"));
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: tag("lead") });
+    assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+    assert.deepEqual(readSpawnPolicy()?.startedAs, { "two.worker": ["worker"] });
+  });
+});
+
+test("#23 a removed mode in a file named like the agent is still explained in the child", async () => {
+  await withHarness({ child: true, env: { PI_SUBAGENT_CHILD_AGENT: "worker" } }, async (h) => {
+    h.write(".pi/agents/worker.md", "---\npermissionMode: production-support\n---\n");
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: tag("worker") });
+    assert.match((await h.toolCall("bash", { command: "touch x" })).reason, /Note: permissionMode of agent worker: .*production-support/);
   });
 });
 

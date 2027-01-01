@@ -30,12 +30,21 @@ export type SpawnPolicy = {
   agentModes: Record<string, PermissionMode>;
   /** The mode of every agent the publisher itself started, by full name; see resolveChildMode. */
   spawnedModes?: Record<string, PermissionMode>;
-  /** Short names and aliases it used for them. */
-  startedAs?: string[];
+  /** The short names and aliases it used for them, by full name. */
+  startedAs?: Record<string, string[]>;
   /** Set by a child: what it was itself handed, for siblings in the same runner. */
   upstream?: Handed | null;
 };
 type Handed = Omit<SpawnPolicy, "pid" | "upstream">;
+
+/** Lists of names merged by key; anything that is not a list is dropped. */
+export function mergeNames(...maps: Array<Record<string, unknown> | undefined>): Record<string, string[]> {
+  const merged = new Map<string, string[]>();
+  for (const [key, names] of maps.flatMap((map) => Object.entries(map ?? {}))) {
+    if (Array.isArray(names)) merged.set(key, [...new Set([...(merged.get(key) ?? []), ...names.filter((name) => typeof name === "string")])]);
+  }
+  return Object.fromEntries(merged);
+}
 
 function validHanded(raw: Partial<Handed> | null | undefined): Handed | undefined {
   const mode = validModeOrUndefined(raw?.mode);
@@ -44,7 +53,7 @@ function validHanded(raw: Partial<Handed> | null | undefined): Handed | undefine
     mode,
     agentModes: configAgentModes({ agentModes: raw.agentModes }),
     spawnedModes: configAgentModes({ agentModes: raw.spawnedModes }),
-    ...(Array.isArray(raw.startedAs) ? { startedAs: raw.startedAs.filter((name) => typeof name === "string") } : {}),
+    ...(raw.startedAs && typeof raw.startedAs === "object" ? { startedAs: mergeNames(raw.startedAs) } : {}),
   };
 }
 
@@ -97,7 +106,7 @@ export function mentionsActiveAgent(systemPrompt: string | undefined): boolean {
   return ACTIVE_AGENT.test(systemPrompt ?? "");
 }
 
-export type BatchAgent = { agent: string; task?: unknown; cwd?: unknown };
+export type BatchAgent = { agent: string; task?: unknown; cwd?: unknown; async?: unknown };
 type Step = { agent?: unknown; parallel?: unknown };
 
 /** Agents named by a multi-agent `subagent` call, one entry per child. */

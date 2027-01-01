@@ -79,8 +79,9 @@ test("#23 a mode set for the alias used beats the agent file in the child too, w
 });
 
 test("#23 a tasks or chain child with a looser pin is not started in the foreground of a stricter session", async () => {
-  for (const form of ["tasks", "chain"] as const) {
-    assert.equal(await outcome(withHarness, { mode: "default", files: config({ worker: bypass }), call: { form, agent: "worker", async: false } }, () => "worker"), -1, form);
+  for (const [form, head, expected] of [["tasks", "", -1], ["chain", "", -1], ["workflow", "", 2], ["tasks", "async: true\n", 0]] as const) {
+    const files = { [`${PROJECT}worker.md`]: worker(`${loose}${head}`), "A:extensions/subagent/config.json": JSON.stringify({ asyncByDefault: false }) };
+    assert.equal(await outcome(withHarness, { mode: "default", files, call: { form, agent: "worker" } }, () => "worker"), expected, `${form} ${head}`);
   }
 });
 

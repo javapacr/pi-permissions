@@ -79,6 +79,7 @@ import {
   clearSpawnPolicy,
   foregroundReason,
   handedPolicy,
+  mergeNames,
   mentionsActiveAgent,
   namedAgentRule,
   publishSpawnPolicy,
@@ -145,13 +146,14 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    * older pi-subagents put in the environment.
    */
   let startupLimit: PermissionMode | undefined;
+  let startupWarning: string | undefined;
   let childMode: PermissionMode = "bypassPermissions"; // floor until resolved
   let childModeWarning: string | undefined; // children have no UI: added to block reasons
 
   // Session state — loaded at session_start (lazy fallback in tool_call);
   // FS5 hot-reload re-loads on the next tool call after any watched
-  // rule/config/registry file changes (children run without a watcher —
-  // per-spawn processes read fresh state at startup, mode snapshot fixed).
+  // rule/config/registry file changes (children in their own process run
+  // without a watcher: they read fresh state at startup).
   let rules: ParsedRule[] = [];
   let rulesLoaded = false;
   let lastLoaded: LoadedConfig | undefined;
@@ -169,16 +171,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const agentCache = new AskCache();
   /** Children of an approved `tasks` call, by agent and task: an `Agent` ask rule doesn't prompt again at their launch. */
   const approvedLaunches = new Map<string, number>();
-  /** The same children; kept when approvals are dropped, because their mode limit stays. */
-  const batchLaunches = new Map<string, number>();
   const launchKey = (agent: unknown, task: unknown) => JSON.stringify([agent, task]);
-  const countLaunch = (launches: Map<string, number>, key: string) => launches.set(key, (launches.get(key) ?? 0) + 1);
-  const takeLaunch = (launches: Map<string, number>, key: string): boolean => {
-    const left = launches.get(key) ?? 0;
-    if (left > 1) launches.set(key, left - 1);
-    else launches.delete(key);
-    return left > 0;
-  };
 
   const reloadState = async (cwd: string) => {
     const loaded = await loadRules({ cwd });
@@ -227,8 +220,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    * before #23: in a batch this session's mode, for a single start the mode the
    * earlier lookup finds, else this session's.
    */
-  const limitedMode = (start: SpawnRecord, batch: boolean, onRemoved?: (warning: string) => void): PermissionMode => {
-    const { pin, mode: own } = startMode(start, onRemoved);
+  const limitedMode = (start: SpawnRecord, batch: boolean): PermissionMode => {
+    const { pin, mode: own } = startMode(start);
     return strictestMode(own, pin && !batch ? undefined : isChild ? childMode : mode)!;
   };
   const fullName = ({ agentName, cwd }: SpawnRecord) => agentDefinition(agentInput(agentName, cwd))?.names[0] ?? agentName;
@@ -239,15 +232,16 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    * Their modes by full name, looked up again each time, so an edited agent file
    * counts from the next start. One name can mean different agents in different
    * directories, or one agent can be started by names with different modes: the
-   * strictest mode counts. A removed directory (a worktree) no longer does. Without the limit of a `subagent` call: the binding carries
-   * that, and the children that rely on this record are those without a binding.
+   * strictest mode counts. A removed directory (a worktree) no longer does. The
+   * limit of a `subagent` call is left out: the binding carries it, and the
+   * children that rely on this record are those without a binding.
    */
   const startedAgents = () => {
     const records = [...spawned.values()].filter(({ cwd }) => existsSync(cwd));
-    const startedAs = records.filter((record) => fullName(record) !== record.agentName).map(({ agentName }) => agentName);
+    const startedAs = mergeNames(...records.filter((record) => fullName(record) !== record.agentName).map((record) => ({ [fullName(record)]: [record.agentName] })));
     return {
       spawnedModes: modesOf(records, (record) => startMode(record).mode),
-      ...(startedAs.length > 0 ? { startedAs: [...new Set(startedAs)] } : {}),
+      ...(Object.keys(startedAs).length > 0 ? { startedAs } : {}),
     };
   };
   const publishParentPolicy = () => {
@@ -262,7 +256,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    * child runs cannot loosen it.
    */
   const setChildMode = (cwd: string) => {
-    childModeWarning = undefined;
+    childModeWarning = startupWarning;
     const onRemoved = (warning: string) => {
       childModeWarning = warning;
     };
@@ -280,7 +274,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       policyModes: handed?.agentModes,
       recorded: childAgentName ? mine(handed?.spawnedModes) : undefined,
       parentMode: handed?.mode,
-      startedAs: handed?.startedAs,
+      startedAs: childAgentName && handed?.startedAs && Object.hasOwn(handed.startedAs, childAgentName) ? handed.startedAs[childAgentName] : undefined,
       inherited: strictestMode(inheritedMode, pins),
       home,
       agentDir: getPiAgentDir(),
@@ -307,12 +301,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const agentModes = strictestModes(configAgentModes(childrenKeys), handed?.agentModes, foreign?.agentModes);
     const started = startedAgents();
     const recorded = strictestModes(started.spawnedModes, foreign?.spawnedModes);
-    const startedAs = [...new Set([...(started.startedAs ?? []), ...(foreign?.startedAs ?? [])])];
+    const startedAs = mergeNames(started.startedAs, foreign?.startedAs);
     publishSpawnPolicy({
       mode: shared,
       agentModes: foreign ? capped(agentModes) : agentModes,
       spawnedModes: foreign ? capped(recorded) : recorded,
-      ...(startedAs.length > 0 ? { startedAs } : {}),
+      ...(Object.keys(startedAs).length > 0 ? { startedAs } : {}),
       upstream: handed ?? null,
     });
     published = process.env[SPAWN_POLICY_ENV];
@@ -394,8 +388,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       }
     }
     if (isChild) {
+      startupWarning = undefined;
+      const onRemoved = (warning: string) => {
+        startupWarning = warning;
+      };
       startupLimit = ownProcessChild
-        ? earlierPin({ agentName: envAgentName, cwd, children: childrenKeys, home, agentDir: getPiAgentDir() })
+        ? earlierPin({ agentName: envAgentName, cwd, children: childrenKeys, home, agentDir: getPiAgentDir(), onRemoved })
         : mode;
       setChildMode(cwd);
     }
@@ -560,23 +558,22 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     }
     if (toolName === WORKFLOW_TOOL) return undefined;
 
-    // The children of a batch take no `async` from the call; where they are offered, the offer decides.
+    // The children of a batch take no `async` from the call.
     const batch = toolName === "subagent" ? batchAgents(input) : [];
     const spawns = batch.length > 0
-      ? batch.map(({ agent, cwd: own }) => ({ agent, cwd: own ?? input?.cwd, async: undefined }))
+      ? batch.map(({ agent, cwd: own, async: ownAsync }) => ({ agent, cwd: own ?? input?.cwd, async: ownAsync }))
       : [{ agent: targets[0]!.agent, cwd: input?.cwd, async: input?.async }];
     for (const spawn of spawns) {
       const agent = agentInput(spawn.agent, spawnCwd(cwd, spawn.cwd));
       const onRemoved = (warning: string) => warnOnce(warning, ctx);
       const start = spawn.agent ? { agentName: spawn.agent, cwd: agent.cwd, from: cwd } : undefined;
-      const inBatch = batch.length > 0 || (toolName === LAUNCH_TOOL && takeLaunch(batchLaunches, launchKey(input?.agent, input?.task)));
-      let childSpawnMode = agent.inherited;
-      if (start) {
-        starts.push(start);
-        childSpawnMode = toolName === LAUNCH_TOOL && !inBatch ? startMode(start, onRemoved).mode : limitedMode(start, inBatch, onRemoved);
-      }
+      const own = start ? startMode(start, onRemoved).mode : agent.inherited;
+      if (start) starts.push(start);
+      const childSpawnMode = start && toolName !== LAUNCH_TOOL ? limitedMode(start, batch.length > 0) : own;
       // A resumed child always runs in the background.
-      if (childSpawnMode === "bypassPermissions" || resumed || (batch.length > 0 && offered)) continue;
+      if (childSpawnMode === "bypassPermissions" || resumed) continue;
+      // The launch offer decides for a batch child's own mode, but doesn't show the batch's limit.
+      if (batch.length > 0 && offered && own !== "bypassPermissions") continue;
       if (runsForeground(spawn.async, agent, agent.agentDir, !isChild)) {
         return foregroundReason(targets.find((target) => target.agent === spawn.agent) ?? targets[0]!, getModeMeta(childSpawnMode).label);
       }
@@ -606,8 +603,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     if (!launchesOffered()) return;
     for (const { agent, task } of batch) {
       const key = launchKey(agent, task);
-      countLaunch(approvedLaunches, key);
-      countLaunch(batchLaunches, key);
+      approvedLaunches.set(key, (approvedLaunches.get(key) ?? 0) + 1);
     }
   };
 
@@ -615,8 +611,14 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const askedSpecs = () => JSON.stringify(rules.filter(({ action }) => action !== "allow").map(({ action, spec }) => [action, spec]));
 
   /** Take one approval given on the `tasks` call that started this workflow child. */
-  const takeApproval = (toolName: string, input: Record<string, unknown> | undefined): boolean =>
-    toolName === LAUNCH_TOOL && takeLaunch(approvedLaunches, launchKey(input?.agent, input?.task));
+  const takeApproval = (toolName: string, input: Record<string, unknown> | undefined): boolean => {
+    if (toolName !== LAUNCH_TOOL) return false;
+    const key = launchKey(input?.agent, input?.task);
+    const left = approvedLaunches.get(key) ?? 0;
+    if (left > 1) approvedLaunches.set(key, left - 1);
+    else approvedLaunches.delete(key);
+    return left > 0;
+  };
 
   /** Ask rules, allow rules and the mode baseline for one target that no deny rule matched. */
   const settle = async (target: CanonicalTarget, verdict: EvalResult, ctx: UiContext, approvals = cache) => {
