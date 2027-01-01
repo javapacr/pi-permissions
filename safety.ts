@@ -706,8 +706,10 @@ function checkShellWords(
   for (const cmd of commands) {
     for (const target of recursiveRmTargets(cmd)) {
       critical ??= opts.criticalDeletePaths.map((p) => floorEntry(trimTrailingSlashes(expandHome(p, opts.home)), foldCache, entryRealpath));
-      const hit = criticalTarget(target, cmd.cwd, critical, realpath);
-      if (hit !== undefined) return `critical rm -rf — rm -rf ${hit} — recursive delete of a critical path`;
+      for (const at of cmd.cwds) {
+        const hit = criticalTarget(target, at, critical, realpath);
+        if (hit !== undefined) return `critical rm -rf — rm -rf ${hit} — recursive delete of a critical path`;
+      }
     }
     const text = cmd.words.map((w) => (w.redirect ? `${w.redirect[0]} ` : "") + unmask(w.text)).join(" ");
     const catastrophe = findMatch(text, opts.blockPatterns);
@@ -720,23 +722,34 @@ function checkShellWords(
     const roles = wordRoles(cmd.words);
     for (const [i, { text }] of cmd.words.entries()) {
       const role = roles(i);
-      const key = `${cmd.cwd ?? ""}\0${role}\0${text}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const hit = protectedWord(text, role, cmd.cwd, entries, realpath);
-      const word = contextSnippet(unmask(text).replaceAll(DYNAMIC, "…"), 0, 100);
-      if (hit === ALIAS) {
-        return `bash command uses a macOS alias path (word ${JSON.stringify(word)}), which can name any file — use its normal path`;
-      }
-      if (realpath.tooDeep !== undefined) {
-        return `bash command uses ${readablePath(realpath.tooDeep, opts.home)}, which leads to a path too long to check for protected files`;
-      }
-      if (hit !== undefined) {
-        return `bash command references protected path ${readablePath(hit, opts.home)} (word ${JSON.stringify(word)} resolves to it)`;
+      for (const at of cmd.cwds) {
+        const key = `${at ?? ""}\0${role}\0${text}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const reason = wordReason(text, role, at, entries, realpath, opts.home);
+        if (reason !== undefined) return reason;
       }
     }
   }
   return undefined;
+}
+
+/** Why `text` blocks when the command runs in `cwd`, if it does. */
+function wordReason(
+  text: string,
+  role: WordRole,
+  cwd: string | undefined,
+  entries: FloorEntry[],
+  realpath: Realpath,
+  home: string,
+): string | undefined {
+  const hit = protectedWord(text, role, cwd, entries, realpath);
+  const word = JSON.stringify(contextSnippet(unmask(text).replaceAll(DYNAMIC, "…"), 0, 100));
+  if (hit === ALIAS) return `bash command uses a macOS alias path (word ${word}), which can name any file — use its normal path`;
+  if (realpath.tooDeep !== undefined) {
+    return `bash command uses ${readablePath(realpath.tooDeep, home)}, which leads to a path too long to check for protected files`;
+  }
+  return hit && `bash command references protected path ${readablePath(hit, home)} (word ${word} resolves to it)`;
 }
 
 /** How a command uses a word: a path it may open; `text`, where a relative path
@@ -752,16 +765,23 @@ const GREPS = new Set(["grep", "egrep", "fgrep", "rg"]);
  * that give it instead. Letters before them that take a value end the cluster.
  * Not yq: it opens its first operand when that is a file. */
 const FILTERS = new Map([
-  ...[...GREPS].map((name): [string, RegExp] => [name, /^-[^ABCDTdefgmt-]*[ef]/]),
+  ...["grep", "egrep", "fgrep"].map((name): [string, RegExp] => [name, /^-[^ABCDdefm-]*[ef]/]),
+  ["rg", /^-[^ABCTefgmt-]*[ef]/],
   ["sed", /^-[^efi-]*[ef]/],
   ["awk", /^-[^EFefv-]*[Eef]/], // gawk: -E file
   ["jq", /^-[^f-]*f/],
 ]);
 const PATTERN_OPTIONS = ["--regexp", "--expression", "--file", "--files", "--from-file", "--source"];
 /** `-e` of grep, rg and sed, with the pattern in the next word. */
-const PATTERN_NEXT = /^(?:-[^ABCDTdefgimt-]*e|--regexp|--expression)$/;
-/** Options of grep and rg whose value in the next word is not the pattern. */
-const GREP_VALUE_NEXT = /^(?:-[^ABCDTdefgmt-]*[ABCDTdgmt]|--(?:include|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context))$/;
+const PATTERN_NEXT = new Map([
+  ...["grep", "egrep", "fgrep"].map((name): [string, RegExp] => [name, /^(?:-[^ABCDdefm-]*e|--regexp)$/]),
+  ["rg", /^(?:-[^ABCTefgmt-]*e|--regexp)$/],
+  ["sed", /^(?:-[^efi-]*e|--expression)$/],
+]);
+/** Options of grep and rg whose value in the next word is not the pattern. macOS
+ * grep takes the value of `--context` only after `=`, so it is not listed. */
+const GREP_VALUE_NEXT = /^(?:-[^ABCDdefm-]*[ABCDdm]|--(?:include|max-count|after-context|before-context))$/;
+const RG_VALUE_NEXT = /^(?:-[^ABCTefgmt-]*[ABCTgmt]|--(?:glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context))$/;
 /** Options whose value is a name to skip. `--exclude-from` and the like name a file to read. */
 const SKIPS = /^--(?:exclude|exclude-dir|ignore-dir|ignore-glob|ignore-pattern)$/;
 const SKIPS_WITH_VALUE = /^--(?:exclude|ignore)(?![\w-]*(?:from|file|path)=)[\w-]*=/;
@@ -787,13 +807,14 @@ function wordRoles(words: ShellWord[]): (i: number) => WordRole {
   const takesText = (option: string): boolean =>
     SKIPS.test(option) ||
     (name === "find" && FIND_NAMES.test(option)) ||
-    ((GREPS.has(name) || name === "sed") && PATTERN_NEXT.test(option)) ||
+    PATTERN_NEXT.get(name)?.test(option) ||
     ((git || gh) && MESSAGE.test(option)) ||
     (git && /^-[A-Za-z]*m$/.test(option)) ||
     (gh && /^-[bt]$/.test(option));
   const texts = new Set([filterOperand(words, start, name)]);
   for (let i = start + 1; i < words.length; i++) {
     const { text } = words[i]!;
+    if (text === "--") break; // only operands follow
     if (SKIPS_WITH_VALUE.test(text) || ((git || gh) && MESSAGE.test(text.split("=")[0]!)) || (git && /^-[A-Za-z]*m./.test(text))) texts.add(i);
     // The next word is this option's value, so it is not read as an option itself.
     if (takesText(text)) texts.add(++i);
@@ -831,7 +852,7 @@ function filterOperand(words: ShellWord[], at: number, name: string): number {
     if (text === "--") return operand >= 0 ? operand : words.findIndex((w, k) => k > i && w.redirect === undefined);
     const long = text.split("=")[0]!;
     if (option.test(text) || (long.length > 2 && PATTERN_OPTIONS.some((known) => known.startsWith(long)))) return -1;
-    if (GREPS.has(name) && GREP_VALUE_NEXT.test(text)) i++;
+    if (GREPS.has(name) && (name === "rg" ? RG_VALUE_NEXT : GREP_VALUE_NEXT).test(text)) i++;
     else if (operand < 0 && !text.startsWith("-")) operand = i;
   }
   return operand;

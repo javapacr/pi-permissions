@@ -37,9 +37,9 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 
 ### What the reader resolves
 
-- `readShell` returns each simple command with its words and the folder it runs in.
+- `readShell` returns each simple command with its words and every folder it may run in (`cwds`).
 - It handles quoting, `$'…'`, redirects, heredocs, braces, `~`, subshells, substitutions, and code given to a shell or `eval`.
-- It follows `cd`, `pushd` and `popd`. It assumes a `cd` worked. After `cd x || cd y` it reads the rest of the command once from each folder.
+- It follows `cd`, `pushd` and `popd`. A plain `cd` replaces the set of folders. One next to `||`, `|` or `&` may not run or may not last, so it only adds to the set (`cd x || exit` is the exception). Do not try to work out where such a branch ends: three attempts each let something through.
 
 ### What it does not evaluate
 
@@ -50,7 +50,7 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 ### Masking
 
 - A quoted `~ * ? [ ] { } ,` is not special. The reader swaps it for a Unicode noncharacter (`mask`), so brace, tilde and glob logic skip it.
-- `unmask` restores the text before it is compared or looked up. A word or `cwd` that is still masked is not a real path.
+- `unmask` restores the text before it is compared or looked up. A word or folder that is still masked is not a real path. `$PWD` and `~+` become `.`, which is resolved against every folder in the set.
 
 ### Bounds and fail-closed
 
@@ -81,7 +81,7 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 
 - `protectedWord` tries the whole word and the parts a program may read as a path (`--file=P`, `-iP`, `@P`, `P:/mnt`). Web addresses are not split.
 - `candidates` returns every place a part may reach:
-  - `absolutePath`: against the command's `cwd`, with `..` cut as text.
+  - `absolutePath`: against each folder the command may run in, with `..` cut as text.
   - `realGlob`: the folders before the first glob, resolved.
   - `kernelPath`: `..` applied to the real folder before it, so `link/..` is the parent of the link's target.
   - `.*` also read as `..`, as macOS bash 3.2 does.
