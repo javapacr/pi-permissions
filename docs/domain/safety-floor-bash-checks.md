@@ -39,7 +39,7 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 
 - `readShell` returns each simple command with its words and every folder it may run in (`cwds`).
 - It handles quoting, `$'…'`, redirects, heredocs, braces, `~`, subshells, substitutions, and code given to a shell or `eval`.
-- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. A plain `cd` is assumed to work unless `||`, `if` or `!` asks.
+- It follows `cd`, `pushd` and `popd`. It parses lists, pipes, groups, `if`, loops, `case` and functions, and works out where the shell may be after each (`Flow`: after success, after failure, and for the next command). Pipes, subshells and `&` do not move the shell. A plain `cd`, `mkdir` or `git clone` is assumed to work unless `||`, `if` or `!` asks.
 
 ### What it does not evaluate
 

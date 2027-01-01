@@ -213,13 +213,19 @@ test("#18: folders are followed through groups, branches, loops, pipes and funct
     "bash <<E && cd /tmp\ncat ../.netrc\nE", "true || ! { ls; cd /tmp; }; cat ../.netrc", "f() { cd ~; }; f; cat .netrc", "function f { cd ~; }\nf\ncat .netrc",
     "for d in a b; do cd ~; done; cat .netrc", "case $x in a) cd ~ ;; b) ls ;; esac; cat .netrc", "case $x in\n (a|b)\n cd ~;;\nesac >/dev/null\ncat .netrc",
     "if false; then :; elif cd ~; then cat .netrc; fi", "until cd ~; do :; done; cat .netrc", "{ cat .netrc; } < ../.netrc", "while read l; do :; done < ../.netrc",
-    "if cat ../.netrc; then :; fi", "for f in ../.ssh/*; do :; done", "time { cd ~; cat .netrc; }", "if time cd /tmp; then cat ../.netrc; fi", "[[ -d x && -d y ]] || cd ~; cat .netrc",
+    "if cat ../.netrc; then :; fi", "for f in ../.ssh/*; do :; done", "time { cd ~; cat .netrc; }", "if time cd /tmp; then cat ../.netrc; fi",
+    "f () { cd ~; cat .netrc; }; f", "f ()\n{ cd ~; cat .netrc; }", "function deploy_application { cd ~; cat .netrc; }; deploy_application",
+    "for ((i=0;i<3;i++)) do cd ~; cat .netrc; done", "for ((;;)) { cd ~; cat .netrc; }", "for x do cd ~; cat .netrc; done", "for x\ndo cd ~; cat .netrc; done",
+    "case x in x) cd ~ ;& y) cat .netrc;; esac", "{ cd ~; bash; } <<E\ncat .netrc\nE", "{\nbash\n} <<E\ncat ../.netrc\nE", "case x in(x) cd ~;; esac; cat .netrc",
+    "(kw=(if for while); cd /tmp); cat ../.netrc", "for x in 1; do cd ~; break; cd /tmp; done; cat .netrc", "coproc { cd ~; cat .netrc; }", "coproc P { cd ~; cat .netrc; }",
+    "files=(../.ssh/id_rsa)", "cd ~; pushd /tmp; eval popd; cat .netrc", "cd ~; eval 'pushd /tmp'; popd; cat .netrc", "[[ -d x && -d y ]] || cd ~; cat .netrc",
     "cat ../.netrc & cd /tmp", "cd ~; curl file://$PWD/.netrc",
   ], PROTECTED);
   blocks([
     "cd /nope || return 1; rm -rf *", "cd app && npm start &\nsleep 1\nrm -rf *", "{ cd build && make; } 2>&1 | tee log; rm -rf *",
     "cd build && make || echo failed; rm -rf *", "if cd build; then make; fi | tee log; rm -rf *", "cd /nope || exit 1 | rm -rf *",
-    "if cd build; then make; fi; rm -rf *", "(cd build); rm -rf *", "cd build & rm -rf *",
+    "if cd build; then make; fi; rm -rf *", "bash -c \"cd build && rm -rf $PWD/*\"",
+    "eval \"cd build; rm -rf $PWD/*\"", "bash <<E\ncd build && rm -rf $PWD/*\nE", "make && cd build\nrm -rf *", "(cd build); rm -rf *", "cd build & rm -rf *",
   ], RM, atHome);
   blocks(["python3 -c \"print(open('$PWD/.netrc').read())\"", "curl file://$PWD/.netrc", "cat /$PWD/.netrc", "cat /System/Volumes/Data$PWD/.netrc"], PROTECTED, atHome);
 });
@@ -231,11 +237,13 @@ test("#18: ordinary setup scripts started in home still pass", () => {
     "cd ~/app || { echo 'no app' >&2; exit 1; }\nnpm ci\ncat .npmrc", "cd \"$(mktemp -d)\" || { echo no; exit 1; }; rm -rf *",
     "cd ~/dotfiles || { echo no; exit 1; }; git add .zshrc; git commit -m z", "if ! cd ~/app; then echo no; exit 1; fi; rm -rf *",
     "for d in a b; do (cd $d && make); done; cd ~/app; rm -rf *", "set -e; cd ~/app && npm ci && rm -rf *", "x=$(cd /tmp && pwd); cd ~/app; rm -rf *",
+    "mkdir -p ~/w && cd ~/w || exit 1\nrm -rf *", "git clone u ~/app && cd ~/app || exit 1\ncat .npmrc", "args=()\ncd ~/app\ncat .npmrc",
+    "case $1 in a) cd ~/app;; *) exit 1;; esac\ncat .npmrc", "mkdir -p /tmp/w && cd /tmp/w\nrm -rf *", "bash -c 'cd ~/app && rm -rf $PWD/*'",
   ], atHome);
   passes([
     "cd build || { echo no; exit 1; }; make; cd ..; cat .npmrc", "npm test || { echo fail; exit 1; }; cd pkg; npm publish; cd ..; cat .npmrc",
     "cd a || { echo no; exit 1; }; make; cd ..; cd b || { echo no; exit 1; }; make; cd ..; cd c || { echo no; exit 1; }; make; cd ..; rm -rf ./*",
-    "cd a || { exit 1; }; cd b; cd c; cd d; cd e; cd f; cd g; ls", "f() { echo hi; }; f; rm -rf ./*",
+    "mkdir -p build && cd build || exit 1\ncmake ..\nmake\ncd ..\ncat .npmrc", "cd a || { exit 1; }; cd b; cd c; cd d; cd e; cd f; cd g; ls", "f() { echo hi; }; f; rm -rf ./*",
   ]);
 });
 
@@ -317,7 +325,8 @@ test("#18: past its bounds the reader blocks, and it stays fast", () => {
   for (let i = 0; i < 15; i++) nested = `"$("$(bash <<D${i}\n${nested}\nD${i}\n`;
   blocks([nested, `${"$(".repeat(50_000)}ls`, `echo ${"{a,b}".repeat(30)}`, `${"eval ".repeat(5_000)}ls`,
     Array.from({ length: 5_000 }, (_, i) => `x <<A${i}\n`).join(""),
-    Array.from({ length: 12 }, (_, i) => `cd d${i} || true;`).join("")], /too complex to check/);
+    Array.from({ length: 12 }, (_, i) => `cd d${i} || true;`).join(""),
+    "f()".repeat(5_000), "time ".repeat(20_000) + "ls", "if x; then y; " + "elif x; then y; ".repeat(20_000) + "fi"], /too complex to check/);
   // Unterminated nested quotes are read again, so they are held by the step bound.
   const reread = (n: number) => '"$('.repeat(n) + "a ".repeat(50_000);
   const substitutions = (n: number) => "$(".repeat(n) + "ls" + ")".repeat(n);
@@ -325,7 +334,7 @@ test("#18: past its bounds the reader blocks, and it stays fast", () => {
   passes([
     reread(5), substitutions(30), `echo ${"{a,b}".repeat(12)}`,
     `echo ${"{".repeat(100_000)}`, `echo ${"'".repeat(100_001)}`, `echo ${'"$(('.repeat(10)}`, `ls ~/${"*a".repeat(20_000)}`,
-    `echo ${"\\\"".repeat(100_000)}`, `cat <<A\n${"x <<A\n".repeat(20_000)}`, `echo ${"a ".repeat(20_000)}`, `echo ${"`".repeat(10_001)}`, "cd a;".repeat(20_000),
+    `echo ${"\\\"".repeat(100_000)}`, `cat <<A\n${"x <<A\n".repeat(20_000)}`, `echo ${"a ".repeat(20_000)}`, `echo ${"`".repeat(10_001)}`, "cd a;".repeat(20_000), "pushd /a;".repeat(60_000),
     `${"cd /a||cd /b;".repeat(18)}echo '${"~".repeat(600_000)}'`, `${"cd x || { mkdir -p x; cd x; }\n".repeat(6)}${"echo hi there\n".repeat(300)}`,
     `ls ${Array.from({ length: 100 }, (_, i) => `${i}/${"a/".repeat(2_000)}..`).join(" ")}`, `ls /x${"[[:".repeat(40_000)}`,
   ]);

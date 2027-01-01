@@ -267,7 +267,7 @@ A relative path counts only where the command would open it. The pattern of `gre
 Still **not** covered, because it needs shell evaluation or knowledge of another program:
 
 - values only the shell knows: other variables (`X=/etc; rm -rf $X`), command output (`rm -rf $(echo /etc)`), `${…}` edits, `{a..z}` sequences, extended globs, `cd -`, `CDPATH`, `cd "$X"` followed by a relative path;
-- a `cd` that fails: a plain `cd x; …` is assumed to work, so its failure is followed only where the command asks (`cd x || …`, `if cd x`). Where several folders are possible, each later command is checked from all of them: `cd x || true; rm -rf *` started in home blocks, `cd x || exit` does not;
+- a `cd` that fails: a plain `cd x; …` (also `mkdir x && cd x; …`) is assumed to work, so its failure is followed only where the command asks (`cd x || …`, `if cd x`). Where several folders are possible, each later command is checked from all of them: `cd x || true; rm -rf *` started in home blocks, `cd x || exit` does not;
 - a second round of a loop in a folder the first one moved to, and a `trap` or function that runs later in another folder;
 - links the same command makes (`ln -s ~ h && cat h/.netrc`), and shell options (`shopt -s dotglob`);
 - code in other places: a script file, `source`d input, text piped to a shell (`printf … | sh`), code in another program's argument (`python -c`, `ssh host '…'`, `git rebase -x '…'`, `env -S '…'`), aliases and functions defined earlier;

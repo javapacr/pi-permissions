@@ -37,6 +37,8 @@ export type SimpleCommand = {
 export type Cwds = readonly (string | undefined)[];
 
 const MAX_DEPTH = 32;
+/** Compound commands, functions and prefixes inside one another. */
+const MAX_COMPOUNDS = 200;
 /** Distinct heredoc delimiters that may be missing (each costs a full scan). */
 const MAX_OPEN_HEREDOCS = 32;
 const PATH_MAX = 4096;
@@ -97,8 +99,9 @@ type Flow = {
   ok: Cwds;
   fail: Cwds;
   next: Cwds;
-  /** Only `cd`s joined by `&&`. They are assumed to work, unless `||` asks. */
-  cd?: boolean;
+  /** Only commands assumed to work unless `||` or `if` asks: `cd`, `mkdir` and
+   * `git clone`, joined by `&&`. */
+  assumed?: boolean;
 };
 
 const stay = (cwds: Cwds): Flow => ({ ok: cwds, fail: cwds, next: cwds });
@@ -110,8 +113,11 @@ function union(...sets: Cwds[]): Cwds {
 }
 
 /** What ends a list: an unquoted `)`, or one of these words in command position
- * (`;;` stands for every `case` arm ending). */
+ * (`;;` also stands for `;&` and `;;&`). */
 type End = { close?: boolean; stops?: readonly string[] };
+
+/** The `pushd` stack, newest first. */
+type Dirs = { cwds: Cwds; below: Dirs } | undefined;
 
 /** What is left of the work one command may cost, shared by nested readers. */
 type Budget = { braceChars: number; steps: number };
@@ -132,8 +138,12 @@ class Reader {
   /** Heredocs opened on the current line, and whether a shell runs on it. */
   private pending: Heredoc[] = [];
   private lineHasShell = false;
-  /** Folders left by `pushd`. */
-  private dirs: Cwds[] = [];
+  private dirs: Dirs;
+  /** Where `break` and `continue` left the loop being read. */
+  private breaks: Cwds = [];
+  /** How many commands so far run shell code. */
+  private shells = 0;
+  private compounds = 0;
   /** Heredoc delimiters already found to have no closing line. */
   private readonly unclosed = new Set<string>();
   private readonly s: string;
@@ -180,7 +190,7 @@ class Reader {
         const arm = /^;(?:;&|;|&)/.exec(s.slice(this.i, this.i + 3))?.[0];
         this.i += arm?.length ?? 1;
         if (arm === undefined || !end.stops?.includes(";;")) continue;
-        stop = ";;";
+        stop = arm;
         break;
       }
       const word = this.peekWord();
@@ -190,7 +200,7 @@ class Reader {
         break;
       }
       const from = this.i;
-      const dirs = [...this.dirs];
+      const dirs = this.dirs;
       last = this.andOr(cwds);
       if (s[this.i] === "&" && s[this.i + 1] !== "&") {
         this.i++;
@@ -221,8 +231,13 @@ class Reader {
       if (from.length === 0) continue; // `exit && x`: x never runs
       left =
         op === "&&"
-          ? { ok: right.ok, fail: union(left.fail, right.fail), next: left.cd ? right.next : union(left.next, right.next), cd: left.cd && right.cd }
-          : { ok: union(left.ok, right.ok), fail: right.fail, next: union(left.next, right.next) };
+          ? {
+              ok: right.ok,
+              fail: union(left.fail, right.fail),
+              next: left.assumed ? right.next : union(left.next, right.next),
+              assumed: left.assumed && right.assumed,
+            }
+          : { ok: union(left.ok, right.ok), fail: right.fail, next: union(left.ok, right.next) };
     }
   }
 
@@ -235,14 +250,14 @@ class Reader {
       this.blanks();
       inverted = !inverted;
     }
-    const dirs = [...this.dirs];
+    const dirs = this.dirs;
     let flow = this.command(cwds);
     this.blanks();
     while (this.s[this.i] === "|" && this.s[this.i + 1] !== "|") {
       this.step();
       this.i += this.s[this.i + 1] === "&" ? 2 : 1;
       this.lines();
-      this.dirs = [...dirs];
+      this.dirs = dirs;
       this.command(cwds);
       this.blanks();
       this.dirs = dirs;
@@ -252,12 +267,29 @@ class Reader {
   }
 
   private command(cwds: Cwds): Flow {
-    const s = this.s;
+    if (++this.compounds > MAX_COMPOUNDS) throw new TooComplexError();
+    const shells = this.shells;
     this.blanks();
+    const compound = this.compound(cwds);
+    const simple = compound === undefined ? this.simple(cwds) : undefined;
+    this.compounds--;
+    if (compound === undefined) return simple!;
+    // What may follow a compound command: redirects, for every command in it.
+    this.blanks();
+    if (/^(?:\d*[<>]|&>)/.test(this.s.slice(this.i, this.i + 9))) {
+      this.simple(union(cwds, compound.next));
+      if (this.shells > shells) this.lineHasShell = true;
+    }
+    return compound;
+  }
+
+  /** Read a compound command, or nothing when a simple one starts here. */
+  private compound(cwds: Cwds): Flow | undefined {
+    const s = this.s;
     if (s[this.i] === "(") {
       this.i++;
       this.subshell(cwds, s[this.i] === "(");
-      return this.redirects(cwds, stay(cwds));
+      return stay(cwds);
     }
     const word = this.peekWord();
     switch (word) {
@@ -275,45 +307,71 @@ class Reader {
       case "{": {
         this.i++;
         const body = this.list(cwds, { stops: ["}"] });
-        return this.redirects(cwds, { ok: body.next, fail: union(body.fail, body.next), next: body.next });
+        return { ok: body.next, fail: union(body.fail, body.next), next: body.next };
       }
       case "if":
         this.i += word.length;
-        return this.redirects(cwds, this.ifBranches(cwds));
+        return this.ifBranches(cwds);
       case "while":
       case "until": {
         this.i += word.length;
         const test = this.list(cwds, { stops: ["do", "done"] });
         const [enter, leave] = word === "while" ? [test.ok, test.fail] : [test.fail, test.ok];
-        const body = test.stop === "do" ? this.list(enter.length > 0 ? enter : cwds, { stops: ["done"] }) : stay(cwds);
-        return this.redirects(cwds, stay(union(leave, body.next)));
+        if (test.stop !== "do") return stay(union(leave, cwds));
+        return stay(union(leave, this.loopBody(enter.length > 0 ? enter : cwds, "done")));
       }
       case "for":
-      case "select": {
-        this.simple(cwds); // its words may name paths
+      case "select":
+        this.i += word.length;
+        this.blanks();
+        if (s[this.i] === "(") {
+          this.i++;
+          this.subshell(cwds, true); // `for ((…))`
+        } else {
+          this.skipWord();
+          this.lines();
+          if (this.peekWord() === "in") this.simple(cwds, "for"); // the words may name paths
+        }
         this.separators();
-        if (this.peekWord() !== "do") return stay(cwds);
-        this.i += 2;
-        const body = this.list(cwds, { stops: ["done"] });
-        return this.redirects(cwds, stay(union(cwds, body.next)));
-      }
+        if (this.peekWord() === "do") {
+          this.i += 2;
+          return stay(union(cwds, this.loopBody(cwds, "done")));
+        }
+        if (this.peekWord() !== "{") return stay(cwds);
+        this.i++;
+        return stay(union(cwds, this.loopBody(cwds, "}")));
+      case "coproc":
+        this.i += word.length;
+        this.blanks();
+        if (/^\w+\s+[{(]/.test(s.slice(this.i, this.i + 80))) this.skipWord();
+        this.command(cwds);
+        return stay(cwds);
       case "case":
         return this.caseArms(cwds);
       case "function":
         this.i += word.length;
         this.blanks();
-        this.i += this.peekWord().length;
+        this.skipWord();
         this.blanks();
         if (/^\(\s*\)/.test(s.slice(this.i, this.i + 8))) this.i = s.indexOf(")", this.i) + 1;
         return this.functionBody(cwds);
       default:
-        return this.simple(cwds);
+        return undefined;
     }
+  }
+
+  /** Read a loop's body; returns where the loop may end. */
+  private loopBody(cwds: Cwds, stop: string): Cwds {
+    const outer = this.breaks;
+    this.breaks = [];
+    const body = this.list(cwds, { stops: [stop] });
+    const ends = union(body.next, this.breaks);
+    this.breaks = outer;
+    return ends;
   }
 
   private subshell(cwds: Cwds, arithmetic: boolean): void {
     const outer = { dirs: this.dirs, arithmetic: this.arithmetic };
-    this.dirs = [...outer.dirs];
     this.arithmetic = arithmetic;
     this.list(cwds, { close: true });
     this.dirs = outer.dirs;
@@ -322,21 +380,28 @@ class Reader {
 
   /** After `if` or `elif`, up to `fi`. */
   private ifBranches(cwds: Cwds): Flow {
+    if (++this.compounds > MAX_COMPOUNDS) throw new TooComplexError();
     const test = this.list(cwds, { stops: ["then", "fi"] });
-    if (test.stop !== "then") return stay(union(cwds, test.next));
+    if (test.stop !== "then") {
+      this.compounds--;
+      return stay(union(cwds, test.next));
+    }
     const yes = this.list(test.ok.length > 0 ? test.ok : cwds, { stops: ["elif", "else", "fi"] });
     const otherwise = test.fail.length > 0 ? test.fail : cwds;
     let no: Cwds = test.fail;
     if (yes.stop === "elif") no = this.ifBranches(otherwise).next;
     else if (yes.stop === "else") no = this.list(otherwise, { stops: ["fi"] }).next;
+    this.compounds--;
     return stay(union(test.ok.length > 0 ? yes.next : [], no));
   }
 
   /** `case word in pattern) … ;; esac` */
   private caseArms(cwds: Cwds): Flow {
     const s = this.s;
-    this.simple(cwds, true); // `case word in`
-    let after = cwds; // no arm may match
+    this.simple(cwds, "case");
+    let after: Cwds = [];
+    let matchesAll = false;
+    let from = cwds;
     while (this.i < s.length) {
       this.step();
       this.separators();
@@ -344,20 +409,22 @@ class Reader {
         this.i += 4;
         break;
       }
-      // The pattern, up to its `)`.
+      const start = this.i;
       while (this.i < s.length && s[this.i] !== ")") {
         this.step();
         if (/[\s(|;&<>]/.test(s[this.i]!)) this.i++;
         else this.wordPart(cwds);
       }
+      if (/^\(?\s*\*\s*$/.test(s.slice(start, Math.min(this.i, start + 64)))) matchesAll = true;
       this.word = "";
       this.open = false;
       this.i++;
-      const arm = this.list(cwds, { stops: [";;", "esac"] });
+      const arm = this.list(from, { stops: [";;", "esac"] });
       after = union(after, arm.next);
-      if (arm.stop === "esac") break;
+      if (arm.stop === undefined || arm.stop === "esac") break;
+      from = arm.stop === ";;" ? cwds : union(cwds, arm.next); // `;&` goes on into the next arm
     }
-    return this.redirects(cwds, stay(after));
+    return stay(matchesAll ? after : union(cwds, after));
   }
 
   /** A function may be called later, so a `cd` in it may or may not have run. */
@@ -366,17 +433,12 @@ class Reader {
     return stay(union(cwds, this.command(cwds).next));
   }
 
-  /** What may follow a compound command: redirects, whose targets are checked. */
-  private redirects(cwds: Cwds, flow: Flow): Flow {
-    this.blanks();
-    if (/^(?:\d*[<>]|&>)/.test(this.s.slice(this.i, this.i + 9))) this.simple(cwds);
-    return flow;
-  }
-
-  /** A simple command: its words up to an unquoted separator. */
-  private simple(cwds: Cwds, caseHeader = false): Flow {
+  /** A simple command: its words up to an unquoted separator. The header of a
+   * `for` or `case` and the items of an array are read the same way, but only as
+   * words that may name paths. */
+  private simple(cwds: Cwds, header?: "for" | "case" | "array"): Flow {
     const s = this.s;
-    const words: ShellWord[] = [];
+    const words: ShellWord[] = header === undefined || header === "case" ? [] : [{ text: header }];
     let redirect: ShellWord["redirect"];
     let heredoc: { stripTabs: boolean; from: number } | undefined;
     const endWord = (): void => {
@@ -400,21 +462,23 @@ class Reader {
       if (c === " " || c === "\t" || c === "\r") {
         endWord();
         this.i++;
-        if (caseHeader && words.at(-1)?.text === "in" && words.length > 2) break;
+        if (header === "case" && words.length > 2 && words.at(-1)!.text === "in") break;
       } else if (c === "&" && next === ">") {
         endWord();
         this.i++;
       } else if (c === "\n" || c === ";" || c === "|" || c === "&" || c === ")") {
         break;
       } else if (c === "(") {
-        const named = this.open;
+        const array = this.open && this.word.endsWith("=");
         endWord();
-        if (named && words.length === 1 && /^\(\s*\)/.test(s.slice(this.i, this.i + 8))) {
+        if (header === "case" && words.length > 2 && words.at(-1)!.text === "in") break;
+        if (!array && header === undefined && words.length === 1 && /^\(\s*\)/.test(s.slice(this.i, this.i + 8))) {
           this.i = s.indexOf(")", this.i) + 1;
           return this.functionBody(cwds);
         }
         this.i++;
-        this.subshell(cwds, s[this.i] === "("); // an array, or `for ((…))`
+        if (array) this.arrayItems(cwds);
+        else this.subshell(cwds, s[this.i] === "(");
       } else if ((c === "<" || c === ">") && next === "(") {
         this.i += 2;
         this.subshell(cwds, false);
@@ -444,7 +508,18 @@ class Reader {
     this.out.push({ words, cwds });
     this.budget.steps -= 8 * words.length * (cwds.length - 1);
     this.step();
-    return this.effect(words, cwds);
+    return header === undefined ? this.effect(words, cwds) : stay(cwds);
+  }
+
+  /** The items of `name=(…)`, past the closing `)`. */
+  private arrayItems(cwds: Cwds): void {
+    while (this.i < this.s.length && this.s[this.i] !== ")") {
+      const from = this.i;
+      this.lines();
+      if (this.s[this.i] !== ")") this.simple(cwds, "array");
+      if (this.i === from) this.i++;
+    }
+    this.i++;
   }
 
   /** Where a simple command leaves the shell. */
@@ -452,15 +527,27 @@ class Reader {
     const first = words[commandIndex(words)]?.text;
     if (first === "cd" || first === "pushd" || first === "popd") {
       const after = this.cwdsAfter(words, cwds);
-      return { ok: after, fail: cwds, next: after, cd: true };
+      return { ok: after, fail: cwds, next: after, assumed: true };
     }
     if (first === "exit") return stay([]);
+    if (first === "break" || first === "continue") {
+      this.breaks = union(this.breaks, cwds);
+      return stay([]);
+    }
+    if (first === "mkdir" || (first === "git" && words.some((w) => w.text === "clone"))) return { ...stay(cwds), assumed: true };
     return this.nestedShell(words, cwds);
   }
 
   /** The next word as written, without reading it. */
   private peekWord(): string {
     return /^[^\s;&|<>()]{0,9}/.exec(this.s.slice(this.i, this.i + 9))![0];
+  }
+
+  private skipWord(): void {
+    for (let word = this.peekWord(); word !== ""; word = this.peekWord()) {
+      this.step();
+      this.i += word.length;
+    }
   }
 
   private comment(): void {
@@ -661,8 +748,22 @@ class Reader {
     this.append(DYNAMIC);
   }
 
-  private nested(script: string, cwds: Cwds): Flow {
-    return new Reader(script, this.home, this.out, this.budget, this.depth).list(cwds);
+  /** Read `script` as shell code. Only `eval` code shares this shell's `pushd` stack. */
+  private nested(script: string, cwds: Cwds, sameShell = false): Flow {
+    const reader = new Reader(script, this.home, this.out, this.budget, this.depth);
+    if (!sameShell) return reader.list(cwds);
+    reader.dirs = this.dirs;
+    const flow = reader.list(cwds);
+    this.dirs = reader.dirs;
+    return flow;
+  }
+
+  /** Read `text` (masked) as shell code. Where this shell filled in `$PWD`, that is
+   * the folder it is in now, not one the code moves to. */
+  private nestedCode(text: string, cwds: Cwds, sameShell = false): Flow {
+    if (!text.includes(HERE)) return this.nested(unmask(text), cwds, sameShell);
+    const flows = cwds.map((cwd) => this.nested(unmask(inFolder(text, cwd)), [cwd], sameShell));
+    return { ok: union(...flows.map((f) => f.ok)), fail: union(...flows.map((f) => f.fail)), next: union(...flows.map((f) => f.next)) };
   }
 
   /** Read the shell code passed to `bash -c`, `eval` and the like. Returns the
@@ -674,13 +775,13 @@ class Reader {
     });
     if (at < 0) return stay(cwds);
     this.lineHasShell = true;
+    this.shells++;
     if (commandName(words[at]!.text) === "eval") {
       const args = words.slice(at + 1).filter((w) => w.redirect === undefined);
-      return args.length > 0 ? this.nested(args.map((w) => unmask(w.text)).join(" "), cwds) : stay(cwds);
+      return args.length > 0 ? this.nestedCode(args.map((w) => w.text).join(" "), cwds, true) : stay(cwds);
     }
     for (const { text, redirect } of words) {
-      const code = unmask(text);
-      if ((redirect === undefined || redirect === "<<<") && /[\s<>{;&|$`(]/.test(code)) this.nested(code, cwds);
+      if ((redirect === undefined || redirect === "<<<") && /[\s<>{;&|$`(]/.test(unmask(text))) this.nestedCode(text, cwds);
     }
     return stay(cwds);
   }
@@ -719,7 +820,12 @@ class Reader {
   }
 
   private readHeredoc(body: string, quoted: boolean, isCode: boolean, cwds: Cwds): void {
-    if (isCode) this.nested(quoted ? body : body.replace(/\\\n/g, "").replace(/\\([$`\\])/g, "$1"), cwds);
+    if (isCode && quoted) this.nested(body, cwds);
+    else if (isCode) {
+      // The outer shell fills in `$PWD` and removes one level of escapes.
+      const filled = body.replace(/\\\n/g, "").replace(/\\([$`\\])|\$(?:PWD\b|\{PWD\})/g, (_all, escaped?: string) => escaped ?? HERE);
+      this.nestedCode(filled, cwds);
+    }
     else if (!quoted) new Reader(body, this.home, this.out, this.budget, this.depth + 1).quotedUntil(undefined, cwds);
   }
 
@@ -727,13 +833,17 @@ class Reader {
   private cwdsAfter(words: ShellWord[], cwds: Cwds): Cwds {
     const at = commandIndex(words);
     const name = words[at]!.text;
-    if (name === "popd") return this.dirs.pop() ?? cwds;
+    if (name === "popd") {
+      const left = this.dirs;
+      this.dirs = left?.below;
+      return left?.cwds ?? cwds;
+    }
     const args = words.slice(at + 1).filter((w) => w.redirect === undefined);
     const target = args.find((w) => !/^-[LPe@-]+$/.test(w.text))?.text;
     if (name === "pushd") {
-      const previous = target === undefined ? this.dirs.pop() : undefined; // `pushd` alone swaps
-      this.dirs.push(cwds);
-      if (target === undefined) return previous ?? cwds;
+      const swapped = target === undefined ? this.dirs : undefined; // `pushd` alone swaps
+      this.dirs = { cwds, below: swapped === undefined ? this.dirs : swapped.below };
+      if (target === undefined) return swapped?.cwds ?? cwds;
     }
     if (target === undefined) return [mask(this.home)];
     if (target === "") return cwds;
