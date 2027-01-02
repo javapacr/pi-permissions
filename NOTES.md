@@ -171,8 +171,9 @@ Date: 2026-08-28 (system clock; the research/backlog docs carry a misdated
 
 ## Known limitations (documented, phase-2+)
 
-- No bash wrapper stripping / compound piecewise approval (parking lot) —
-  full command text matched.
+- Allow rules: no bash wrapper stripping / compound piecewise approval
+  (parking lot) — full command text matched. Ask and deny rules match inside
+  chains and wrappers since #38 (README, "Match limits").
 - No symlink dual-matching for path rules.
 - Adapter prefix mode `"short"` approximated by the server-mode wire name
   (unused on this machine); `"none"` relies on unique-raw registration.
