@@ -8,9 +8,11 @@
  *   `Bash(ls *)` does NOT match `lsof`.
  * - `Bash(ls*)` (star glued to the word) matches `lsof` too — pure prefix.
  * - No `*` = exact full-string match.
- * - Wrapper stripping + piecewise compound approval are phase 2 (parking lot);
- *   FS1 matches the full command text.
+ * - Allow rules match the full command text; wrapper stripping and piecewise
+ *   compound approval for them are phase 2 (parking lot).
  */
+
+import { wordForms } from "./bash-words.ts";
 
 /** Translate a Claude bash glob into an anchored RegExp. */
 export function bashGlobToRegex(glob: string): RegExp {
@@ -38,7 +40,8 @@ function escapeGlob(glob: string): string {
  *
  * `normalize` (deny/ask rules only — #10): also try every normalised form from
  * {@link bashMatchCandidates}, so a rule matches through newlines, whitespace
- * runs, a leading `sudo` and leading `VAR=val` assignments. It only ever adds
+ * runs, a leading `sudo` and leading `VAR=val` assignments, then every form from
+ * {@link wordForms}, so it matches inside chains and wrappers. It only ever adds
  * forms to the raw command, so it can make a rule match more, never less; allow
  * rules must NOT pass it (that would widen an allow — fail-open). A command too
  * convoluted to normalise within the bound matches (fail-closed).
@@ -62,7 +65,10 @@ export function matchBashRule(
 	const collapsedPattern = pattern.replace(/\s+/g, " ");
 	const regexes = [regex];
 	if (collapsedPattern !== pattern) regexes.push(new RegExp(bashGlobToRegex(collapsedPattern).source, flags));
-	return normalised.forms.some((form) => regexes.some((r) => r.test(form)));
+	const matches = (form: string): boolean => regexes.some((r) => r.test(form));
+	if (normalised.forms.some(matches)) return true;
+	const words = wordFormsCached(command);
+	return words === undefined || words.some(matches);
 }
 
 /**
@@ -97,6 +103,13 @@ function normaliseCached(command: string): Normalised {
 	return result;
 }
 
+let wordMemo: { command: string; forms: string[] | undefined } | undefined;
+
+function wordFormsCached(command: string): string[] | undefined {
+	if (wordMemo?.command !== command) wordMemo = { command, forms: wordForms(command) };
+	return wordMemo.forms;
+}
+
 /**
  * Normalised forms of `command` that deny/ask rules also match against (#10):
  *
@@ -108,15 +121,14 @@ function normaliseCached(command: string): Normalised {
  *    option flags are peeled repeatedly; every reachable command start is a
  *    form. An ambiguous sudo flag (`-h`) yields both readings.
  *
- * Not handled (documented limits): `&&`/`;`/`|` chaining, absolute paths such
- * as `/bin/rm`, other wrappers (`env`, `xargs`, `bash -c`), and flag
- * reordering (`rm -fr`, `rm -r -f`).
+ * Chaining, wrappers, absolute paths and `rm` flag order are left to
+ * {@link wordForms}.
  */
 export function bashMatchCandidates(command: string): string[] {
 	return normalise(command).forms;
 }
 
-function normalise(command: string): Normalised {
+export function normalise(command: string): Normalised {
 	const forms = new Set<string>();
 	const collapse = (s: string): string => s.replace(/\s+/g, " ").trim();
 	const units = new Set<string>();

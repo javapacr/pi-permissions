@@ -185,7 +185,7 @@ test("#10: rules written against the prefix itself still match", () => {
 	assert.equal(evaluate(rules(["Bash(FOO=1 make *)", "ask"]), bash("FOO=1  make build")).action, "ask");
 });
 
-test("#10: documented limits stay unmatched", () => {
+test("#10: former limits (chains, wrappers, paths, quoting, flag order) now match", () => {
 	const r = rules(["Bash(rm -rf *)", "deny"]);
 	for (const command of [
 		"cd x && rm -rf build",
@@ -204,6 +204,21 @@ test("#10: documented limits stay unmatched", () => {
 		"\\rm -rf build", // quoted or escaped command words
 		"'rm' -rf build",
 	]) {
+		assert.equal(evaluate(r, bash(command)).action, "deny", JSON.stringify(command));
+	}
+});
+
+test("#10: documented limits stay unmatched", () => {
+	const r = rules(["Bash(rm -rf *)", "deny"]);
+	for (const command of [
+		"x=rm; $x -rf build", // command from a variable
+		"$CLEAN build",
+		"/bin/r? -rf build", // command name written as a glob
+		"sh clean.sh", // script file
+		"echo build | xargs rm", // xargs input
+		"echo 'rm -rf build' | sh", // code piped into a shell
+		"ssh host 'rm -rf build'", // a wrapper not on the list
+	]) {
 		assert.equal(evaluate(r, bash(command)).action, "none", JSON.stringify(command));
 	}
 });
@@ -218,7 +233,7 @@ test("#10: normalising stays fast on adversarial input (no ReDoS, no branch blow
 	assert.equal(matchBashRule("rm -rf *", `${"A=1 ".repeat(32000)}rm -rf x`, { normalize: true }), true);
 	assert.equal(matchBashRule("rm -rf *", `FOO="${"\\\"".repeat(5000)}`, { normalize: true }), false);
 	assert.equal(matchBashRule("rm -rf *", `sudo ${"-h a ".repeat(150000)}ls`, { normalize: true }), true); // overflow, not a stack overflow
-	assert.equal(matchBashRule("rm -rf *", `FOO=$(${"(".repeat(50000)} ls`, { normalize: true }), false); // unclosed substitution: fallback finds `ls`
+	assert.equal(matchBashRule("rm -rf *", `FOO=$(${"(".repeat(50000)} ls`, { normalize: true }), true); // nested too deeply to read
 	assert.equal(matchBashRule("rm -rf *", `FOO=$(date) ${"a ".repeat(100000)}`, { normalize: true }), true); // fallback past the bound overflows
 	assert.ok(Date.now() - start < 1000, `took ${Date.now() - start}ms`);
 });

@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { matchBashRule } from "../rules/bash.ts";
+import { withHarness, type Harness } from "./harness.ts";
+
+const bash = (command: string) => ({ command });
+const BYPASS = { "permission-mode": "bypassPermissions" };
+const NO_SEEDS = { useDefaults: { rules: false } };
+
+const RM_COMMANDS = [
+	"cd x && rm -rf y",
+	"a; rm -rf y",
+	"a | rm -rf y",
+	"bash -c 'rm -rf y'",
+	"env A=1 rm -rf y",
+	"/bin/rm -rf y",
+	"rm -fr y",
+	"rm -r -f y",
+	"rm --recursive --force y",
+	"time -p rm -rf y",
+	"command -p rm -rf y",
+	"sudo /bin/rm -rf y",
+	"sudo rm -fr y",
+	"sudo env rm -rf y",
+];
+
+const MORE_RM_COMMANDS = [
+	"rm y -rf",
+	"rm -Rfv y",
+	"rm -Rf y",
+	"rm --rec --forc y",
+	"RM -rf y",
+	"\\rm -rf y",
+	"'rm' -rf y",
+	"\\sudo rm -rf y",
+	"( rm -rf y )",
+	"{ rm -rf y; }",
+	"! rm -rf y",
+	"echo $(rm -rf y)",
+	"xargs rm -rf y",
+	"nohup rm -rf y",
+	"time rm -rf y",
+	"/usr/bin/time -o f rm -rf y",
+	"find . -name x -exec rm -rf {} \\;",
+	"find . -execdir env rm -fr {} +",
+	"find . -okdir rm -rf {} +",
+	"bash <<EOF\ncd x && rm -rf y\nEOF",
+	"/bin/rm -rf 'a\nb'",
+];
+
+const ORDINARY = [
+	'git commit -m "stop using rm -rf in scripts"',
+	'git commit -m "fix\ntime to rm -rf less"',
+	'git commit -m "docs: say when gh pr merge runs"',
+	'echo "rm -rf x"',
+	'echo "gh pr merge 1"',
+	'grep -rn "rm -rf" docs',
+	"echo env rm -rf y",
+	"ls rm -rf",
+	"man env rm -rf",
+	"find . -name rm -rf",
+	"rm -r y",
+	"rm -f y",
+	"rm -- -rf",
+	"cd x && rm -r y",
+	"gh pr view 1",
+];
+
+async function assertPrompts(h: Harness, commands: string[]): Promise<void> {
+	for (const command of commands) {
+		const before = h.dialogs.length;
+		h.choices.push("Allow now");
+		assert.equal(await h.toolCall("bash", bash(command)), undefined, command);
+		assert.equal(h.dialogs.length, before + 1, command);
+	}
+}
+
+test("W1-101 an ask rule prompts for rm -rf inside chains, wrappers, paths and split flags", async () => {
+	const userConfig = { ...NO_SEEDS, permissions: { ask: ["Bash(rm -rf *)"] } };
+	await withHarness({ flags: BYPASS, userConfig }, async (h) => {
+		await h.sessionStart();
+		await assertPrompts(h, [...RM_COMMANDS, ...MORE_RM_COMMANDS]);
+		const prompted = h.dialogs.length;
+		for (const command of ORDINARY) assert.equal(await h.toolCall("bash", bash(command)), undefined, command);
+		assert.equal(h.dialogs.length, prompted, "ordinary commands stay unprompted");
+	});
+});
+
+test("W1-101 a gh pr merge ask rule does not prompt for ordinary mentions of it", () => {
+	for (const command of ORDINARY) {
+		assert.equal(matchBashRule("gh pr merge *", command, { normalize: true }), false, command);
+	}
+	for (const command of ["cd x && gh pr merge 1", "env /usr/bin/gh pr merge 1", "bash -c 'gh pr merge 1'"]) {
+		assert.equal(matchBashRule("gh pr merge *", command, { normalize: true }), true, command);
+	}
+});
+
+test("W1-102 a deny rule blocks the same commands and the reason names the rule", async () => {
+	const deny = ["Bash(rm -rf *)", "Bash(./deploy.sh *)", "Bash(Rscript *)", "Bash(rm -rf ~/x)"];
+	const cases: Array<[string, string]> = [
+		...[...RM_COMMANDS, ...MORE_RM_COMMANDS].map((command): [string, string] => [command, "Bash(rm -rf *)"]),
+		["cd x && ./deploy.sh prod", "Bash(./deploy.sh *)"],
+		["cd x && Rscript run.R", "Bash(Rscript *)"],
+	];
+	await withHarness({ flags: BYPASS, userConfig: { ...NO_SEEDS, permissions: { deny } } }, async (h) => {
+		await h.sessionStart();
+		for (const [command, rule] of cases) {
+			const verdict = await h.toolCall("bash", bash(command));
+			assert.equal(verdict?.block, true, command);
+			assert.ok(verdict.reason.includes(rule), `${command}: ${verdict.reason}`);
+		}
+		assert.equal(h.dialogs.length, 0);
+	});
+	for (const command of ["cd x && rm -rf ~/x", "cd x && rm -fr ~/x", 'cd x && rm -rf "$HOME"/x']) {
+		assert.equal(matchBashRule("rm -rf ~/x", command, { normalize: true }), true, command);
+	}
+});
+
+test("W1-103 a command too complex to read matches every ask and deny rule", async () => {
+	const tooComplex = [
+		`echo ${"$(".repeat(40)}ls${")".repeat(40)}`,
+		`env ${"a ".repeat(65)}`,
+		`command ls ${"a ".repeat(65)}`,
+		`find . ${"-exec a ".repeat(65)}`,
+	];
+	for (const command of tooComplex) {
+		assert.equal(matchBashRule("gh pr merge *", command, { normalize: true }), true, command);
+		assert.equal(matchBashRule("gh pr merge *", command), false, command);
+	}
+	assert.equal(matchBashRule("gh pr merge *", `env ${"a ".repeat(64)}`, { normalize: true }), false, "within the bound");
+	assert.equal(matchBashRule("gh pr merge *", `ls ${"a ".repeat(500)}`, { normalize: true }), false, "no wrapper");
+
+	for (const [action, isBlocked] of [["ask", false], ["deny", true]] as const) {
+		// The safety floor blocks what it cannot read before any rule is asked.
+		const userConfig = { useDefaults: false, permissions: { [action]: ["Bash(gh pr merge *)"] } };
+		await withHarness({ flags: BYPASS, userConfig }, async (h) => {
+			await h.sessionStart();
+			h.choices.push("Allow now");
+			const verdict = await h.toolCall("bash", bash(tooComplex[0]!));
+			assert.equal(verdict?.block === true, isBlocked, action);
+			assert.equal(h.dialogs.length, isBlocked ? 0 : 1, action);
+			if (isBlocked) assert.ok(verdict!.reason.includes("Bash(gh pr merge *)"), verdict!.reason);
+		});
+	}
+});
+
+const CAUGHT_BEFORE: Array<[string, string[]]> = [
+	["rm -rf *", [
+		"rm -rf build",
+		"rm -rf build\ntrue",
+		"true\nrm -rf build",
+		"true\r\nrm -rf build",
+		"rm \\\n  -rf build",
+		"rm -r\\\nf build",
+		"r\\\nm -rf build",
+		"su\\\ndo rm -rf build",
+		"true\rrm -rf build",
+		"rm  -rf build",
+		"rm\t-rf build",
+		"  rm   -rf   build  ",
+		"sudo rm -rf build",
+		"sudo -E rm -rf build",
+		"sudo -u root rm -rf build",
+		"sudo -uroot rm -rf build",
+		"sudo --user=root rm -rf build",
+		"sudo --user root -E rm -rf build",
+		"sudo -- rm -rf build",
+		"sudo -h rm -rf build",
+		"sudo -h host rm -rf build",
+		"sudo -p: rm -rf build",
+		"sudo -u#0 rm -rf build",
+		"sudo -D/tmp rm -rf build",
+		'sudo -p "Password: " rm -rf build',
+		"sudo -Eu root rm -rf build",
+		"SUDO rm -rf build",
+		'sudo -p "a\nb" rm -rf build',
+		"FOO=1 rm -rf build",
+		"FOO=1 BAR='a b' rm -rf build",
+		'FOO="x y"  rm -rf build',
+		"FOO=1 sudo -u root BAR=2 rm -rf build",
+		"FOO=a\\ b rm -rf build",
+		"FOO=$(echo a b) rm -rf build",
+		"FOO=`echo a b` rm -rf build",
+		"FOO+=1 rm -rf build",
+		'FOO="a\nb" rm -rf build',
+		'FOO=$(echo ")") rm -rf build',
+		'FOO="$(echo "a b")" rm -rf build',
+		'FOO="`echo "a b"`" rm -rf build',
+		"FOO=${X:-a b} rm -rf build",
+		"FOO=$'a\\' b' rm -rf build",
+		"FOO=(a b) rm -rf build",
+		"FOO=$(date) sudo -u root rm -rf build",
+		"FOO=$[1 + 2] rm -rf build",
+		"FOO=<(echo a b) rm -rf build",
+		"FOO=a>(cat -n) rm -rf build",
+		"sudo -p $'\\'' rm -rf build",
+		'sudo -p ${P:-"}"} rm -rf build',
+		'sudo -u "$(echo "root" | tr -d " ")" rm -rf build',
+		"sudo --us root rm -rf build",
+		"sudo --ch /tmp rm -rf build",
+		"sudo FOO=1 rm -rf build",
+		"cat <<EOF\nrm -rf build\nEOF",
+		'git commit -m "note\nrm -rf build"',
+		"rm -rf build && echo done",
+		"rm -rf build; ls",
+		"rm -rf build | cat",
+		"rm -rf $DIR",
+		'rm -rf "a b"',
+	]],
+	["gh pr merge", ["gh pr merge", "gh  pr merge", "GH_TOKEN=x gh pr merge", "sudo gh pr merge", "echo hi\ngh pr merge"]],
+	["gh pr merge *", ["gh pr merge 1", "sudo gh pr merge 1"]],
+	["gh release *", ["GH_TOKEN=x gh  release create v1"]],
+	["git push *", ["git push\norigin main", "git push\ntrue", "true\ngit push origin main", "git push origin main\ntrue"]],
+	["ls  *", ["ls \nfoo"]],
+	["npm publish", ["npm  publish", "NPM_TOKEN=x npm publish"]],
+	["sudo *", ["sudo  -u root  ls"]],
+	["FOO=1 make *", ["FOO=1  make build"]],
+	["*&& rm *", ["cd x && rm y"]],
+	["echo 'a*", ["echo 'a b'"]],
+	['git commit -m "*', ['git commit -m "x y"']],
+];
+
+test("W1-104 every command a rule caught before is still caught", () => {
+	for (const [pattern, commands] of CAUGHT_BEFORE) {
+		for (const command of commands) {
+			assert.equal(matchBashRule(pattern, command, { normalize: true }), true, `${pattern} ${JSON.stringify(command)}`);
+		}
+	}
+});
+
+test("W1-105 allow rules match no more than before", async () => {
+	const commands = ["/bin/ls x", "env ls x", "bash -c 'ls x'", "cd y && ls x", "LS x", "\\ls x"];
+	for (const command of commands) assert.equal(matchBashRule("ls *", command), false, command);
+	const userConfig = { ...NO_SEEDS, permissions: { allow: ["Bash(ls *)"] } };
+	await withHarness({ flags: { "permission-mode": "default" }, userConfig }, async (h) => {
+		await h.sessionStart();
+		assert.equal(await h.toolCall("bash", bash("ls x")), undefined);
+		assert.equal(h.dialogs.length, 0, "the plain command stays allowed");
+		await assertPrompts(h, commands);
+	});
+});
