@@ -185,10 +185,11 @@ export function parseFrontmatter(content: string): Record<string, string> {
   const fields: Record<string, string> = {};
   const lines = block.split("\n");
   for (const [index, line] of lines.entries()) {
-    const match = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
-    if (match) {
+    const match = line.match(/^([A-Za-z][\w-]*):(.*)$/s);
+    // A lone carriage return or a Unicode line end in the value: not a field.
+    if (match && !/[\r\u2028\u2029]/.test(match[2]!.trimStart())) {
       const raw = match[2]!.trim();
-      const value = match[1] === "permissionMode" || match[1] === "async" ? raw.replace(/\s+#.*$/, "") : raw;
+      const value = match[1] === "permissionMode" || match[1] === "async" ? raw.replace(/\s#.*$/, "").trimEnd() : raw;
       // YAML-quoted scalars ("x" / 'x') — strip one matching layer.
       const quoted = value.match(/^(["'])([\s\S]*)\1$/);
       fields[match[1]!] = quoted ? quoted[2]!.trim() : value;
@@ -294,7 +295,7 @@ export function agentOverrideDirs(input: AgentOverrideInput): string[] {
   push(join(home, ".agents"));
   const agentDir = getPiAgentDirSafe(input.agentDir);
   push(join(agentDir, "agents"));
-  push(input.builtinAgentsDir && builtinsDecide(root, agentDir)
+  push(input.builtinAgentsDir && builtinsDecide(input.isUserOnly ? undefined : root, agentDir)
     ? input.builtinAgentsDir
     : join(agentDir, "npm", "node_modules", "pi-subagents", "agents"));
 
@@ -312,6 +313,11 @@ export function getPiAgentDirSafe(explicit: string | undefined): string {
 
 export const PRUNED_DIRS = [".git", "node_modules", ".pi", "sync-backups"];
 
+/** What makes a folder a project or repository of its own, whose agent files are not read from a folder above it. */
+export const NESTED_MARKERS = [".git", ".pi", ".agents"];
+
+export const isNestedProject = (dir: string): boolean => NESTED_MARKERS.some((marker) => existsSync(join(dir, marker)));
+
 /**
  * Markdown files under an agent dir, nested ones included, as pi-subagents
  * finds them: without nested projects or repositories. A legacy `.agents` dir
@@ -326,8 +332,7 @@ function definitionFiles(dir: string, files: AgentFiles, skipSkills = basename(d
       const full = join(dir, entry);
       if (!files.isDirectory(full)) return entry.endsWith(".md") && !entry.endsWith(".chain.md") ? [full] : [];
       if (PRUNED_DIRS.includes(entry) || (skipSkills && entry.toLowerCase() === "skills")) return [];
-      const nested = [".git", ".pi", ".agents"].some((marker) => existsSync(join(full, marker)));
-      return nested ? [] : definitionFiles(full, files, false, seen);
+      return isNestedProject(full) ? [] : definitionFiles(full, files, false, seen);
     });
   } catch {
     return []; // unreadable dir
@@ -437,13 +442,15 @@ export function lookUpMode(input: ResolveModeInput, definition = agentDefinition
 /**
  * The mode with the user's own settings alone. A project file that answers to
  * the name of one of the user's agents gets that agent's mode too: a child
- * cannot tell by which of its names it was started.
+ * cannot tell by which of its names it was started. Without a file, the name
+ * may be a short name or alias of the user's that a project agent not read here took.
  */
 function userMode(input: ResolveModeInput): PermissionMode {
   const startedAs = input.startedAs ?? (input.recorded && input.agentName ? [input.agentName] : []);
   const user = userOnly({ ...input, startedAs });
   const file = agentDefinition(input);
-  if (!file || file.filePath === agentDefinition(user)?.filePath) return lookUpMode(user);
+  if (!file) return lookUpMode({ ...user, fullNameOnly: false });
+  if (file.filePath === agentDefinition(user)?.filePath) return lookUpMode(user);
   const configured = configAgentModes(user.children);
   return strictestMode(...file.names.map((agentName) => {
     const definition = agentDefinition({ ...user, agentName, fullNameOnly: false });

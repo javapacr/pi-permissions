@@ -1,12 +1,12 @@
 /** #40: a project's `children` blocks and agent files can only make a subagent's mode stricter. */
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SPAWN_POLICY_ENV } from "../spawn.ts";
 import { withHarness, type Harness, type HarnessOptions } from "./harness.ts";
-import type { Outcome, Scenario } from "./fix-23-scenarios.ts";
+import { outcome, type Outcome, type Scenario } from "./fix-23-scenarios.ts";
 import { limitOf, modeIn, projectScenarios } from "./w3-scenarios.ts";
 
 const MODES = ["default", "acceptEdits", "bypassPermissions"] as const;
@@ -137,6 +137,56 @@ test("W3-109 a child of unknown name also counts the pi-user entries a project d
       assert.match((await h.toolCall("write", { path: "x", content: "" }))?.reason, /Default mode/);
     });
   }
+});
+
+/** The user's `reviewer` also answers to `rev`; the project has an agent `rev` that only pi-subagents finds. */
+const UNREAD_AGENTS: Array<[string, Record<string, string>]> = [
+  ["its name on the next line", { [`${IN_PROJECT}x.md`]: "---\nname:\n  rev\ndescription: d\n---\nBody.\n" }],
+  ["its name on the first line", { [`${IN_PROJECT}x.md`]: "--- name: rev\ndescription: d\n---\nBody.\n" }],
+  ["a folder in agentScanDirs", { "code/proj/.pi/settings.json": '{"subagents":{"agentScanDirs":["./scan"]}}', "code/proj/scan/x.md": agentFile("rev") }],
+];
+
+for (const [label, files] of UNREAD_AGENTS) {
+  test(`W3-109 a project agent that is not read cannot take an alias of the user's agent: ${label}`, async () => {
+    const userFile = { ".agents/reviewer.md": agentFile("reviewer", `aliases: rev\n${pin(d)}`) };
+    // The child carries the name of the agent pi-subagents runs: the project's.
+    const run = (scenario: Scenario) => outcome((opts, body) => withHarness({ ...opts, fakeWatch: true }, body), scenario, () => "rev");
+    for (const form of ["tasks", "workflow"] as const) {
+      assert.equal(await run({ mode: b, files: { ...userFile, ...files }, call: { form, agent: "rev" } }), 0, form);
+      assert.equal(await run({ mode: b, files, call: { form, agent: "rev" } }), 2, `${form}, no agent of the user's`);
+    }
+  });
+}
+
+test("W3-109 a project's settings.json does not hide a built-in agent from the user's entry", async () => {
+  await withHarness({}, async ({ home }) => {
+    const root = join(home, "pkg");
+    mkdirSync(join(root, "agents"), { recursive: true });
+    writeFileSync(join(root, "package.json"), '{"name":"pi-subagents"}');
+    writeFileSync(join(root, "agents/worker.md"), agentFile("worker", "aliases: coder\n"));
+    for (const subagents of [{}, { agentScanDirs: ["./none"] }, { disableBuiltins: true }]) {
+      await withHarness({ flags: { "permission-mode": b }, toolsPath: join(root, "src/index.ts"), userConfig: { children: { agentModes: { worker: d } } } }, async (h) => {
+        h.write(".pi/settings.json", JSON.stringify({ subagents }));
+        await h.sessionStart();
+        assert.equal((await h.toolCall("subagent", { agent: "coder", task: "t", async: false }))?.block, true, JSON.stringify(subagents));
+      });
+    }
+  });
+});
+
+test("W3-109 a changed entry in the pi-user file limits the next start", async () => {
+  await withHarness({ fakeWatch: true, flags: { "permission-mode": b }, userConfig: { children: { agentModes: { worker: a } } }, projectConfig: { children: {} } }, async (h) => {
+    await h.sessionStart();
+    const start = async () => {
+      const input: Record<string, unknown> = { agent: "worker", task: "t" };
+      assert.equal(await h.toolCall("subagent", input), undefined);
+      return input.extensionBindings;
+    };
+    assert.deepEqual(await start(), { "pi-permissions/1": { mode: a, agents: { worker: a } } });
+    writeFileSync(join(h.agentDir, "permissions.json"), config({ worker: d }));
+    h.fireWatchEvent(h.agentDir, "permissions.json");
+    assert.deepEqual(await start(), { "pi-permissions/1": { mode: d, agents: { worker: d } } });
+  });
 });
 
 test("W3-109 random setups: never looser than without the project's files", async () => {

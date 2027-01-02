@@ -62,6 +62,10 @@ function asUserFiles(files: Files): Files {
   }));
 }
 
+/** The project's settings in its local file instead. */
+const inLocalFile = (files: Files): Files =>
+  Object.fromEntries(Object.entries(files).map(([path, content]) => [isProjectPath(path) ? path.replace(/\/permissions\.json$/, "/permissions.local.json") : path, content]));
+
 /** Repeatable random scenarios where the user and the project both set modes; every third project lies outside the home directory. */
 export function* projectScenarios(seed: number, count: number): Generator<Scenario> {
   const users = scenarios(seed + 1, Infinity);
@@ -69,7 +73,7 @@ export function* projectScenarios(seed: number, count: number): Generator<Scenar
   for (const s of scenarios(seed, Infinity)) {
     if (yielded === count) return;
     const user = users.next().value as Scenario;
-    const files = { ...asUserFiles(user.files), ...s.files };
+    const files = { ...asUserFiles(user.files), ...(yielded % 4 === 3 ? inLocalFile(s.files) : s.files) };
     if (JSON.stringify(withoutProjectFiles(files)) === JSON.stringify(files)) continue;
     yield { ...s, files, ...(yielded++ % 3 === 2 ? { outside: true } : {}) };
   }

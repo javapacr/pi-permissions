@@ -2,16 +2,18 @@
  * Self-edits (#40): calls with which the agent could change its own permissions.
  * The evaluator asks for them before any ask or allow rule, in every mode.
  *
- * - Edit and Write: a pi permission file, or an agent file when the edit
- *   changes the mode some agent name resolves to. The edit is applied in memory
- *   and looked up the way a spawn looks agents up, before and after.
- * - Bash: a word that names a permission file or anything in an agent folder.
- *   What the command does with it is not known, so reading asks too.
+ * - Edit and Write: a pi permission file, a file that hides the agents beside
+ *   it, or an agent file when the edit changes the mode some agent name resolves
+ *   to. The edit is applied in memory and looked up the way a spawn looks agents
+ *   up, before and after.
+ * - Bash: a word that names a permission file or anything in an agent folder, or
+ *   two words that name the file and its folder. What the command does with it is
+ *   not known, so reading asks too.
  */
 
 import { existsSync, readdirSync, readFileSync, type Dirent } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { definitionNames, FILES_ON_DISK, lookUpMode, parseFrontmatter, PRUNED_DIRS, resolveChildMode, type AgentFiles, type ResolveModeInput } from "./child.ts";
+import { definitionNames, FILES_ON_DISK, isNestedProject, lookUpMode, NESTED_MARKERS, parseFrontmatter, PRUNED_DIRS, resolveChildMode, type AgentFiles, type ResolveModeInput } from "./child.ts";
 import { agentDirs, earlierPin, lookUpPin, pinNames } from "./earlier-pins.ts";
 import { defaultLoaderPaths } from "./loader.ts";
 import { SHIFT_TAB_ORDER } from "./modes.ts";
@@ -24,10 +26,15 @@ export type SelfEditEnv = ResolveModeInput & { home: string; agentDir: string };
 
 const PERMISSION_FILES = ["permissions.json", "permissions.local.json"];
 const AGENT_FOLDER = "agents";
-/** Commands that keep the name of what they put in a folder: `cp x/permissions.json .pi`. */
-const PLACES = new Set(["cp", "mv", "ln", "install", "rsync", "ditto"]);
+/** Commands that keep the name of what they put in a folder: `cp -r x/agents .pi`. */
+const PLACES = new Set(["cp", "mv", "ln", "install", "rsync", "ditto", "scp", "sftp", "gcp", "copy-item", "cpi", "copy", "move-item", "mi", "move"]);
+/** Commands that put what a web address names in the folder they run in. */
+const DOWNLOADS = new Set(["curl", "wget"]);
+const WEB_ADDRESS = /^https?:\/\//i;
 /** Each name costs a few lookups; no real agent file has this many. */
 const MAX_NAMES = 100;
+/** Per agent folder; each costs a few lookups on every call. */
+const MAX_FOLDERS = 5000;
 
 /** Why this call may change the agent's own permissions; undefined when it does not. */
 export function selfEditReason(target: CanonicalTarget, input: Record<string, unknown> | undefined, env: () => SelfEditEnv): string | undefined {
@@ -45,19 +52,34 @@ export function selfEditReason(target: CanonicalTarget, input: Record<string, un
 /** A path by segment, as written (masked, see shell-words.ts) and case-folded. */
 type Path = { raw: string[]; names: string[] };
 
-/** An unknown value ends its segment, since it may end in a `/`: `${DIR}permissions.json`. */
+/**
+ * An unknown value ends its segment, since it may end in a `/`: `${DIR}permissions.json`.
+ * In an unknown folder, a glob that spells no part of a name (`"$DIR"/*.json`)
+ * is unknown too, until `.pi` or `.agents` is written out.
+ */
 function readPath(masked: string): Path {
-  const raw = masked.replaceAll(DYNAMIC, `${DYNAMIC}/`).split("/").filter(Boolean);
+  let isInUnknown = false;
+  const raw = masked.replaceAll(DYNAMIC, `${DYNAMIC}/`).split("/").filter(Boolean).map((segment) => {
+    if (segment.includes(DYNAMIC)) isInUnknown = true;
+    else if (isInUnknown && hasGlob(segment) && !spellsName(segment)) return DYNAMIC;
+    else if (isInUnknown && [".pi", ".agents"].some((name) => segmentMatches(segment, name))) isInUnknown = false;
+    return segment;
+  });
   return { raw, names: raw.map((segment) => foldName(unmask(segment))) };
 }
 
+/** Is there a letter before the extension? */
+const spellsName = (glob: string): boolean => /[a-z]/i.test(glob.replace(/(?<=.)\.[^.]*$/, ""));
+
 const namesOf = (path: string): string[] => readPath(mask(path)).names;
 
-function segmentIs({ raw, names }: Path, i: number, name: string): boolean {
-  const segment = raw[i];
-  if (segment === undefined) return false;
-  return names[i] === name || (hasGlob(segment) && (globSegmentMatches(segment, name) || globSegmentMatches(foldName(segment), name)));
-}
+const isGlobFor = (segment: string, name: string): boolean =>
+  hasGlob(segment) && (globSegmentMatches(segment, name) || globSegmentMatches(foldName(segment), name));
+
+const segmentMatches = (segment: string, name: string): boolean => foldName(unmask(segment)) === name || isGlobFor(segment, name);
+
+/** segmentMatches for a segment whose folded name is known. */
+const segmentIs = ({ raw, names }: Path, i: number, name: string): boolean => raw[i] !== undefined && (names[i] === name || isGlobFor(raw[i], name));
 
 const isUnknown = (path: Path, i: number): boolean => path.raw[i]!.includes(DYNAMIC);
 
@@ -99,6 +121,7 @@ function guardedPaths(env: SelfEditEnv, realpath: Realpath): Guarded {
 function addLinked(guarded: Guarded, { dir, start, hasSkills }: { dir: string; start: string; hasSkills: boolean }, realpath: Realpath, seen: Set<string>): void {
   const real = realpath.of(dir);
   if (seen.has(real) || !FILES_ON_DISK.isDirectory(dir)) return;
+  if (seen.size === MAX_FOLDERS) throw new Error(`an agent folder holds more than ${MAX_FOLDERS} folders, the last one read is ${dir}`);
   seen.add(real);
   for (const entry of entriesOf(dir)) {
     if (entry.isFile() || PRUNED_DIRS.includes(entry.name) || (hasSkills && foldName(entry.name) === "skills")) continue;
@@ -108,7 +131,7 @@ function addLinked(guarded: Guarded, { dir, start, hasSkills }: { dir: string; s
       if (FILES_ON_DISK.isDirectory(path)) guarded.folders.push(place);
       else if (isMarkdown(path)) guarded.linkedFiles.push({ ...place, linkName: entry.name });
     }
-    addLinked(guarded, { dir: path, start, hasSkills: false }, realpath, seen);
+    if (!isNestedProject(path)) addLinked(guarded, { dir: path, start, hasSkills: false }, realpath, seen);
   }
 }
 
@@ -126,6 +149,11 @@ function isPermissionFile(path: Path, { permissionFiles }: Guarded): boolean {
   const last = path.raw.length - 1;
   return (PERMISSION_FILES.some((name) => segmentIs(path, last, name)) && path.raw.some((_, i) => i < last && (segmentIs(path, i, ".pi") || isUnknown(path, i))))
     || permissionFiles.some((names) => isPath(path, names));
+}
+
+/** Is `path` a `.pi` folder or the agent dir? */
+function isConfigFolder(path: Path, { permissionFiles }: Guarded): boolean {
+  return segmentIs(path, path.raw.length - 1, ".pi") || permissionFiles.some((names) => isPath(path, names.slice(0, -1)));
 }
 
 /** Folders with a `.pi/agents` or `.agents` that holds `path`, or is it. */
@@ -149,6 +177,10 @@ function isInFolder(path: Path, { names, hasSkills }: AgentPlace): boolean {
 const isAgentPath = (path: Path, { folders, linkedFiles }: Guarded): boolean =>
   projectsOf(path).length > 0 || folders.some((folder) => isInFolder(path, folder)) || linkedFiles.some(({ names }) => isPath(path, names));
 
+/** Does `path` lie in a folder that its `.git`, `.pi` or `.agents` turns from an agent folder into a project of its own? */
+const hidesAgents = ({ raw, names }: Path, guarded: Guarded): boolean =>
+  names.some((name, i) => NESTED_MARKERS.includes(name) && isAgentPath({ raw: raw.slice(0, i), names: names.slice(0, i) }, guarded));
+
 // ---------------------------------------------------------------- bash
 
 function bashReason(target: CanonicalTarget, env: SelfEditEnv): string | undefined {
@@ -157,47 +189,93 @@ function bashReason(target: CanonicalTarget, env: SelfEditEnv): string | undefin
   const guarded = guardedPaths(env, realpath);
   const seen = new Set<string>();
   for (const command of commands) {
-    for (const masked of namedPaths(command, realpath, seen)) {
+    for (const masked of namedPaths(command, guarded, realpath, seen)) {
       const path = readPath(masked);
       const kind = isPermissionFile(path, guarded) ? "permission file" : isAgentPath(path, guarded) ? "agent file or folder" : undefined;
-      if (kind) return `It names the ${kind} ${unmask(masked).replaceAll(DYNAMIC, "…")}; to look at it, use the read tool`;
+      if (kind) return `It may reach the ${kind} ${unmask(masked).replaceAll(DYNAMIC, "…")}; to look at it, use the read tool`;
     }
   }
   return undefined;
 }
 
-/** PowerShell quotes in other ways, so its text is also read as plain tokens. */
+/** PowerShell quotes in other ways and has other commands, so its text is also read as the plain tokens of one command. */
 function readPowerShell(command: string, { home, cwd }: SelfEditEnv): SimpleCommand[] {
   const text = command.replaceAll("\\", "/");
   const tokens = text.split(/[\s'"`(){},;|&<>]+/).filter(Boolean);
-  return [...readShell(text, home, cwd), { words: tokens.map((token) => ({ text: mask(token) })), cwds: [mask(cwd)] }];
+  return [...readShell(text, home, cwd), { words: tokens.map((token) => ({ text: mask(token.replace(/^~(?=\/|$)/, home)) })), cwds: [mask(cwd)] }];
 }
 
-/** Every path (masked) that the words of a command may name; those in `seen` were given before. */
-function* namedPaths({ words, cwds }: SimpleCommand, realpath: Realpath, seen: Set<string>): Generator<string> {
-  const program = programIndex(words);
-  const roles = wordRoles(words);
-  const isPrinting = program >= 0 && PRINTS.has(commandName(words[program]!.text));
-  const placed = words.some(({ text }) => PLACES.has(commandName(text)))
-    ? [...PERMISSION_FILES, AGENT_FOLDER].filter((name) => words.some(({ text }) => segmentIs(readPath(text), readPath(text).raw.length - 1, name)))
-    : [];
-  for (const [i, { text, redirect }] of words.entries()) {
-    const isCommandName = redirect === undefined && i <= program && !text.includes("/");
-    // A search pattern or message names no file. What `echo` or a here-string passes on may: `echo P | xargs rm`.
-    const mayNameFile = !/\s/.test(text) && (text.startsWith("/") || redirect === "<<<" || isPrinting);
-    if (isCommandName || (roles(i) === "text" && !mayNameFile) || /^https?:\/\//i.test(text)) continue;
-    for (const cwd of cwds) {
-      const key = `${cwd ?? ""}\0${placed.join()}\0${text}`;
+/** Every path (masked) that the words of a command may name, alone or with another word; those in `seen` were given before. */
+function* namedPaths(command: SimpleCommand, guarded: Guarded, realpath: Realpath, seen: Set<string>): Generator<string> {
+  const words = fileWords(command);
+  const sources = sourcesIn(command, words);
+  for (const [i, text] of [...words, ...(sources.isDownloading ? ["."] : [])].entries()) {
+    if (WEB_ADDRESS.test(text)) continue;
+    const isAfterAnyFile = sources.anyFile >= 0 && sources.anyFile < i;
+    for (const cwd of command.cwds) {
+      const key = [cwd, sources.isPlacing || sources.isDownloading, isAfterAnyFile, sources.names, text].join("\0");
       if (seen.has(key)) continue;
       seen.add(key);
-      for (const part of wordParts(inFolder(text, cwd), PART_SEPARATOR)) {
-        for (const path of pathsOf(part, cwd, realpath)) {
-          yield path;
-          for (const name of placed) yield `${path}/${name}`;
-        }
+      for (const path of partsOf(inFolder(text, cwd)).flatMap((part) => pathsOf(part, cwd, realpath))) {
+        yield path;
+        if (sources.names.length > 0 || isAfterAnyFile) yield* filesIn(path, sources, isAfterAnyFile, guarded);
       }
     }
   }
+}
+
+/** What a command may put in a folder that another word names: `cp x/permissions.json .pi`. */
+type Sources = {
+  isPlacing: boolean;
+  isDownloading: boolean;
+  /** Guarded names that end one of its words. */
+  names: string[];
+  /** Index of the first word that may stand for any file (`"$SRC"`, `x/*`) in a command that places files; else -1. */
+  anyFile: number;
+};
+
+function sourcesIn(command: SimpleCommand, words: string[]): Sources {
+  const uses = (programs: Set<string>) => command.words.some(({ text }) => programs.has(commandName(text)));
+  const isPlacing = uses(PLACES);
+  const fileNames = words.map(fileNamesOf);
+  const isAnyName = (fileName: string) => fileName.includes(DYNAMIC) || (!spellsName(fileName) && isGlobFor(fileName, PERMISSION_FILES[0]!));
+  const names = [...PERMISSION_FILES, ...(isPlacing ? [AGENT_FOLDER] : [])]
+    .filter((name) => fileNames.flat().some((fileName) => !isAnyName(fileName) && segmentMatches(fileName, name)));
+  return { isPlacing, isDownloading: uses(DOWNLOADS), names, anyFile: isPlacing ? fileNames.findIndex((each) => each.some(isAnyName)) : -1 };
+}
+
+/** The guarded files that a command with these sources may put in, or read from, the folder `path`. */
+function filesIn(path: string, { isPlacing, isDownloading, names }: Sources, isAfterAnyFile: boolean, guarded: Guarded): string[] {
+  const folder = readPath(path);
+  const isConfig = isConfigFolder(folder, guarded);
+  const mayHold = isConfig || isPlacing || (isDownloading && folder.raw.some((_, i) => isUnknown(folder, i)));
+  const found = [...(mayHold ? names : []), ...(isConfig && isAfterAnyFile ? [PERMISSION_FILES[0]] : [])];
+  return found.map((name) => `${path}/${name}`);
+}
+
+/** The words of a command that may name a file, or a web address. */
+function fileWords({ words }: SimpleCommand): string[] {
+  const program = programIndex(words);
+  const roles = wordRoles(words);
+  const isPrinting = program >= 0 && PRINTS.has(commandName(words[program]!.text));
+  return words.filter(({ text, redirect }, i) => {
+    const isCommandName = redirect === undefined && i <= program && !text.includes("/");
+    // A search pattern or message names no file. What `echo` or a here-string passes on may: `echo P | xargs rm`.
+    const mayNameFile = roles(i) !== "text" || (!/\s/.test(text) && (text.startsWith("/") || redirect === "<<<" || isPrinting));
+    return !isCommandName && mayNameFile;
+  }).map(({ text }) => text);
+}
+
+/** `word` and the parts of it that may be a path, also behind joined options: `-so.pi/x`. */
+function partsOf(word: string): string[] {
+  const attached = /^-[A-Za-z]/.test(word) ? word.match(/(?:[./~]|permissions).*/is)?.[0] : undefined;
+  return [...wordParts(word, PART_SEPARATOR), ...(attached ? [attached] : [])];
+}
+
+/** The last segment of each path in `word`; of a web address, without its query. */
+function fileNamesOf(word: string): string[] {
+  const path = WEB_ADDRESS.test(word) ? mask(unmask(word).replace(/[?#].*/s, "")) : word;
+  return partsOf(path).flatMap((part) => readPath(part).raw.slice(-1));
 }
 
 /** The paths `part` may reach from `cwd`, links followed. One that starts with an unknown value keeps it. */
@@ -227,7 +305,9 @@ function fileReason(target: CanonicalTarget, input: Record<string, unknown>, env
   const guarded = guardedPaths(env, wordRealpath());
   const paths = target.pathCandidates ?? [target.path!];
   for (const path of paths) {
-    if ([path, realpathLenient(path)].some((each) => isPermissionFile(readPath(mask(each)), guarded))) return `It changes the permission file ${path}`;
+    const spellings = [path, realpathLenient(path)].map((each) => readPath(mask(each)));
+    if (spellings.some((each) => isPermissionFile(each, guarded))) return `It changes the permission file ${path}`;
+    if (spellings.some((each) => hidesAgents(each, guarded))) return `It writes ${path}, which can hide the agent files beside it`;
   }
   // pi edits the first spelling that exists; where none does, it may by the time the edit runs.
   const existing = target.tool === "Edit" ? paths.filter((path) => existsSync(path)) : [];
@@ -252,8 +332,12 @@ function agentFileReason(path: string, target: CanonicalTarget, input: Record<st
   const after = target.tool === "Write" ? input.content : before === undefined ? undefined : applyEdits(before, editsOf(input));
   if (typeof after !== "string") return `It edits the agent file ${path} in a way that could not be checked, so it may change a permission mode`;
 
+  const fieldsBefore = parseFrontmatter(before ?? "");
+  const fieldsAfter = parseFrontmatter(after);
+  if (before !== undefined && JSON.stringify(fieldsBefore) === JSON.stringify(fieldsAfter)) return undefined; // no lookup reads more of the file
+
   const fileNames = [path, real, ...places.flatMap(({ linkName }) => linkName ?? [])];
-  const names = new Set([before ?? "", after].map(parseFrontmatter).flatMap((fields) =>
+  const names = new Set([fieldsBefore, fieldsAfter].flatMap((fields) =>
     [...fileNames.flatMap((file) => pinNames(file, fields)), definitionNames(fields)?.full].filter((name): name is string => Boolean(name))));
   if (names.size > MAX_NAMES) return `It edits the agent file ${path}, which has too many names to check for a changed permission mode`;
   return modeChange({ path: real, content: after }, names, new Set([...starts, env.cwd]), env);

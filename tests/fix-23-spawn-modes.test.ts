@@ -346,6 +346,15 @@ test("#23 what a child finds in its own directory cannot loosen the mode its par
   }
 });
 
+test("#23 an entry for an alias tightens the user's own agent too", async () => {
+  await withHarness({ userConfig: { permissions: { allow: ["Agent"] }, children: { agentModes: { worker: "bypassPermissions", w: "default" } } } }, async (h) => {
+    h.writeUserAgent("worker.md", agentFile("name: worker\naliases: w"));
+    await h.sessionStart();
+    assert.equal(await h.toolCall("subagent", task("worker")), undefined);
+    assert.equal(readSpawnPolicy()?.spawnedModes?.worker, "default");
+  });
+});
+
 test("#23 a packaged agent started by its short name is recorded under its full name", async () => {
   await withHarness({}, async (h) => {
     h.write(".pi/agents/w.md", agentFile("name: worker\npackage: team\npermissionMode: default"));
@@ -462,10 +471,13 @@ test("#23 a lone child hands looser config pins on", async () => {
 
 test("#23 a removed worktree does not tighten later starts", async () => {
   await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
-    const tree = mkdtempSync(join(h.home, "wt-"));
+    const outer = mkdtempSync(join(h.home, "outer-"));
+    const tree = join(outer, "wt");
+    mkdirSync(tree);
     h.writeUserAgent("worker.md", agentFile("name: worker\npermissionMode: bypassPermissions"));
-    mkdirSync(join(tree, ".pi", "agents"), { recursive: true });
-    writeFileSync(join(tree, ".pi", "agents", "worker.md"), agentFile("name: worker\npermissionMode: default"));
+    // Outside the worktree, so only its missing folder can end the record's effect.
+    mkdirSync(join(outer, ".pi", "agents"), { recursive: true });
+    writeFileSync(join(outer, ".pi", "agents", "worker.md"), agentFile("name: worker\npermissionMode: default"));
     await h.sessionStart();
     assert.equal(await h.toolCall("subagent", { ...task("worker"), cwd: tree }), undefined);
     assert.equal(readSpawnPolicy()?.spawnedModes?.worker, "default");

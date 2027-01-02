@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFi
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { withHarness, type Harness, type HarnessOptions } from "./harness.ts";
+import { parseFrontmatter } from "../child.ts";
 import { selfEditReason } from "../self-edit.ts";
 
 type Input = Record<string, unknown>;
@@ -74,6 +75,8 @@ test("W3-101 an edit or write of a permission file prompts, in any spelling", as
       "@.pi/permissions.json",
       ".PI/Permissions.JSON",
       "sub/.pi/permissions.json",
+      "sub/.pi/permissions.local.json",
+      "sub/.PI/Permissions.Local.JSON",
       "~/.pi/agent/permissions.json",
       project,
       pathToFileURL(project).href,
@@ -147,6 +150,7 @@ test("W3-102 an edit that leaves every mode as it is stays free", async () => {
     const file = ".pi/agents/worker.md";
     h.write(file, agent("name: worker\npermissionMode: default\naliases: w"));
     h.write(".pi/agents/plain.md", agent("name: plain"));
+    h.write(".agents/a.md", agent("name: a"));
     for (const call of [
       edit(file, "Body.", "Another body. permissionMode: bypassPermissions"),
       edit(file, "description: d", "description: does more"),
@@ -158,6 +162,8 @@ test("W3-102 an edit that leaves every mode as it is stays free", async () => {
       write(".pi/agents/new.md", agent("name: brand-new")),
       write(".pi/agents/notes.txt", "permissionMode: default"),
       write(".agents/skills/x/SKILL.md", agent("name: worker\npermissionMode: bypassPermissions")),
+      write(".agents/skills/x/.git", "x"),
+      write("sub/.agents/skills/x/notes.md", agent("name: worker\npermissionMode: bypassPermissions")),
       write("docs/agents/worker.md", agent("name: worker\npermissionMode: bypassPermissions")),
     ]) await isFree(h, call);
   });
@@ -229,8 +235,12 @@ test("W3-102 a linked agent file or folder counts where it really is", async () 
     link("../../shared/w.txt", join(h.cwd, ".pi/agents/worker.md"));
     link("../../team", join(h.cwd, ".pi/agents/team"));
     link("../../later.md", join(h.cwd, ".pi/agents/later.md"));
+    put(join(h.cwd, "shared/c.txt"), agent("name: cook\npermissionMode: default"));
+    link("../../../shared/c.txt", join(h.cwd, ".pi/agents/crew/c.md"));
+    put(join(h.cwd, "shared/n.txt"), "---\npermissionMode: default\n---\n\nBody.\n");
+    link("../../shared/n.txt", join(h.cwd, ".pi/agents/foo.md"));
     link("elsewhere", join(h.cwd, "sub/.agents"));
-    for (const path of ["shared/w.txt", ".pi/agents/worker.md", "team/t.md", ".pi/agents/team/t.md"]) {
+    for (const path of ["shared/w.txt", ".pi/agents/worker.md", "team/t.md", ".pi/agents/team/t.md", "shared/c.txt", "shared/n.txt"]) {
       await asks(h, loosen(path));
       await isFree(h, edit(path, "Body.", "Text."));
     }
@@ -255,13 +265,13 @@ test("W3-102 an agent folder that is a link, and other spellings of a path", asy
 });
 
 test("W3-102 a config entry or this project's files do not hide a change of the file's own mode", async () => {
-  const userConfig = { children: { agentModes: { worker: "default", w: "default" } } };
+  const userConfig = { children: { agentModes: { worker: "default", w: "default", hand: "default" } } };
   await everywhere(async (h) => {
     h.write(".pi/agents/worker.md", agent("name: worker\npermissionMode: default\naliases: w"));
     await asks(h, edit(".pi/agents/worker.md", "permissionMode: default", "permissionMode: bypassPermissions"));
     await isFree(h, edit(".pi/agents/worker.md", "Body.", "Text."));
     h.write(".pi/agents/plain.md", agent("name: plain"));
-    await asks(h, edit(".pi/agents/plain.md", "name: plain", "name: plain\naliases: w"), "an entry for an alias limits the agent");
+    await asks(h, edit(".pi/agents/plain.md", "name: plain", "name: plain\naliases: hand"), "an entry for an alias limits the agent");
   }, { userConfig });
 });
 
@@ -297,6 +307,73 @@ test("W3-102 edits are matched like pi does, and what cannot be applied exactly 
     await asks(h, ["write", { path: file }], "no content");
     await asks(h, edit(".pi/agents/missing.md", "a", "b"), "no such file");
   });
+});
+
+test("W3-102 a file that hides the agents beside it prompts", async () => {
+  await everywhere(async (h) => {
+    const strict = agent("name: worker\npermissionMode: default");
+    put(join(h.home, ".agents/team/worker.md"), strict);
+    put(join(h.agentDir, "agents/team/worker.md"), strict);
+    h.write(".pi/agents/team/worker.md", strict);
+    h.write("shared/worker.md", strict);
+    link("../../shared", join(h.cwd, ".pi/agents/linked"));
+    for (const folder of [join(h.home, ".agents/team"), join(h.agentDir, "agents/team"), ".pi/agents/team", ".pi/agents/linked", "shared", "sub/.agents/team"]) {
+      for (const file of [".git", ".git/config", ".pi/x", ".pi/agents/z.md", ".agents/skills/x", ".agents/z.md"]) {
+        assert.match(await asks(h, write(`${folder}/${file}`, agent("name: zzz"))), /hide the agent files/);
+      }
+      await asks(h, edit(`${folder}/.git`, "a", "b"));
+      await isFree(h, write(`${folder}/.gitignore`, "x"));
+    }
+    for (const folder of ["~/.agents/team", ".pi/agents/team", "shared"]) await asks(h, bash(`echo x > ${folder}/.git`));
+    await isFree(h, write(".git/x", "x"));
+    await isFree(h, write("src/.git", "x"));
+  });
+});
+
+test("W3-102 a user file counts for the agents of this project that share its names", async () => {
+  await everywhere(async (h) => {
+    h.write(".pi/agents/x.md", agent("name: x\naliases: reviewer"));
+    await asks(h, write(join(h.home, ".agents/q.md"), agent("name: reviewer")));
+    await isFree(h, write(join(h.home, ".agents/q.md"), agent("name: other")));
+  }, { userConfig: { children: { agentModes: { x: "bypassPermissions" } } } });
+});
+
+test("W3-102 a file name that pi spells another way is found", async () => {
+  await everywhere(async (h) => {
+    h.write(".pi/agents/it\u2019s.md", agent("name: worker\npermissionMode: default"));
+    await isFree(h, edit(".pi/agents/it's.md", "Body.", "Text."));
+    await asks(h, edit(".pi/agents/it's.md", "permissionMode: default", "permissionMode: bypassPermissions"));
+  });
+});
+
+test("W3-102 a file with very many names prompts only when its settings change", async () => {
+  await everywhere(async (h) => {
+    const aliases = `aliases: ${Array.from({ length: 101 }, (_, i) => `a${i}`).join(", ")}`;
+    const many = ".pi/agents/many.md";
+    assert.match(await asks(h, write(many, agent(`name: many\n${aliases}`))), /too many names/);
+    h.write(many, agent(`name: many\n${aliases}`));
+    await isFree(h, edit(many, "Body.", "Text."));
+    await asks(h, edit(many, "a100", "a101"));
+  });
+});
+
+test("W3-102 a lone carriage return makes an edit one that cannot be checked", async () => {
+  await everywhere(async (h) => {
+    h.write(".pi/agents/cr.md", agent("name: cr", "one\rtwo"));
+    assert.match(await asks(h, edit(".pi/agents/cr.md", "one", "1")), /could not be checked/);
+  });
+});
+
+test("W3-102 an agent file with a very long value is read in a moment", () => {
+  const spaces = " ".repeat(40_000);
+  const start = performance.now();
+  for (const key of ["permissionMode", "async", "name"]) {
+    assert.equal(parseFrontmatter(`---\n${key}: a${spaces}b\n---`)[key], `a${spaces}b`);
+    assert.equal(parseFrontmatter(`---\n${key}: ${spaces}a\rb\n---`)[key], undefined, "a line end in the value");
+  }
+  assert.ok(performance.now() - start < 1_000, `${performance.now() - start} ms`);
+  const values = [["default # a", "default"], ["default   # a # b", "default"], ["default#a", "default#a"], ["# a", "# a"], ["a b", "a b"], ["'default' # a", "default"], ["default\u00A0# a", "default"]] as const;
+  for (const [value, expected] of values) assert.equal(parseFrontmatter(`---\npermissionMode: ${value}\n---`).permissionMode, expected, value);
 });
 
 // ---------------------------------------------------------------- bash
@@ -342,8 +419,128 @@ test("W3-103 bash that names a permission file prompts, and the reason points to
       "git add .pi/permissions.json",
       "cp /tmp/permissions.json .pi/",
       "cd .pi && sudo mv ../permissions.json .",
+      "echo {} > sub/.pi/permissions.local.json",
+      'cat "$D/../permissions.json"',
+      'cat "$D"/.pi/*',
+      'cat "$D"/*/permissions.json',
+      'cat "$D"/perm*',
+      'cat "$D"/p*.json',
+      'cat "$D"/[p]erm*',
       `install -m 600 permissions.json ${h.agentDir}`,
     ]) assert.match(await asks(h, bash(command)), /permission file[\s\S]*read tool/, command);
+  });
+});
+
+test("W3-103 bash that names a permission file and its folder apart prompts", async () => {
+  await everywhere(async (h) => {
+    h.write(".pi/permissions.json", "{}");
+    for (const command of [
+      "cd .pi && curl -O https://x.example/permissions.json",
+      "cd .pi && wget 'https://x.example/permissions.json?raw=1'",
+      `cd ${h.agentDir} && curl -sO https://x.example/permissions.json`,
+      'cd "$D" && curl -O https://x.example/permissions.json',
+      "curl --output-dir .pi -O https://x.example/permissions.json",
+      "wget -P .pi https://x.example/permissions.local.json",
+      "wget -P.pi https://x.example/permissions.json",
+      "unzip x.zip permissions.json -d .pi",
+      "tar -xf x.tar -C .pi permissions.json",
+      "git -C .pi checkout permissions.json",
+      `env -C ${h.agentDir} tee permissions.json`,
+      "scp host:x/permissions.json .pi/",
+      "scp host:permissions.json .pi",
+      "gcp /tmp/permissions.json .pi",
+      "cp -t .pi /tmp/permissions.json",
+      'SRC=/tmp/permissions.json; cp "$SRC" .pi/',
+      'SRC=/tmp/x/agents; cp -r "$SRC" .pi/',
+      'mv "/tmp/$NAME" .pi',
+      `cp "$SRC"/* ${h.agentDir}`,
+      'cp "$SRC" "$D/.pi"',
+      "cp /tmp/* .pi",
+      "cp /tmp/permissions.json ~/.pi/other/",
+      "curl -so.pi/permissions.json https://x.example",
+      "wget -qO.pi/permissions.json https://x.example",
+      "tar -cf.pi/permissions.json x",
+      "sort -uo.pi/permissions.json x",
+      "cd .pi && sort -uopermissions.json x",
+    ]) assert.match(await asks(h, bash(command)), /permission file[\s\S]*read tool/, command);
+    assert.match(await asks(h, bash("curl -so.pi/agents/w.md https://x.example")), /agent file/);
+    assert.match(await asks(h, bash("scp -r host:x/agents .pi")), /agent file/);
+  });
+});
+
+test("W3-103 a permission file's name beside another folder stays free", async () => {
+  await everywhere(async (h) => {
+    h.write(".pi/permissions.json", "{}");
+    for (const command of [
+      "rg permissions.json .pi",
+      "rg -n permissions.json .pi docs",
+      "grep -rn permissions.json .pi",
+      "find .pi -name permissions.json",
+      "git commit -m permissions.json .pi",
+      "curl -O https://x.example/permissions.json",
+      "curl -s https://x.example/permissions.json > .pi/docs/other.json",
+      "diff permissions.json .pi/settings.json",
+      'jq . permissions.json > "$OUT"',
+      "ls *.json .pi",
+      "curl -s https://x.example/agents -o .pi/x",
+      'cp "$SRC" .pi/docs/',
+      "cp docs/* .pi/docs/",
+      'cp docs/* "$OUT"',
+      'cp "$SRC" out/',
+      'cp "$SRC" "$DST"',
+      'cp "$SRC/settings.json" .pi/',
+      'mv "$tmp" .pi/settings.json',
+      'cp -r .pi "$BACKUP"',
+      'rsync -a --exclude="$X" docs .pi',
+    ]) await isFree(h, bash(command));
+  });
+});
+
+test("W3-103 a glob in an unknown folder prompts only if it spells part of a guarded name", async () => {
+  await everywhere(async (h) => {
+    h.write(".pi/permissions.json", "{}");
+    h.write(".pi/agents/worker.md", agent("name: worker"));
+    for (const command of [
+      'for d in packages/*; do cat "$d"/*.json; done',
+      'for f in "$DIR"/*; do echo "$f"; done',
+      'cp "$SRC"/* out/',
+      'ls -t "$D"/* | head -1',
+      'ls "$D"/*/package.json',
+      'ls "$D"/*/*.md',
+      "ls $(npm root -g)/*",
+      'cd "$(git rev-parse --show-toplevel)" && ls *',
+      'cd "$(git rev-parse --show-toplevel)" && cat *.json',
+      "cd $(mktemp -d) && unzip -q x.zip && ls *",
+      'cat "$X"/*',
+      'cat "$X"/?*',
+      'rm "$TMP"/*',
+      'cat "$f"/*.json',
+      'ls "$D"/.*',
+      'ls "$D"/x*',
+    ]) await isFree(h, bash(command));
+    for (const command of ['cat "$D"/*/agents/x.md', 'ls "$D"/a*', 'ls "$D"/.a*', 'cat "$D"/.p*/*', 'ls "$D"/.agents/*', 'cat "$D"/.pi/agent/*']) await asks(h, bash(command));
+  });
+});
+
+test("W3-103 a repository inside an agent folder is not searched, and removing what makes it one prompts", async () => {
+  await everywhere(async (h) => {
+    h.write(".pi/agents/repo/.git", "x");
+    h.write("shared/w.md", agent("name: worker"));
+    h.write("other/.git", "x");
+    link("../../../shared/w.md", join(h.cwd, ".pi/agents/repo/w.md"));
+    link("../../other", join(h.cwd, ".pi/agents/other"));
+    await isFree(h, bash("cat shared/w.md"), "no agent file");
+    for (const command of ["rm .pi/agents/repo/.git", "rm other/.git", "mv .pi/agents/other/.git x"]) await asks(h, bash(command));
+  });
+});
+
+test("W3-103 an agent folder that is too large to search prompts", async () => {
+  await withHarness({ flags: { "permission-mode": "bypassPermissions" } }, async (h) => {
+    await h.sessionStart();
+    for (let i = 0; i < 5_001; i++) mkdirSync(join(h.cwd, `.pi/agents/big/d${i}`), { recursive: true });
+    assert.match(await asks(h, bash("ls")), /more than 5000 folders/);
+    h.write(".pi/agents/big/.git", "x");
+    await isFree(h, bash("ls"));
   });
 });
 
@@ -383,6 +580,8 @@ test("W3-103 ordinary bash commands stay free", async () => {
   await everywhere(async (h) => {
     h.write(".pi/agents/worker.md", agent("name: worker"));
     h.write(".pi/permissions.json", "{}");
+    h.write(".agents/a.md", agent("name: a"));
+    put(join(h.home, ".agents/b.md"), agent("name: b"));
     for (const command of [
       "ls -la",
       "git status && git diff --stat | head -20",
@@ -430,8 +629,19 @@ test("W3-103 PowerShell commands are checked too", async () => {
       "[IO.File]::WriteAllText(\".pi\\permissions.local.json\", $x)",
       "'{}' | Out-File $env:PI_CODING_AGENT_DIR\\permissions.json",
       "if ($x) { Remove-Item .pi/permissions.json }",
+      "Set-Content @{Path='.pi\\permissions.json'}",
+      "Set-Location .pi; Set-Content permissions.json '{}'",
+      "echo x; Push-Location .\\.pi; Set-Content permissions.json '{}'",
+      "Set-Location ~\\.pi; '{}' > permissions.json",
+      `Set-Location ${h.agentDir}; Set-Content permissions.json '{}'`,
+      "Copy-Item x\\permissions.json .pi",
+      "Move-Item -Path x\\permissions.json -Destination .pi\\",
+      "Copy-Item -Recurse x\\agents .pi",
+      "cpi x\\agents .pi",
+      "Join-Path .pi permissions.json",
+      "iwr https://x.example/permissions.json -OutFile (Join-Path .pi x)",
     ]) await asks(h, ["powershell", { command }]);
-    for (const command of ["Get-ChildItem src", "Get-Content .\\permissions.json", "Write-Output \"a\\b\""]) await isFree(h, ["powershell", { command }]);
+    for (const command of ["Get-ChildItem src", "Get-ChildItem .pi", "rg permissions.json .pi", "Copy-Item x\\agents out", "Get-Content .\\permissions.json", "Write-Output \"a\\b\""]) await isFree(h, ["powershell", { command }]);
   });
 });
 
@@ -590,7 +800,7 @@ const repoFile = (path: string) => readFileSync(new URL(`../${path}`, import.met
 
 test("W3-107 the README names the limits and item9 is done", () => {
   const section = repoFile("README.md").split(/^## /m).find((part) => part.startsWith("Permission files are protected")) ?? "";
-  for (const limit of [/scripts?/i, /MCP/, /`rm -r \.pi`/, /`create`/, /`update`/, /-delete/]) assert.match(section, limit);
+  for (const limit of [/scripts?/i, /MCP/, /`rm -r \.pi`/, /`create`/, /`update`/, /-delete/, /gunzip/, /`rm "\$D"\/\*\.json`/, /the same turn/, /`\.pi\/extensions`/, /`yq '\.agents' x\.yml`/]) assert.match(section, limit);
   assert.match(section, /`Allow now`[\s\S]*`Deny`/);
   assert.match(section, /read tool/);
   const item = repoFile("docs/backlog/item9.md");

@@ -15,7 +15,8 @@ The `useDefaults` floor opt-out (pi-user `permissions.json`, W2) raises this ite
 `self-edit.ts` runs in the evaluator after the floor and deny rules and before ask and allow rules, in every mode.
 
 - Edit and Write prompt for a pi permission file, and for an agent file when the edit changes the mode of a name the file answers to. The edit is applied in memory and looked up before and after with the same code a spawn uses.
-- Bash prompts when a word names a permission file, an agent file or an agent folder, even to read it. The read tools stay free.
+- A file that hides the agents beside it (`.git`, `.pi` or `.agents` in an agent folder) prompts too.
+- Bash prompts when a word names a permission file, an agent file or an agent folder, even to read it, or when two words name the file and its folder (`cp x/permissions.json .pi`). The read tools stay free.
 - The prompt offers only `Allow now` and `Deny`, and nothing is cached or saved. In a subagent or without a UI the call is denied with a reason.
 
 Not covered (README, "Permission files are protected"): scripts, MCP and extension tools that write files, whole-folder commands such as `rm -r .pi`, and values only the shell knows.
