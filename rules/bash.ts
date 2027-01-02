@@ -36,6 +36,63 @@ function escapeGlob(glob: string): string {
 	return glob.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
 }
 
+function globRegex(glob: string, caseInsensitive: boolean): RegExp {
+	const regex = bashGlobToRegex(glob);
+	return caseInsensitive ? new RegExp(regex.source, "i") : regex;
+}
+
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+
+/**
+ * Matches exactly what {@link globRegex} matches, in one pass over the text. A
+ * regex with several `.*` backtracks, which takes seconds on the many long
+ * forms of a wrapped command.
+ */
+function linearGlobMatcher(glob: string, caseInsensitive: boolean): (text: string) => boolean {
+	// `.` stops at line breaks, so a pattern holding one needs the regex.
+	if (LINE_BREAK.test(glob)) {
+		const regex = globRegex(glob, caseInsensitive);
+		return (text) => regex.test(text);
+	}
+	if (glob === "*") return (text) => !LINE_BREAK.test(text);
+	const fold = caseInsensitive ? foldCase : (text: string) => text;
+	const boundary = glob.length > 2 ? /^(.*)(?::\*| \*)$/.exec(glob)?.[1] : undefined;
+	const globs = boundary === undefined ? [glob] : [boundary, `${boundary} *`, `${boundary}\t*`];
+	const literals = globs.map((g) => fold(g).split("*"));
+	return (text) => {
+		// Every pattern character and `.` is on one line, so the text must be too.
+		if (LINE_BREAK.test(text)) return false;
+		const folded = fold(text);
+		return literals.some((parts) => matchesLiterals(parts, folded));
+	};
+}
+
+/** True when `text` is `parts` in order with anything between them. */
+function matchesLiterals(parts: string[], text: string): boolean {
+	const first = parts[0]!;
+	if (parts.length === 1) return text === first;
+	const last = parts[parts.length - 1]!;
+	const end = text.length - last.length;
+	if (!text.startsWith(first) || !text.endsWith(last)) return false;
+	let at = first.length;
+	// The earliest place for each part leaves the most room for the next.
+	for (const part of parts.slice(1, -1)) {
+		const found = text.indexOf(part, at);
+		if (found < 0) return false;
+		at = found + part.length;
+	}
+	return at <= end;
+}
+
+/** Case folding as the regex `i` flag does it: one UTF-16 unit at a time, never from non-ASCII to ASCII. */
+function foldCase(text: string): string {
+	return text.replace(/[a-z]+|[^\0-\x7f]/g, (part) => {
+		const upper = part.toUpperCase();
+		const isAscii = part.charCodeAt(0) < 128;
+		return isAscii || (upper.length === 1 && upper.charCodeAt(0) >= 128) ? upper : part;
+	});
+}
+
 /**
  * True when `command` matches the Claude bash glob `pattern`.
  *
@@ -53,20 +110,16 @@ export function matchBashRule(
 	opts?: { caseInsensitive?: boolean; normalize?: boolean },
 ): boolean {
 	if (pattern === "*") return true;
-	const flags = opts?.caseInsensitive ? "i" : undefined;
-	const regex = flags
-		? new RegExp(bashGlobToRegex(pattern).source, flags)
-		: bashGlobToRegex(pattern);
-	if (regex.test(command.trim())) return true;
-	if (!opts?.normalize) return false;
+	const caseInsensitive = opts?.caseInsensitive === true;
+	if (!opts?.normalize) return globRegex(pattern, caseInsensitive).test(command.trim());
+	if (linearGlobMatcher(pattern, caseInsensitive)(command.trim())) return true;
 	const normalised = normaliseCached(command);
 	if (normalised.overflow) return true;
 	// Forms carry single spaces only, so a pattern written with a tab or a
 	// double space is also tried with its whitespace runs collapsed.
 	const collapsedPattern = pattern.replace(/\s+/g, " ");
-	const regexes = [regex];
-	if (collapsedPattern !== pattern) regexes.push(new RegExp(bashGlobToRegex(collapsedPattern).source, flags));
-	const matches = (form: string): boolean => regexes.some((r) => r.test(form));
+	const matchers = [...new Set([pattern, collapsedPattern])].map((glob) => linearGlobMatcher(glob, caseInsensitive));
+	const matches = (form: string): boolean => matchers.some((m) => m(form));
 	if (normalised.forms.some(matches)) return true;
 	const words = wordFormsCached(command);
 	return words === undefined || words.some(matches);

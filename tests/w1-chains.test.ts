@@ -323,3 +323,36 @@ test("W1-105 allow rules match no more than before", async () => {
 		await assertPrompts(h, commands);
 	});
 });
+
+const QUOTED_WRAPPED = (size: number) => `env ${"a ".repeat(58)}'${"rm ".repeat(size / 3)}'`;
+
+test("W1-103 a rule with several stars stays fast on a long wrapped command", () => {
+	const start = performance.now();
+	for (const pattern of ["*rm*-rf*", "*r*m*-*r*f*", "*rm*-rf *"]) {
+		assert.equal(matchBashRule(pattern, QUOTED_WRAPPED(10_000), { normalize: true }), false, pattern);
+		// Past the size cap, so it matches: too complex to check.
+		assert.equal(matchBashRule(pattern, QUOTED_WRAPPED(100_000), { normalize: true }), true, pattern);
+		assert.equal(matchBashRule(pattern, `env ls && echo '${"rm ".repeat(33_000)}'`, { normalize: true }), false, pattern);
+		assert.equal(matchBashRule(pattern, `${QUOTED_WRAPPED(10_000)} && rm x -rf y`, { normalize: true }), true, pattern);
+	}
+	const took = performance.now() - start;
+	assert.ok(took < 2000, `took ${took.toFixed(0)}ms`);
+});
+
+test("W1-104 ask and deny rules match everything the allow regex matches", () => {
+	const pieces = ["rm", "RM", "-rf", "*", " *", ":*", " ", "\t", "\n", "\r", "a", "aa", "A", ".", "\\", "$", "(", "é", "É", "ß", "ſ", "K", "ı", "\u2028", "😀"];
+	let seed = 11;
+	const pick = (max: number) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % max;
+	const build = (max: number) => Array.from({ length: pick(max) }, () => pieces[(pick(1 << 20) >> 5) % pieces.length]).join("");
+	let hits = 0;
+	for (let i = 0; i < 40_000; i++) {
+		const pattern = build(6);
+		const text = i % 2 ? build(7) : pattern.replaceAll("*", () => build(3));
+		for (const caseInsensitive of [false, true]) {
+			if (!matchBashRule(pattern, text, { caseInsensitive })) continue;
+			hits++;
+			assert.equal(matchBashRule(pattern, text, { caseInsensitive, normalize: true }), true, JSON.stringify([pattern, text]));
+		}
+	}
+	assert.ok(hits > 5_000, `${hits} matches compared`);
+});
