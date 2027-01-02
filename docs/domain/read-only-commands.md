@@ -48,7 +48,7 @@ In a subagent, which cannot prompt, "prompt" means the call is blocked.
 
 Every word is checked as a path, flags included, because BSD tools stop reading flags at the first operand. Relative words are resolved against the cwd and its realpath, since `..` differs between the two. The paths are not normalised as pi's tools do: bash keeps a leading `@`.
 
-A `Read` rule may itself name a file through a link (`Read(//etc/hosts)` on macOS), so the rules are also resolved (`resolveCompiledPath`). That works for the folders before the first glob only.
+A `Read` rule may itself name a file through a link (`Read(//etc/hosts)` on macOS), so the rules are also resolved (`resolveCompiledPath`). That works for the folders before the first glob only. Names are also compared with `foldName`, since macOS opens `.env` as `.ENV`.
 
 ### Work is bounded
 
@@ -56,7 +56,7 @@ The command is agent input, and each path costs several lookups (about 4 ms). `i
 
 ### Programs
 
-A listed program must be one the agent cannot replace, so its file may not be writable by the user's account: `acceptEdits` allows writes outside the work folder, and overwriting keeps the execute bit. Apple's `/usr/bin/git` is a stub that starts the git named in `xcrun_db`, a cache in the user's temp folder (`xcrun_verbose=1 /usr/bin/git --version` shows the lookup). It never runs free.
+A listed program must be one the agent cannot replace, so its file may not be writable by the user's account: `acceptEdits` allows writes outside the work folder, and overwriting keeps the execute bit. Apple's `/usr/bin/git` is a stub that starts the git named in `xcrun_db`, a cache in the user's temp folder (`xcrun_verbose=1 /usr/bin/git --version` shows the lookup). It never runs free. A link to a program of another name (a mise shim) is the same kind of stub: it starts what its own config says.
 
 Commands that go through folders are never free while a `Read` deny or ask rule exists: what they will meet is not known beforehand.
 
@@ -72,7 +72,8 @@ Each of these ran a program or printed a protected file before its check existed
 | A folder with its own `.git` in place of an indexed file: git reads that `.git` | no indexed path may be a folder |
 | `mailmap.file`: git log prints the names in it | risky key for every scope outside the repository |
 | A section with an empty name, `[filter ""]` | the patterns accept empty names |
-| A command before git that waits (`tail -f x \| head -1; git status`) while the config changes | only git, `echo` and `pwd` may come before git |
+| A command before git that waits (`tail -f x \| head -1; git status`) while the config changes | only `echo` and `pwd` may come before git. Not git itself: `git log --grep` with a slow pattern, or `git status` where a `.gitignore` is a pipe, waits too |
+| `trace2.*`: any git, also a probe, appends the config's text to a file the config names | probes run with the trace variables set to `0`, and the key is risky |
 | A link in `.git`, such as `packed-refs` → a secret: git prints its lines in an error | only plain files and folders in the git folder, except below `hooks` |
 | `core.attributesFile` naming a secret: git quotes its lines in a warning | risky key for every scope outside the repository |
 | `objects/info/alternates`, `commondir`, a `gitdir:` file: `git log` prints another repository's history | the git folder must be the repository's own and borrow no objects |
@@ -80,7 +81,7 @@ Each of these ran a program or printed a protected file before its check existed
 
 `git diff`, `git show` and the forms of `git log` that print file content are not on the list. Objects have no path, so a protected file in the history cannot always be recognised: its worktree may be removed, or it was committed under another name. Running them free is #56 and needs the user's decision. A new `git log` flag must not turn on a patch.
 
-The order of the probes in `inspectRepository` matters: nothing the repository supplies may run during a probe. The command is never rewritten to make it safe: that cannot switch off filter drivers and breaks commands wrapped by the sandbox.
+The order of the probes in `inspectRepository` matters: nothing the repository supplies may run during a probe. Probes obey the user's config, which the agent may have written. The command is never rewritten to make it safe: that cannot switch off filter drivers and breaks commands wrapped by the sandbox.
 
 ### Rules still win
 

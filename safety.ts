@@ -321,7 +321,7 @@ export function isCaseInsensitiveFs(p: string): boolean {
  * NFKD + case mapping over-folds; that only errs toward blocking. Lowering
  * first takes `ẞ` (U+1E9E) to `ß`, which then uppercases to `SS`.
  */
-const foldName = (p: string): string => p.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase();
+export const foldName = (p: string): string => p.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase();
 
 /** Is `target` the protected `entry` or beneath it (#16)? Lexical match, or
  * realpath match (`realTarget` is computed once per checked path). The entry is

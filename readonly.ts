@@ -6,9 +6,9 @@
  */
 
 import { accessSync, constants, lstatSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getPiAgentDir } from "./canonicalize.ts";
-import { evaluate, type SafetyHook } from "./evaluator.ts";
+import { evaluate, ruleMatches, type SafetyHook } from "./evaluator.ts";
 import {
   hasOnlyHarmlessGitEnv,
   hasOnlyReadingSiblings,
@@ -17,8 +17,8 @@ import {
 } from "./readonly-git.ts";
 import { parseReadOnly, readOnlyCallParts, type ReadOnlyPart, type Word } from "./readonly-parse.ts";
 import { plainCommandMatcher } from "./rules/bash.ts";
-import { resolveCompiledPath } from "./rules/paths.ts";
-import { isAutomountPath, realpathLenient } from "./safety.ts";
+import { foldCompiledPath, resolveCompiledPath } from "./rules/paths.ts";
+import { foldName, isAutomountPath, realpathLenient } from "./safety.ts";
 import type { CanonicalTarget, EvalResult, ParsedRule } from "./types.ts";
 
 export { parseReadOnly };
@@ -55,19 +55,20 @@ export type ReadOnlyCall = {
 
 const BUILTINS = new Set(["echo", "pwd"]);
 const READS_NO_PATH = new Set(["echo", "which", "pwd"]);
-/** Any other command can wait (`tail -f`) and hold back a git that comes after it, until its config has changed. */
-const MAY_PRECEDE_GIT = new Set(["git", "echo", "pwd"]);
+/**
+ * Any other command can wait and hold back a git that comes after it, until its
+ * config has changed: `tail -f`, or a git that reads a pipe or has a slow pattern.
+ */
+const MAY_PRECEDE_GIT = new Set(["echo", "pwd"]);
 
 /** Each path is looked up many times, so a longer command would freeze pi. */
 const MAX_CHECKED_TEXTS = 100;
 const MAX_CHECKED_CHARS = 16_384;
-
-/** Over-folds on purpose: a wrong match only makes a command prompt. */
-const fold = (path: string): string => path.normalize("NFKD").toLowerCase();
+const MAX_CHECKED_FOLDERS = 1000;
 
 function isInside(path: string, folder: string): boolean {
-  const child = fold(path);
-  const parent = fold(folder);
+  const child = foldName(path);
+  const parent = foldName(folder);
   return child === parent || child.startsWith(parent.endsWith("/") ? parent : `${parent}/`);
 }
 
@@ -108,15 +109,17 @@ const isAppleShim = (realProgram: string): boolean => process.platform === "darw
  * The program bash would run for `name`; undefined when there is none, or when
  * the agent could have supplied it: in the work folders (`writable`), in a file
  * the user's account can write to, or found through a PATH entry that follows
- * the current folder.
+ * the current folder. A link to a program of another name, such as a mise shim,
+ * starts what that program's own config says.
  */
 function findProgram(name: string, path: string, writable: string[]): string | undefined {
   for (const folder of path.split(":")) {
     if (!isAbsolute(folder)) return undefined;
     const program = join(folder, name);
     if (!canAccess(program, constants.X_OK) || !statSync(program).isFile()) continue;
-    if (canAccess(program, constants.W_OK) || isAppleShim(realpathLenient(program))) return undefined;
-    return withRealpaths([program]).some((each) => writable.some((root) => isInside(each, root))) ? undefined : program;
+    const real = realpathLenient(program);
+    if (canAccess(program, constants.W_OK) || basename(real) !== name || isAppleShim(real)) return undefined;
+    return [program, real].some((each) => writable.some((root) => isInside(each, root))) ? undefined : program;
   }
   return undefined;
 }
@@ -138,6 +141,11 @@ function climbsBack(path: string, startsWithName: boolean): boolean {
 const hasReadRule = (rules: ParsedRule[]): boolean =>
   rules.some((rule) => rule.action !== "allow" && (rule.toolGlob === "*" || (rule.family === "path" && rule.tool === "Read")));
 
+type PathContext = ReadOnlyContext & {
+  /** The `Read` deny and ask rules, for paths passed through `foldName`. */
+  foldedRules: ParsedRule[];
+};
+
 /** The deny and ask rules, those with a path also for the place they name through links. */
 function withResolvedRules(rules: ParsedRule[], bases: string[]): ParsedRule[] {
   const real = (path: string) => (isAutomountPath(path) ? path : realpathLenient(path));
@@ -150,7 +158,7 @@ function withResolvedRules(rules: ParsedRule[], bases: string[]): ParsedRule[] {
 }
 
 /** Whether neither the floor nor a Read deny or ask rule stops a read of `path`, as written or resolved. */
-function mayRead(path: string, isRecursive: boolean, ctx: ReadOnlyContext): boolean {
+function mayRead(path: string, isRecursive: boolean, ctx: PathContext): boolean {
   if (isAutomountPath(path)) return false;
   return withRealpaths([path]).every((each) => {
     // The floor looks inside a folder only for the searching tools.
@@ -163,18 +171,20 @@ function mayRead(path: string, isRecursive: boolean, ctx: ReadOnlyContext): bool
       pathCandidates: [each],
     };
     const { action } = evaluate(ctx.rules, target, { checkSafety: ctx.checkSafety });
-    return action !== "deny" && action !== "ask";
+    if (action === "deny" || action === "ask") return false;
+    // On macOS `.ENV` opens `.env`. Over-folding only makes a command prompt.
+    return !ctx.foldedRules.some((rule) => ruleMatches(rule, { ...target, path: foldName(each) }));
   });
 }
 
-function mayReadWord(word: Word, text: string, bases: string[], isRecursive: boolean, ctx: ReadOnlyContext): boolean {
+function mayReadWord(word: Word, text: string, bases: string[], isRecursive: boolean, ctx: PathContext): boolean {
   if (climbsBack(text, word.tilde)) return false;
   const expanded = word.tilde && text.startsWith("~") ? ctx.home + text.slice(1) : text;
   return bases.every((base) => mayRead(resolve(base, expanded), isRecursive, ctx));
 }
 
 /** Every word counts, flags too: BSD tools take a flag after the first operand for a file. */
-function mayReadPaths(part: ReadOnlyPart, cwdBases: string[], ctx: ReadOnlyContext): boolean {
+function mayReadPaths(part: ReadOnlyPart, cwdBases: string[], ctx: PathContext): boolean {
   if (READS_NO_PATH.has(part.name)) return true;
   if (part.isRecursive && hasReadRule(ctx.rules)) return false;
   return (
@@ -189,7 +199,7 @@ function gitPathTexts(value: string): string[] {
 }
 
 /** `roots`: the cwd and the repository top, in each of their spellings. */
-function mayReadGitPaths(part: ReadOnlyPart, cwdBases: string[], roots: string[], ctx: ReadOnlyContext): boolean {
+function mayReadGitPaths(part: ReadOnlyPart, cwdBases: string[], roots: string[], ctx: PathContext): boolean {
   const bases = [...new Set(roots)];
   return (
     cwdBases.every((base) => mayRead(base, false, ctx)) &&
@@ -200,8 +210,10 @@ function mayReadGitPaths(part: ReadOnlyPart, cwdBases: string[], roots: string[]
 /** Counts before any lookup. */
 function isTooLongToCheck(parts: ReadOnlyPart[]): boolean {
   const words = parts.filter(({ name }) => !READS_NO_PATH.has(name)).flatMap(({ name, args }) => args.map(({ value }) => ({ name, value })));
-  const texts = words.reduce((count, { name, value }) => count + (name === "git" ? value.split(":").length : 1), parts.length);
-  return texts > MAX_CHECKED_TEXTS || words.reduce((chars, { value }) => chars + value.length, 0) > MAX_CHECKED_CHARS;
+  const count = words.reduce((sum, { name, value }) => sum + (name === "git" ? value.split(":").length : 1), parts.length);
+  if (count > MAX_CHECKED_TEXTS) return true;
+  const text = words.flatMap(({ name, value }) => (name === "git" ? gitPathTexts(value) : [value])).join("");
+  return text.length > MAX_CHECKED_CHARS || text.split("/").length > MAX_CHECKED_FOLDERS;
 }
 
 type GitRun = {
@@ -215,7 +227,7 @@ type GitRun = {
   tops: string[];
 };
 
-async function allowsGit({ parts, toolCallId, path, git, cwdBases, tops }: GitRun, ctx: ReadOnlyContext): Promise<boolean> {
+async function allowsGit({ parts, toolCallId, path, git, cwdBases, tops }: GitRun, ctx: PathContext): Promise<boolean> {
   if (!hasOnlyReadingSiblings(toolCallId, ctx) || !hasOnlyHarmlessGitEnv(process.env)) return false;
   const repository = await inspectRepository({ git, cwd: ctx.cwd, bases: cwdBases, env: { ...process.env, PATH: path } });
   // git reads files there that no word of the command names.
@@ -235,7 +247,9 @@ export async function runsReadOnly(call: ReadOnlyCall, session: ReadOnlyContext)
     const cwdBases = withRealpaths([session.cwd]);
     const tops = cwdBases.map(repositoryTopAbove).filter((top) => top !== undefined);
     const writable = [...cwdBases, ...tops];
-    const ctx = { ...session, rules: withResolvedRules(session.rules, writable) };
+    const rules = withResolvedRules(session.rules, writable);
+    const foldedRules = rules.flatMap((rule) => (rule.tool === "Read" && rule.path ? [{ ...rule, path: foldCompiledPath(rule.path, foldName) }] : []));
+    const ctx = { ...session, rules, foldedRules };
     const path = shellPath();
     const programs = new Map(
       parts.filter(({ name }) => !BUILTINS.has(name)).map(({ name }) => [name, findProgram(name, path, writable)]),

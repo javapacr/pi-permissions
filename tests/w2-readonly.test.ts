@@ -163,12 +163,14 @@ test("W2-102 a chain or pipe of listed commands runs free", async () => {
   });
 });
 
-test("W2-102 git runs free in a chain only after git, echo and pwd, which cannot hold it back", async () => {
+test("W2-102 git runs free in a chain only after echo and pwd, which cannot hold it back", async () => {
   await repoSession(DEFAULT, async (h) => {
     await expectAll(h, "prompt", [
       "tail -f go.txt | head -n 1; git status", "ls; git status", "git log | head -3; git status", "cat a.txt | git log", "git status; ls && git log",
+      // A slow pattern, or a .gitignore that is a pipe, lets a git wait as well.
+      "git log '--grep=\\([a-mo-z ]*\\)*\\1#'; git status", "git status; git status",
     ]);
-    await expectAll(h, "free", ["echo a; pwd && git status; git log | head -3; ls", "git status | cat"]);
+    await expectAll(h, "free", ["echo a; pwd && git log | head -3; ls", "git status | cat"]);
   });
 });
 
@@ -412,6 +414,16 @@ test("W2-105 a program the user's account can write to prompts, wherever it is a
   });
 });
 
+test("W2-105 a link to a program of another name, such as a mise shim, prompts", async () => {
+  await session(DEFAULT, async (h) => {
+    await withFolder(async (folder) => {
+      lockedProgram(join(folder, "mise"));
+      symlinkSync("mise", join(folder, "ls"));
+      await withEnv({ PATH: `${folder}${delimiter}${process.env.PATH}` }, () => expectAll(h, "prompt", ["ls"]));
+    });
+  });
+});
+
 test("W2-105 Apple's /usr/bin/git, which starts the git a user-writable file names, prompts", darwinOnly, async () => {
   await repoSession(DEFAULT, async (h) => {
     await expectAll(h, "free", ["git status"]);
@@ -441,7 +453,7 @@ test("W2-105 past the limit of parts, words and git path texts a command prompts
   assert.ok(within.isFree && within.checks >= 99 && within.checks <= 500, String(within.checks));
   for (const command of [
     `cat ${words(100)}`, `cat ${words(5000)}`, Array(101).fill("ls").join(";"), `git log --grep=${":".repeat(99)}`,
-    `git log ${Array(20).fill("a:b:c:d:e").join(" ")}`, `cat ${"a/".repeat(8193)}`,
+    `git log ${Array(20).fill("a:b:c:d:e").join(" ")}`, `cat ${"a/".repeat(1000)}`, `cat '${"a".repeat(16_385)}'`,
   ]) {
     assert.deepEqual(await countChecks(command), { isFree: false, checks: 0 }, command.slice(0, 30));
   }
@@ -450,8 +462,9 @@ test("W2-105 past the limit of parts, words and git path texts a command prompts
 
 test("W2-105 for git each text after a colon counts towards the limit", async () => {
   await repoSession(DEFAULT, async (h) => {
-    await expectAll(h, "free", [`git log --grep=${":".repeat(98)}`]);
-    await expectAll(h, "prompt", [`git log --grep=${":".repeat(99)}`]);
+    const deep = (folders: number) => `git log --grep=${":".repeat(20)}${"a/".repeat(folders)}`;
+    await expectAll(h, "free", [`git log --grep=${":".repeat(98)}`, deep(40)]);
+    await expectAll(h, "prompt", [`git log --grep=${":".repeat(99)}`, deep(60)]);
   });
 });
 
@@ -690,6 +703,20 @@ test("W2-104 trace2 in the global config, which writes a file, prompts", async (
     git(h.cwd, "status");
     assert.ok(existsSync(trace), "the real command writes it");
     await expectAll(h, "prompt", ["git status"]);
+  });
+});
+
+test("W2-104 the check itself writes no trace, whatever the global config asks for", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    const targets = ["normalTarget", "eventTarget", "perfTarget"].map((name) => [name, join(h.home, name)] as const);
+    for (const [name, trace] of targets) git(h.cwd, "config", "--global", `trace2.${name}`, trace);
+    git(h.cwd, "status");
+    for (const [name, trace] of targets) {
+      assert.ok(existsSync(trace), `the real command writes ${name}`);
+      rmSync(trace);
+    }
+    await expectAll(h, "prompt", ["git status"]);
+    assert.deepEqual(targets.filter(([, trace]) => existsSync(trace)), []);
   });
 });
 
@@ -982,9 +1009,21 @@ for (const action of ["deny", "ask"]) {
       await h.sessionStart();
       await expectAll(h, "prompt", [
         "cat ~/vault/s.txt", "cat ~/store/s.txt", `cat ${real}/store/s.txt`, "ls ~/store", "cat ../store/s.txt", "cat ~/other.txt",
-        "cat '../store[1]/a.key'", "cat config/real.env", "cat ~/beside/x", "git rev-parse HEAD:config/real.env",
+        "cat '../store[1]/a.key'", "cat '../STORE[1]/a.key'", "cat config/real.env", "cat ~/beside/x", "git rev-parse HEAD:config/real.env",
       ]);
       await expectAll(h, "free", ["cat ~/stores/s.txt", "cat '../store[1]/a.txt'", "cat ../store1/a.key", "cat a.txt", "git status"]);
+    });
+  });
+}
+
+for (const action of ["deny", "ask"]) {
+  test(`W2-107 a Read ${action} rule covers other spellings of a name that macOS takes for the same`, async () => {
+    const rules = ["Read(.env)", "Read(**/secrets/**)", "Read(~/v*/k)", "Read(caf\u00e9.txt)", "Read(~/Kept[1]/*)"];
+    await session({ ...DEFAULT, projectConfig: { permissions: { [action]: rules } } }, async (h) => {
+      await expectAll(h, "prompt", [
+        "cat sub/.ENV", "cat sub/Secrets/k", "cat ~/Vault/K", "cat 'sub/cafe\u0301.txt'", "cat 'sub/CAF\u00c9.txt'", "cat ~/kept1/x",
+      ]);
+      await expectAll(h, "free", ["cat sub/.envrc", "cat sub/secret/k", "cat ~/Wault/k", "cat sub/cafe.txt"]);
     });
   });
 }

@@ -135,6 +135,8 @@ export type Probe = {
 
 const PROBE_TIMEOUT_MS = 5000;
 const PROBE_MAX_BYTES = 256 * 1024 * 1024;
+/** The user's config can make any git write a trace to any file, so a probe may not trace. */
+const PROBE_ENV = { GIT_OPTIONAL_LOCKS: "0", GIT_TRACE2: "0", GIT_TRACE2_EVENT: "0", GIT_TRACE2_PERF: "0" };
 
 /**
  * Whether every entry of `git ls-files --stage` is a plain file for git. A
@@ -160,7 +162,7 @@ export async function inspectRepository({ git, cwd, bases, env, timeoutMs = PROB
       execFile(
         git,
         args,
-        { cwd, env: { ...env, GIT_OPTIONAL_LOCKS: "0" }, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: PROBE_MAX_BYTES },
+        { cwd, env: { ...env, ...PROBE_ENV }, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: PROBE_MAX_BYTES },
         (error, stdout) => (error ? fail(error) : done(stdout)),
       );
     });
