@@ -22,6 +22,8 @@ How modes, rules and the safety floor reach a subagent, whatever started it. Wha
 `requireInChildren` (`required.ts`) registers `guard.ts` for the session with pi-subagents. pi-subagents snapshots that list per launch, passes it on to nested and resumed children, and refuses a start when the file fails to load or its `session_start` throws.
 
 - pi-subagents is found by the files that registered its tools and commands, and the function is resolved from that package. A bare import does not resolve between two git installs.
+- **Start:** pi runs `session_start` handlers in load order and waits for each. Listed first, pi-subagents would resume workflows before this extension's turn. It emits `subagents:rpc:v1:ready` with the session's id from its own handler, and the extension registers, loads the rules and publishes at that event.
+- **End:** the registration is disposed when the next session in the process starts (`releaseLater`), and the policy is dropped by a publish at least a minute later (`endSessionPolicy`).
 - `requireForAllRunners` is not set. It would refuse external runners and children placed with `machine`. That decision is open in [#29](https://github.com/javapacr/pi-permissions/issues/29); the one place to set it is the `register` call in `required.ts`.
 - A failed registration becomes `Requirement.problem`. `unguarded` turns it into a block for starts that can run in the foreground.
 
@@ -53,7 +55,7 @@ Without session files (`--no-session`) a foreground child takes the strictest po
 
 The policy carries the parent's `Agent` deny and ask rules, and which starts passed them. `refusingRule` decides. The guard throws in `session_start`, before the first prompt. Where the system prompt names several agents, `before_agent_start` settles the name and every tool call is blocked instead.
 
-The child knows only its real name, and the call may have used another. `agentNamed` asks pi-subagents (`pi-subagents/preflight`) which agent a name stands for. If that fails too, `answeredUntraced` is set and ask rules no longer refuse, because the alternative is to refuse a start the user has just approved.
+The child knows only its real name, and the call may have used another. `agentNamed` asks pi-subagents (`pi-subagents/preflight`) which agent a name stands for. If that fails for a start the user approved at an ask rule, `answeredUntraced` is set and ask rules no longer refuse, because the alternative is to refuse what was just approved. Only the top-level session records approvals: a child's own ask rules refuse, so what passes them was asked of nobody.
 
 `structured_output` is free in a child that only has the guard: it returns the child's result, and those children could call it before they were checked at all.
 
@@ -84,7 +86,8 @@ The child knows only its real name, and the call may have used another. `agentNa
 
 - No start is looser than before.
 - A failure to register blocks foreground starts and is reported. It never passes silently.
-- A load order that lets pi-subagents resume a workflow first is reported (`lateWarning`). Pi offers no earlier event with a session id to register at.
+- The guard, the rules and the mode are in place before pi-subagents resumes a workflow, in either load order. An old pi-subagents without the ready event gets a warning instead (`lateWarning`).
+- A session's registration and policy outlive its `session_shutdown`, because pi-subagents may stop its workflows only after that handler.
 - A foreground child does not change what its parent's other children get.
 
 **Decisions**

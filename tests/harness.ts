@@ -47,6 +47,8 @@ export type HarnessOptions = {
   required?: boolean;
   /** A child whose parent did not have this extension loaded into it. */
   unguarded?: boolean;
+  /** ctx.isProjectTrusted() result. */
+  trusted?: boolean;
   /** ctx.sessionManager: the session's id and file, and the file of the session that started it. */
   session?: { id?: string; file?: string; parent?: string };
   /** ctx.getSystemPrompt() result. */
@@ -107,6 +109,7 @@ export function boot(opts: HarnessOptions = {}) {
     events: [] as string[],
   };
   const handlers = new Map<string, (event: any, ctx: any) => Promise<any>>();
+  const listeners = new Map<string, (data: unknown) => void>();
   const shortcutHandlers = new Map<string, (ctx: any) => Promise<any>>();
   const commandHandlers = new Map<string, (args: any, ctx: any) => Promise<any>>();
 
@@ -130,7 +133,8 @@ export function boot(opts: HarnessOptions = {}) {
     },
     getFlag: (name: string) => opts.flags?.[name],
     getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name, sourceInfo: { path: opts.toolsPath ?? SUBAGENTS } })),
-    getCommands: () => (opts.commands ?? []).map((name) => ({ name, source: "extension", sourceInfo: { path: name === "subagents" ? SUBAGENTS : "/other/index.ts" } })),
+    getCommands: () => (opts.commands ?? []).map((name) => ({ name, source: name.startsWith("prompt:") ? "prompt" : "extension", sourceInfo: { path: name.endsWith("subagents") ? SUBAGENTS : "/other/index.ts" } })),
+    events: { on: (event: string, handler: (data: unknown) => void) => void listeners.set(event, handler) },
     registerCommand: (name: string, def: { handler: (args: any, ctx: any) => Promise<void> }) => {
       registrations.commands.push(name);
       commandHandlers.set(name, def.handler);
@@ -151,7 +155,7 @@ export function boot(opts: HarnessOptions = {}) {
     getSessionFile: () => opts.session?.file,
     getHeader: () => (opts.session?.parent ? { parentSession: opts.session.parent } : {}),
   };
-  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager, getSystemPrompt: () => opts.systemPrompt ?? "" });
+  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager, ...(opts.trusted === undefined ? {} : { isProjectTrusted: () => opts.trusted }), getSystemPrompt: () => opts.systemPrompt ?? "" });
   if (!opts.unguarded) markRunning("guard", id);
 
   let booted: Promise<void> | undefined;
@@ -173,6 +177,11 @@ export function boot(opts: HarnessOptions = {}) {
     sessionStart: async () => {
       await ensureBooted();
       return handlers.get("session_start")!({}, makeCtx(true));
+    },
+    /** pi-subagents, listed before this extension, announces the session it has bound. */
+    subagentsReady: async () => {
+      await ensureBooted();
+      listeners.get("subagents:rpc:v1:ready")!({ session: { cwd, sessionId: id, sessionFile: opts.session?.file ?? null } });
     },
     shutdown: async () => {
       await handlers.get("session_shutdown")!({}, makeCtx(false));

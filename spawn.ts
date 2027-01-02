@@ -20,6 +20,7 @@ export const SPAWN_POLICY_ENV = "PI_PERMISSIONS_SPAWN_POLICY";
 /** pi-subagents' nested call that offers each workflow child to permission hooks. */
 export const LAUNCH_TOOL = "subagent_launch";
 export const WORKFLOW_TOOL = "subagent_workflow";
+export const RESUME_TOOL = "subagent_resume";
 /** Its `refine` runs this agent in the foreground, whatever agent it is about. */
 const REFINE_TOOL = "subagent_refine";
 const REFINE_AGENT = "reviewer";
@@ -102,7 +103,7 @@ export function refusedReason(rule: HandedRule, agent: string | undefined): stri
   return `Blocked by child permission policy: ${rule.action} rule ${rule.spec} (from ${rule.source}) keeps ${who} from running. `
     + (rule.action === "deny" ? "Use another agent, or change the rule."
       : "This start could not ask (a resume, schedule, command or RPC start, or a workflow inside a subagent). "
-        + "Start the agent once with the subagent tool and approve it; later starts in the same session then work.");
+        + `Start it once${agent === undefined ? "" : ` as ${agent}`} with the subagent tool and approve it; later starts in the same session then work.`);
 }
 
 function validHanded(raw: Partial<Handed> | null | undefined): Handed | undefined {
@@ -188,21 +189,48 @@ function sessionPolicies(): Record<string, Handed> {
 
 export type SessionRef = { id: string; file?: string | undefined };
 
-export function setSessionPolicy({ id, file }: SessionRef, policy: Handed | undefined): void {
+const nameOf = ({ id, file }: SessionRef) => file ?? FILELESS + id;
+/** When sessions of this process ended, by the same names. */
+const ended = (): Map<string, number> => {
+  const store = globalThis as { [key: symbol]: Map<string, number> | undefined };
+  return store[Symbol.for("pi-permissions.ended-sessions")] ??= new Map();
+};
+/** pi-subagents gives the children of an ending session five seconds; other extensions' shutdown comes on top. */
+const KEEP_MS = 60_000;
+
+export function setSessionPolicy(session: SessionRef, policy: Handed): void {
   const all = sessionPolicies();
-  const name = file ?? FILELESS + id;
-  if (policy) all[name] = policy;
-  else delete all[name];
-  if (Object.keys(all).length > 0) process.env[SESSION_POLICIES_ENV] = JSON.stringify(all);
-  else delete process.env[SESSION_POLICIES_ENV];
+  const name = nameOf(session);
+  ended().delete(name);
+  for (const [old, at] of ended()) {
+    if (Date.now() - at < KEEP_MS) continue;
+    ended().delete(old);
+    delete all[old];
+  }
+  all[name] = policy;
+  process.env[SESSION_POLICIES_ENV] = JSON.stringify(all);
 }
 
-/** The policy of the session with this file; without a file the strictest of the sessions that have none. */
+/** The session ends. A child it is still starting finds its policy for a while; a later publish removes it. */
+export function endSessionPolicy(session: SessionRef): void {
+  const name = nameOf(session);
+  if (Object.hasOwn(sessionPolicies(), name) && !ended().has(name)) ended().set(name, Date.now());
+}
+
+/** The policy of the session with this file; without a file the strictest of the sessions that have none, with the approvals of all. */
 export function sessionPolicy(file: string | undefined): Handed | undefined {
   const all = sessionPolicies();
   if (file) return all[file];
-  return Object.entries(all).filter(([name]) => name.startsWith(FILELESS)).map(([, policy]) => policy)
-    .reduce<Handed | undefined>((strictest, policy) => (strictest ? strictestPolicy(strictest, policy) : policy), undefined);
+  const fileless = Object.keys(all).filter((name) => name.startsWith(FILELESS));
+  const running = fileless.filter((name) => !ended().has(name));
+  return (running.length > 0 ? running : fileless).map((name) => all[name]!).reduce<Handed | undefined>((strictest, policy) => (strictest ? {
+    ...strictestPolicy(strictest, policy),
+    ...answeredOf({
+      answered: [...new Set([...(strictest.answered ?? []), ...(policy.answered ?? [])])],
+      answeredUntraced: strictest.answeredUntraced || policy.answeredUntraced,
+      answeredWorkflow: strictest.answeredWorkflow || policy.answeredWorkflow,
+    }),
+  } : policy), undefined);
 }
 
 /** Two policies for one child: whatever is stricter in either. Approvals are `b`'s, its own parent's. */

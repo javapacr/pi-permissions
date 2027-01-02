@@ -78,6 +78,7 @@ import {
   answeredOf,
   SPAWN_POLICY_ENV,
   WORKFLOW_TOOL,
+  RESUME_TOOL,
   activeAgentName,
   batchAgents,
   clearSpawnPolicy,
@@ -90,6 +91,7 @@ import {
   refusingRule,
   sessionPolicy,
   setSessionPolicy,
+  endSessionPolicy,
   strictestPolicy,
   mergeNames,
   mentionsActiveAgent,
@@ -105,7 +107,7 @@ import {
   type SessionRef,
   type SpawnPolicy,
 } from "./spawn.ts";
-import { isRunning, lateWarning, markRunning, requireInChildren, unguardedReason, unguardedWarning, unmarkRunning, type Requirement } from "./required.ts";
+import { isRunning, lateWarning, markRunning, releaseEndedSessions, releaseLater, requireInChildren, unguardedReason, unguardedWarning, unmarkRunning, type Requirement } from "./required.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 
 /** `from`: the directory of the session that starts the agent; `cwd`: the one the agent runs in. */
@@ -125,6 +127,8 @@ type UiContext = {
 /** Free by nature in every non-bypass baseline (no side effects to gate). */
 const FREE_PI_TOOLS = new Set(["todo", "ask_user_question"]);
 
+/** pi-subagents' announcement that it has bound a session (its docs, "In-process event-bus RPC"). */
+const SUBAGENTS_READY = "subagents:rpc:v1:ready";
 const ACTIVE_AGENTS = /<active_agent name="[^"]*"\/>/g;
 /** Opens pi-subagents' editor first and runs in the foreground. */
 const clarifies = (input: Record<string, unknown> | undefined) =>
@@ -455,15 +459,74 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     updateStatus(ctx);
   };
 
+  const resolveStartupMode = (loaded: LoadedConfig, warn: (text: string) => void) => {
+    // Flags/config resolve the startup mode (no persistence across
+    // restarts; D4 hard default bypassPermissions, defaultMode honored).
+    if (pi.getFlag("dangerously-skip-permissions") === true) {
+      mode = "bypassPermissions";
+      modeOrigin = "flag";
+    } else {
+      const flagMode = pi.getFlag("permission-mode");
+      if (typeof flagMode === "string" && flagMode) {
+        if (flagMode === REMOVED_MODE) {
+          mode = REMOVED_MODE_FALLBACK;
+          modeOrigin = "flag";
+          warn(`--permission-mode: ${REMOVED_MODE_MESSAGE}`);
+        } else if (isValidMode(flagMode)) {
+          mode = flagMode;
+          modeOrigin = "flag";
+        } else {
+          mode = normalizeMode(loaded.keys.defaultMode, DEFAULT_MODE);
+          modeOrigin = loaded.keys.defaultMode && mode === loaded.keys.defaultMode ? "config" : "hard-default";
+          warn(`Unknown --permission-mode "${flagMode}" — using ${getModeMeta(mode).label}`);
+        }
+      } else {
+        mode = normalizeMode(loaded.keys.defaultMode, DEFAULT_MODE);
+        modeOrigin = loaded.keys.defaultMode && mode === loaded.keys.defaultMode ? "config" : "hard-default";
+      }
+    }
+  };
+
+  /** Ready for children before anything else starts one. */
+  const registerGuard = async (id: string) => {
+    releaseEndedSessions();
+    requirement.registration?.dispose(); // pi can send session_start twice for one session
+    requirement = {};
+    requirement = await requireInChildren(pi, id);
+  };
+  /**
+   * pi-subagents resumes interrupted workflows soon after its own session_start,
+   * which comes before this one when it is listed first. It announces the
+   * session then, so the rules and the guard are in place in time.
+   */
+  let early: { id: string; done: Promise<void> } | undefined;
+  if (!isChild) {
+    pi.events?.on(SUBAGENTS_READY, (data) => {
+      const at = (data as { session?: { cwd?: unknown; sessionId?: unknown; sessionFile?: unknown } } | undefined)?.session;
+      if (isChild || typeof at?.sessionId !== "string" || typeof at.cwd !== "string" || self.id === at.sessionId) return;
+      const ref = { id: at.sessionId, ...(typeof at.sessionFile === "string" ? { file: at.sessionFile } : {}) };
+      const cwd = resolve(at.cwd);
+      const done = (async () => {
+        const registered = registerGuard(ref.id);
+        resolveStartupMode(await reloadState(cwd), () => {});
+        self = ref;
+        publishParentPolicy();
+        await registered;
+      })();
+      done.catch(() => {}); // session_start reports it
+      early = { id: ref.id, done };
+    });
+  }
+
   pi.on("session_start", async (_event, ctx: UiContext & { getSystemPrompt?: () => string }) => {
     const cwd = resolve(ctx.cwd ?? process.cwd());
     const systemPrompt = ctx.getSystemPrompt?.();
+    let onTime = false;
     if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(systemPrompt)) isChild = true;
     if (!isChild) {
-      // First of all: pi-subagents may already be resuming a workflow. Pi can also send this event twice.
-      requirement.registration?.dispose();
-      requirement = {};
-      requirement = await requireInChildren(pi, sessionId(ctx));
+      onTime = early?.id === sessionId(ctx);
+      await (onTime ? early!.done : registerGuard(sessionId(ctx)));
+      early = undefined;
     }
     const loaded = await reloadState(cwd);
     cache.clear();
@@ -472,34 +535,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     if (isChild) findParentPolicy(ctx);
 
     if (!ownProcessChild && !required) {
-      // Flags/config resolve the startup mode (no persistence across
-      // restarts; D4 hard default bypassPermissions, defaultMode honored).
-      if (pi.getFlag("dangerously-skip-permissions") === true) {
-        mode = "bypassPermissions";
-        modeOrigin = "flag";
-      } else {
-        const flagMode = pi.getFlag("permission-mode");
-        if (typeof flagMode === "string" && flagMode) {
-          if (flagMode === REMOVED_MODE) {
-            mode = REMOVED_MODE_FALLBACK;
-            modeOrigin = "flag";
-            ctx.ui.notify(`--permission-mode: ${REMOVED_MODE_MESSAGE}`, "warning");
-          } else if (isValidMode(flagMode)) {
-            mode = flagMode;
-            modeOrigin = "flag";
-          } else {
-            mode = normalizeMode(loaded.keys.defaultMode, DEFAULT_MODE);
-            modeOrigin = loaded.keys.defaultMode && mode === loaded.keys.defaultMode ? "config" : "hard-default";
-            ctx.ui.notify(
-              `Unknown --permission-mode "${flagMode}" — using ${getModeMeta(mode).label}`,
-              "warning",
-            );
-          }
-        } else {
-          mode = normalizeMode(loaded.keys.defaultMode, DEFAULT_MODE);
-          modeOrigin = loaded.keys.defaultMode && mode === loaded.keys.defaultMode ? "config" : "hard-default";
-        }
-      }
+      resolveStartupMode(loaded, (text) => ctx.ui.notify(text, "warning"));
     }
     if (isChild) {
       startupWarning = undefined;
@@ -524,7 +560,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       notifyWarnings(ctx);
       updateStatus(ctx);
       publishParentPolicy();
-      const warning = requirement.problem ? unguardedWarning(requirement.problem) : ctx.hasUI ? lateWarning(pi) : undefined;
+      const warning = requirement.problem ? unguardedWarning(requirement.problem) : ctx.hasUI && !onTime ? lateWarning(pi) : undefined;
       if (warning) ctx.ui.notify(warning, "warning");
       if (warning && !ctx.hasUI) console.error(warning);
     }
@@ -551,10 +587,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   pi.on("session_shutdown", async (_event, ctx) => {
     watcher.stop();
-    requirement.registration?.dispose();
-    requirement = {};
     unmarkRunning(required ? "guard" : "index", sessionId(ctx));
-    if (!standsBy(ctx)) setSessionPolicy(self, undefined);
+    // pi-subagents may stop its workflows only after this handler, so what their children need stays for a while.
+    if (!standsBy(ctx)) endSessionPolicy(self);
+    if (requirement.registration) releaseLater(requirement.registration);
     if (session) (isChild ? withdrawSpawnPolicy : clearSpawnPolicy)(session);
   });
 
@@ -840,17 +876,20 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     if (blocked) return blocked;
     for (const start of starts) {
       spawned.set(JSON.stringify([start.agentName, start.cwd]), start);
+      // A child's own ask rules refuse; what passes them was asked of nobody, and its parent's rules may differ.
+      if (isChild) continue;
       passed.answered.add(start.agentName);
-      // Only an ask rule needs the real name: the child knows no other.
       if (!rules.some(({ family, action }) => family === "agent" && action === "ask")) continue;
-      const name = await requirement.agentNamed?.(start.agentName, start.cwd) ?? agentDefinition(agentInput(start.agentName, start.cwd))?.names[0];
+      const agent = agentDefinition(agentInput(start.agentName, start.cwd))?.names[0];
+      const name = await requirement.agentNamed?.(start.agentName, start.cwd, ctx.isProjectTrusted?.()) ?? agent;
       if (name) passed.answered.add(name);
-      else passed.untraced = true;
+      // Asked and approved, but nobody can say for which agent.
+      else if ([verdict, ...named.map((each) => each.verdict)].some(({ action, matchedRule }) => action === "ask" && matchedRule?.family === "agent")) passed.untraced = true;
     }
-    passed.workflow ||= event.toolName === WORKFLOW_TOOL && !launchesOffered();
+    passed.workflow ||= !isChild && event.toolName === WORKFLOW_TOOL && !launchesOffered();
     if (isChild) {
       // Also for a workflow: another session in this process may have published since.
-      if (starts.length > 0 || event.toolName === WORKFLOW_TOOL) publishChildPolicy();
+      if (starts.length > 0 || event.toolName === WORKFLOW_TOOL || (required && event.toolName === RESUME_TOOL)) publishChildPolicy();
     } else if (starts.length > 0 || event.toolName === WORKFLOW_TOOL) publishParentPolicy();
     allowAgentSpawn(event.input, target, cwd, starts);
     return undefined;
