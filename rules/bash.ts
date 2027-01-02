@@ -13,7 +13,7 @@
  */
 
 import { commandName } from "../shell-words.ts";
-import { wordForms } from "./bash-words.ts";
+import { withoutRtk, wordForms } from "./bash-words.ts";
 
 /** Translate a Claude bash glob into an anchored RegExp. */
 export function bashGlobToRegex(glob: string): RegExp {
@@ -181,7 +181,8 @@ function wordFormsCached(command: string): string[] | undefined {
  *    and with a space.
  * 2. Each line (split on CR/LF) is its own command, and so is the whole
  *    command; each has whitespace runs collapsed to one space and is trimmed.
- * 3. From each, leading `VAR=val` assignments and a leading `sudo` with its
+ * 3. The same for the command without the `rtk ` words that RTK inserts.
+ * 4. From each, leading `VAR=val` assignments and a leading `sudo` with its
  *    option flags are peeled repeatedly; every reachable command start is a
  *    form. An ambiguous sudo flag (`-h`) yields both readings.
  *
@@ -196,9 +197,11 @@ function normalise(command: string): Normalised {
 	const forms = new Set<string>();
 	const collapse = (s: string): string => s.replace(/\s+/g, " ").trim();
 	const units = new Set<string>();
-	for (const joined of new Set([command.replace(/\\\r?\n/g, ""), command.replace(/\\\r?\n/g, " ")])) {
-		units.add(collapse(joined));
-		for (const line of joined.split(/\r\n|\r|\n/)) units.add(collapse(line));
+	for (const text of new Set([command, withoutRtk(command)])) {
+		for (const joined of new Set([text.replace(/\\\r?\n/g, ""), text.replace(/\\\r?\n/g, " ")])) {
+			units.add(collapse(joined));
+			for (const line of joined.split(/\r\n|\r|\n/)) units.add(collapse(line));
+		}
 	}
 	for (const unit of units) {
 		if (unit === "") continue;
