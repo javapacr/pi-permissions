@@ -326,17 +326,42 @@ test("W1-105 allow rules match no more than before", async () => {
 
 const QUOTED_WRAPPED = (size: number) => `env ${"a ".repeat(58)}'${"rm ".repeat(size / 3)}'`;
 
-test("W1-103 a rule with several stars stays fast on a long wrapped command", () => {
+test("W1-103 long wrapped commands stay fast for many-star and case-insensitive rules", () => {
 	const start = performance.now();
-	for (const pattern of ["*rm*-rf*", "*r*m*-*r*f*", "*rm*-rf *"]) {
-		assert.equal(matchBashRule(pattern, QUOTED_WRAPPED(10_000), { normalize: true }), false, pattern);
+	const expectMatch = (pattern: string, command: string, expected: boolean, caseInsensitive = false) => {
+		assert.equal(matchBashRule(pattern, command, { normalize: true, caseInsensitive }), expected, pattern);
+		const took = performance.now() - start;
+		assert.ok(took < 3000, `${pattern}: ${took.toFixed(0)}ms`);
+	};
+	for (const pattern of ["*rm*-rf*", "*r*m*-*r*f*", "*rm*-rf *", "*rm*\t-rf*"]) {
+		expectMatch(pattern, QUOTED_WRAPPED(10_000), false);
+		expectMatch(pattern, `${QUOTED_WRAPPED(10_000)} && rm x -rf y`, true);
 		// Past the size cap, so it matches: too complex to check.
-		assert.equal(matchBashRule(pattern, QUOTED_WRAPPED(100_000), { normalize: true }), true, pattern);
-		assert.equal(matchBashRule(pattern, `env ls && echo '${"rm ".repeat(33_000)}'`, { normalize: true }), false, pattern);
-		assert.equal(matchBashRule(pattern, `${QUOTED_WRAPPED(10_000)} && rm x -rf y`, { normalize: true }), true, pattern);
+		expectMatch(pattern, QUOTED_WRAPPED(100_000), true);
+		expectMatch(pattern, `env ls && echo '${"rm ".repeat(33_000)}'`, false);
 	}
-	const took = performance.now() - start;
-	assert.ok(took < 2000, `took ${took.toFixed(0)}ms`);
+	// Many PowerShell rules share one folded copy of the forms.
+	for (let i = 0; i < 100; i++) expectMatch(`Cmd${i} sub *`, QUOTED_WRAPPED(30_000), false, true);
+});
+
+test("W1-104 ask and deny globs need every part, in order and without overlap", () => {
+	const cases: Array<[string, string, boolean]> = [
+		["*rm*rm*", "rm", false],
+		["*rm*rm*", "rm rm", true],
+		["*ab*b", "ab", false],
+		["ab*ba", "aba", false],
+		["a*b*c", "a c b", false],
+		["a*b", "a\u2028b", false],
+		["ls:*", "lsof", false],
+	];
+	for (const [pattern, command, expected] of cases) {
+		assert.equal(matchBashRule(pattern, command), expected, `allow: ${pattern} <- ${command}`);
+		if (command.includes("\u2028")) continue; // the normalised forms read it as a space
+		assert.equal(matchBashRule(pattern, command, { normalize: true }), expected, `${pattern} <- ${command}`);
+	}
+	// U+017F and U+212A uppercase to ASCII, which the regex `i` flag does not do.
+	assert.equal(matchBashRule("s*", "\u017f x", { normalize: true, caseInsensitive: true }), false);
+	assert.equal(matchBashRule("remove-item *", "REMOVE-Item x", { normalize: true, caseInsensitive: true }), true);
 });
 
 test("W1-104 ask and deny rules match everything the allow regex matches", () => {

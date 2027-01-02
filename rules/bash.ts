@@ -44,27 +44,17 @@ function globRegex(glob: string, caseInsensitive: boolean): RegExp {
 const LINE_BREAK = /[\n\r\u2028\u2029]/;
 
 /**
- * Matches exactly what {@link globRegex} matches, in one pass over the text. A
- * regex with several `.*` backtracks, which takes seconds on the many long
- * forms of a wrapped command.
+ * Matches what {@link globRegex} matches, without its backtracking: a regex with
+ * several `.*` takes seconds on the many long forms of a wrapped command. `glob`
+ * holds no line break; for a case-insensitive rule, `glob` and the text are
+ * already {@link foldCase}d.
  */
-function linearGlobMatcher(glob: string, caseInsensitive: boolean): (text: string) => boolean {
-	// `.` stops at line breaks, so a pattern holding one needs the regex.
-	if (LINE_BREAK.test(glob)) {
-		const regex = globRegex(glob, caseInsensitive);
-		return (text) => regex.test(text);
-	}
-	if (glob === "*") return (text) => !LINE_BREAK.test(text);
-	const fold = caseInsensitive ? foldCase : (text: string) => text;
+function linearGlobMatcher(glob: string): (text: string) => boolean {
 	const boundary = glob.length > 2 ? /^(.*)(?::\*| \*)$/.exec(glob)?.[1] : undefined;
 	const globs = boundary === undefined ? [glob] : [boundary, `${boundary} *`, `${boundary}\t*`];
-	const literals = globs.map((g) => fold(g).split("*"));
-	return (text) => {
-		// Every pattern character and `.` is on one line, so the text must be too.
-		if (LINE_BREAK.test(text)) return false;
-		const folded = fold(text);
-		return literals.some((parts) => matchesLiterals(parts, folded));
-	};
+	const literals = globs.map((g) => g.split("*"));
+	// Neither `.` nor the glob matches a line break, so the text must be one line.
+	return (text) => !LINE_BREAK.test(text) && literals.some((parts) => matchesLiterals(parts, text));
 }
 
 /** True when `text` is `parts` in order with anything between them. */
@@ -111,18 +101,21 @@ export function matchBashRule(
 ): boolean {
 	if (pattern === "*") return true;
 	const caseInsensitive = opts?.caseInsensitive === true;
-	if (!opts?.normalize) return globRegex(pattern, caseInsensitive).test(command.trim());
-	if (linearGlobMatcher(pattern, caseInsensitive)(command.trim())) return true;
+	const text = command.trim();
+	if (!opts?.normalize) return globRegex(pattern, caseInsensitive).test(text);
+	const matcher = (glob: string) => linearGlobMatcher(caseInsensitive ? foldCase(glob) : glob);
+	const isRawMatch = LINE_BREAK.test(pattern)
+		? globRegex(pattern, caseInsensitive).test(text)
+		: matcher(pattern)(caseInsensitive ? foldCase(text) : text);
+	if (isRawMatch) return true;
 	const normalised = normaliseCached(command);
 	if (normalised.overflow) return true;
-	// Forms carry single spaces only, so a pattern written with a tab or a
-	// double space is also tried with its whitespace runs collapsed.
-	const collapsedPattern = pattern.replace(/\s+/g, " ");
-	const matchers = [...new Set([pattern, collapsedPattern])].map((glob) => linearGlobMatcher(glob, caseInsensitive));
-	const matches = (form: string): boolean => matchers.some((m) => m(form));
-	if (normalised.forms.some(matches)) return true;
+	// Forms carry single spaces only, so the pattern's whitespace runs collapse too.
+	const matches = matcher(pattern.replace(/\s+/g, " "));
+	const anyMatches = (forms: string[]) => (caseInsensitive ? foldedOnce(forms) : forms).some(matches);
+	if (anyMatches(normalised.forms)) return true;
 	const words = wordFormsCached(command);
-	return words === undefined || words.some(matches);
+	return words === undefined || anyMatches(words);
 }
 
 /**
@@ -155,6 +148,15 @@ function normaliseCached(command: string): Normalised {
 	const result = normalise(command);
 	memo = { command, result };
 	return result;
+}
+
+/** Folded copies of the memoised forms, so a long command is folded once rather than once per rule. */
+const foldedForms = new WeakMap<string[], string[]>();
+
+function foldedOnce(forms: string[]): string[] {
+	let folded = foldedForms.get(forms);
+	if (folded === undefined) foldedForms.set(forms, (folded = forms.map(foldCase)));
+	return folded;
 }
 
 let wordMemo: { command: string; forms: string[] | undefined } | undefined;
