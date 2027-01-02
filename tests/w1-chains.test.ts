@@ -63,6 +63,8 @@ const MORE_RM_COMMANDS = [
 	"A=1 time -o f rm -rf y",
 	"sudo A=1 -u root rm -rf y",
 	"cd x && sudo a-b=1 -E rm -rf y",
+	"cd x && 'a b/rm' -rf y",
+	"sudo 'a b/rm' -rf y",
 	"doas rm -rf y",
 	"nice -n 5 rm -rf y",
 	"ionice -c 3 rm -rf y",

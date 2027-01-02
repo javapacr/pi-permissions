@@ -74,7 +74,7 @@ function addStarts(forms: Forms, args: string[], isWrapperSkipped: boolean): boo
 	for (const at of pending) {
 		if (seen.has(at)) continue;
 		seen.add(at);
-		if (!addCommand(forms, args.slice(at))) return false;
+		if (!addCommand(forms, args.slice(at), at > 0)) return false;
 		if (!peeled.has(at)) {
 			const starts = peeledStarts(args.slice(at));
 			if (starts === undefined) return false;
@@ -102,16 +102,16 @@ function addStarts(forms: Forms, args: string[], isWrapperSkipped: boolean): boo
 
 /**
  * The head as written, as its file name and as that in lowercase, each also
- * with `rm` flags merged. A quoted script (`cd ~/repos/curl && make`) after
- * `bash -c` is not a path, so it keeps only its own text. False past
- * {@link MAX_FORM_CHARS}.
+ * with `rm` flags merged. The last word after a wrapper may be a quoted script
+ * (`bash -c 'cd ~/repos/curl && make'`), which is not a path, so it keeps only
+ * its own text. False past {@link MAX_FORM_CHARS}.
  */
-function addCommand(forms: Forms, [head, ...rest]: string[]): boolean {
+function addCommand(forms: Forms, [head, ...rest]: string[], isLater: boolean): boolean {
 	const name = commandName(head!);
 	const argLists = [rest];
 	const merged = name === "rm" ? mergeRmFlags(rest) : undefined;
 	if (merged !== undefined) argLists.push(merged);
-	const isScript = /^[^\s/]+\s[^]*\//.test(head!);
+	const isScript = isLater && rest.length === 0 && /^[^\s/]+\s[^]*\//.test(head!);
 	for (const written of isScript ? [head!] : new Set([head!, basename(head!), name])) {
 		for (const list of argLists) {
 			// Rules do not match across line breaks, which a quoted word may hold.
