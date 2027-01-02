@@ -128,12 +128,21 @@ for (const mode of ["default", "acceptEdits"]) {
 
 test("W2-101 a command outside the list still prompts", async () => {
   await repoSession(DEFAULT, async (h) => {
-    await expectAll(h, "prompt", ["npm test", "sed -n p a.txt", "diff a b", "sort a", "env", "git branch", "git", "rg x",
-      "rtk git status", "rtk ls", "mise exec -- ls"]);
+    await expectAll(h, "prompt", ["npm test", "sed -n p a.txt", "diff a b", "sort a", "env", "git branch", "git", "rg x"]);
   });
 });
 
 // ---------------------------------------------------------------- W2-102
+
+test("W2-101 a listed command behind rtk or mise exec prompts; ask and deny rules still see it", async () => {
+  const wrapped = [
+    "rtk git status", "rtk ls", "rtk proxy git status", "rtk git log", "ls && rtk git status", "mise exec -- ls", "mise x -- git status",
+  ];
+  await repoSession(DEFAULT, (h) => expectAll(h, "prompt", wrapped));
+  await repoSession({ ...DEFAULT, projectConfig: { permissions: { deny: ["Bash(git status*)"] } } }, async (h) => {
+    await expectAll(h, "blocked", ["git status", "ls; git status", "rtk git status", "mise exec -- git status"]);
+  });
+});
 
 test("W2-102 a chain or pipe of listed commands runs free", async () => {
   await repoSession(DEFAULT, async (h) => {

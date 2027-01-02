@@ -102,7 +102,7 @@ Any other flag prompts. Long flags and `find` flags must be written in full.
 - git refreshes its index (`.git/index`, `.git/sharedindex.*`) as it does for any `git status`.
 - A hard link to a protected file or another repository's file is not seen.
 - The check assumes `bash`. Another shell set as pi's shell, or a `shellCommandPrefix` setting, can run something else.
-- An extension that rewrites the command without the sandbox stamp (such as pi-mise) is not seen.
+- An extension such as pi-mise also rewrites commands. If it runs first, the rewritten command is checked and prompts. If it runs after this one, what it adds is not checked.
 
 ## Rule grammar
 
