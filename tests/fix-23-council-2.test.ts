@@ -203,7 +203,7 @@ test("#23 a running foreground child's workflow keeps its mode after another one
     await h.sessionStart();
     const parent = process.env[SPAWN_POLICY_ENV]!;
     const userConfig = { permissions: { allow: ["subagent_workflow"] } };
-    await withHarness({ userConfig, flags: { "permission-mode": "default" }, systemPrompt: tag("scout"), env: { [SPAWN_POLICY_ENV]: parent } }, async (first) => {
+    await withHarness({ guarded: true, userConfig, flags: { "permission-mode": "default" }, systemPrompt: tag("scout"), env: { [SPAWN_POLICY_ENV]: parent } }, async (first) => {
       await first.sessionStart();
       await first.agentStart({ customPrompt: tag("scout") });
       process.env[SPAWN_POLICY_ENV] = parent; // as the parent, or a sibling that ended, leaves it

@@ -1,0 +1,8 @@
+{
+  "name": "pi-subagents",
+  "type": "module",
+  "exports": {
+    "./required-child-extensions": "./required-child-extensions.ts",
+    "./preflight": "./preflight.ts"
+  }
+}

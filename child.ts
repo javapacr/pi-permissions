@@ -11,6 +11,9 @@
  *
  * The parent's spawn policy (#23, `PI_PERMISSIONS_SPAWN_POLICY`, see spawn.ts)
  * is the second channel: it reaches children whose start carries no binding.
+ * It is one per process, so the policy of the session that started the child
+ * (`PI_PERMISSIONS_SESSION_POLICIES`) is the third, and the only one for the
+ * guard (guard.ts). The strictest of what each gives the child counts.
  *
  * Per-agent overrides (D8): `permissionMode` in the spawning agent's
  * definition-file frontmatter, or `children.agentModes` in pi-permissions
@@ -19,7 +22,7 @@
  * extension. A binding is an upper limit: no override makes the child looser
  * than its `mode`, or than the mode it names for the child's agent.
  *
- * Only when both channels are missing or undecodable does a child without an
+ * Only when all of them are missing or undecodable does a child without an
  * override get the rules-on-bypass floor (the FS2 baseline).
  */
 
@@ -115,17 +118,23 @@ export function readDefinition(filePath: string, lookups: Lookups | undefined): 
   });
 }
 
-/** The agents folder of the pi-subagents package that the file which registered the `subagent` tool belongs to. */
-export function packageAgentsDir(toolPath: string | undefined): string | undefined {
-  for (let dir = dirname(toolPath ?? ""); dirname(dir) !== dir; dir = dirname(dir)) {
+/** The directory of the pi-subagents package that this file belongs to. */
+export function subagentsPackage(file: string | undefined): string | undefined {
+  for (let dir = dirname(file ?? ""); dirname(dir) !== dir; dir = dirname(dir)) {
     try {
       const { name } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { name?: unknown };
-      if (name === "pi-subagents") return join(dir, "agents");
+      if (name === "pi-subagents") return dir;
     } catch {
       // no package.json here
     }
   }
   return undefined;
+}
+
+/** The agents folder of the pi-subagents package that the file which registered the `subagent` tool belongs to. */
+export function packageAgentsDir(toolPath: string | undefined): string | undefined {
+  const dir = subagentsPackage(toolPath);
+  return dir && join(dir, "agents");
 }
 
 /** Loosest last; the removed mode ranks with its fallback. */
@@ -355,6 +364,8 @@ export function agentDefinition(
 export type ResolveModeInput = AgentOverrideInput & {
   /** `children.agentModes` handed down by the parent (spawn policy). */
   policyModes?: Record<string, PermissionMode>;
+  /** Modes by agent name that only tighten (spawn policy). */
+  limits?: Record<string, PermissionMode> | undefined;
   /** In a child: the mode its parent recorded when it started this agent (spawn policy). */
   recorded?: PermissionMode | undefined;
   /** In a child: the parent's own mode; a record that differs from it came from a mode set for the agent. */
@@ -407,9 +418,11 @@ export function resolveChildMode(input: ResolveModeInput): PermissionMode {
   const frontmatter = validModeOrUndefined(definition?.fields["permissionMode"]);
   const own = configuredMode(input, used)
     ?? (frontmatter && currentMode(frontmatter, `permissionMode of agent ${input.agentName}`, input.onRemoved));
-  if (recorded && !own && !definition) return recorded;
+  const limit = strictestMode(...[input.agentName, ...(definition?.names ?? [])].map((name) =>
+    (name !== undefined && input.limits && Object.hasOwn(input.limits, name) ? input.limits[name] : undefined)));
+  if (recorded && !own && !definition) return strictestMode(recorded, limit)!;
   const mode = own ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);
-  return strictestMode(mode, byOtherName, input.recorded)!;
+  return strictestMode(mode, byOtherName, limit, input.recorded)!;
 }
 
 /** Reason when an ask-rule (or ask decision) fail-closes in a child. */

@@ -34,6 +34,8 @@ export type DiagnosticsState = {
   sources: Array<{ file: string; scope: string }>;
   /** `children` config key (agentModes overrides live under it), if any. */
   childrenKeys?: Record<string, unknown>;
+  /** Whether this extension is loaded into the children (required.ts), or why not; undefined without pi-subagents. */
+  loadedIntoChildren?: true | string | undefined;
   /** Directories under active watch; empty array = watcher inactive. */
   watchedDirs: string[];
   /** A relevant change fired but the next tool call has not reloaded yet. */
@@ -124,6 +126,7 @@ export function renderChildrenSection(state: DiagnosticsState): string[] {
   const lines: string[] = [];
   const agentModes = childAgentModes(state.childrenKeys);
   lines.push(`Inheritance channel: ACTIVE — children spawned from this session inherit the current mode at spawn (snapshot, not live-tracked)`);
+  lines.push(`Loaded into children: ${state.loadedIntoChildren === true ? "yes" : state.loadedIntoChildren === undefined ? "no pi-subagents found" : `NO — ${state.loadedIntoChildren}`}`);
   lines.push(`Children currently inherit: ${getModeMeta(state.mode).label} (${state.mode})`);
   if (agentModes && Object.keys(agentModes).length > 0) {
     lines.push(`Per-agent overrides (children.agentModes — beat inheritance; in tasks and chain only a stricter one counts):`);

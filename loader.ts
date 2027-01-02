@@ -18,7 +18,7 @@
  * All file paths injectable for tests; real defaults resolve at runtime.
  */
 
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Floor, FloorPattern, LoadedConfig, ParsedRule, PiConfigKeys, PiScope, RuleAction, RuleIssue, UseDefaults } from "./types.ts";
@@ -65,7 +65,10 @@ type ScopeFile =
 const BOTH_ON: UseDefaults = { rules: true, floor: true };
 
 /** Load and merge the bundled defaults plus all three pi scopes. Never throws for missing/broken pi files. */
-export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
+export const loadRules = async (paths?: LoaderPaths): Promise<LoadedConfig> => loadRulesNow(paths);
+
+/** The same without giving way: a child may be starting right now (index.ts, SUBAGENTS_READY). */
+export function loadRulesNow(paths?: LoaderPaths): LoadedConfig {
 	const p = { ...defaultLoaderPaths(paths?.cwd), ...paths } as Required<LoaderPaths>;
 	const ctx = { home: p.home, cwd: p.cwd };
 
@@ -75,7 +78,7 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 		{ scope: "pi-local", file: p.piLocal, anchorDir: p.cwd },
 	];
 	const files = new Map<PiScope, ScopeFile>();
-	for (const scopeSpec of fileScopes) files.set(scopeSpec.scope, await readScopeFile(scopeSpec.file));
+	for (const scopeSpec of fileScopes) files.set(scopeSpec.scope, readScopeFile(scopeSpec.file));
 
 	// D11: useDefaults comes from the pi-user file alone, resolved before any scope is built.
 	const userFile = files.get("pi-user")!;
@@ -147,10 +150,10 @@ function resolveUseDefaults(value: unknown): { useDefaults: UseDefaults; issues:
 	};
 }
 
-async function readScopeFile(file: string): Promise<ScopeFile> {
+function readScopeFile(file: string): ScopeFile {
 	let text: string;
 	try {
-		text = await readFile(file, "utf-8");
+		text = readFileSync(file, "utf-8");
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return { kind: "absent" }; // absent scope — the normal case

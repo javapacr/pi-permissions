@@ -12,7 +12,14 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import type { FSWatcher, WatchListener } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import guard from "../guard.ts";
 import extension from "../index.ts";
+import { markRunning, unmarkRunning } from "../required.ts";
+
+/** A stand-in for an installed pi-subagents that can load extensions into children. */
+const SUBAGENTS = fileURLToPath(new URL("./fixtures/pi-subagents/index.ts", import.meta.url));
+let sessions = 0;
 
 export type Dialog = { title: string; options: string[] };
 export type Notification = { message: string; type?: string };
@@ -33,8 +40,18 @@ export type HarnessOptions = {
   env?: Record<string, string>;
   /** Tools pi.getAllTools() reports; default: pi-subagents' launch offer is registered. */
   tools?: string[];
-  /** File pi reports as the source of those tools: the pi-subagents extension that registered them. */
+  /** File pi reports as the source of those tools; default: a stand-in for pi-subagents. */
   toolsPath?: string;
+  /** Extension commands pi.getCommands() reports, in load order; `subagents` is pi-subagents'. */
+  commands?: string[];
+  /** Boot the copy pi-subagents loads into every child (guard.ts). */
+  required?: boolean;
+  /** Whether guard.ts runs in this session besides; default: in a background child (`child`). */
+  guarded?: boolean;
+  /** ctx.isProjectTrusted() result. */
+  trusted?: boolean;
+  /** ctx.sessionManager: the session's id and file, and the file of the session that started it. */
+  session?: { id?: string; file?: string; parent?: string };
   /** ctx.getSystemPrompt() result. */
   systemPrompt?: string;
   /** Session directory relative to the home directory; default: a separate temp dir. */
@@ -67,6 +84,7 @@ export function boot(opts: HarnessOptions = {}) {
     PI_SUBAGENT_EXTENSION_BINDINGS: process.env.PI_SUBAGENT_EXTENSION_BINDINGS,
     PI_SUBAGENT_CHILD_AGENT: process.env.PI_SUBAGENT_CHILD_AGENT,
     PI_PERMISSIONS_SPAWN_POLICY: process.env.PI_PERMISSIONS_SPAWN_POLICY,
+    PI_PERMISSIONS_SESSION_POLICIES: process.env.PI_PERMISSIONS_SESSION_POLICIES,
     ...Object.fromEntries(Object.keys(opts.env ?? {}).map((key) => [key, process.env[key]])),
   };
   process.env.HOME = home;
@@ -92,12 +110,14 @@ export function boot(opts: HarnessOptions = {}) {
     events: [] as string[],
   };
   const handlers = new Map<string, (event: any, ctx: any) => Promise<any>>();
+  const listeners = new Map<string, (data: unknown) => void>();
   const shortcutHandlers = new Map<string, (ctx: any) => Promise<any>>();
   const commandHandlers = new Map<string, (args: any, ctx: any) => Promise<any>>();
 
   const ui = {
     select: async (title: string, options: string[]): Promise<string | undefined> => {
       dialogs.push({ title, options });
+      await harness.duringDialog?.();
       const choice = choices.shift();
       return typeof choice === "string" ? choice : undefined;
     },
@@ -113,8 +133,13 @@ export function boot(opts: HarnessOptions = {}) {
     registerFlag: (name: string, _def: unknown) => {
       registrations.flags.push(name);
     },
-    getFlag: (name: string) => opts.flags?.[name],
-    getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name, ...(opts.toolsPath ? { sourceInfo: { path: opts.toolsPath } } : {}) })),
+    getFlag: (name: string) => {
+      if (over) throw new Error("This extension ctx is stale");
+      return opts.flags?.[name];
+    },
+    getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name, sourceInfo: { path: opts.toolsPath ?? SUBAGENTS } })),
+    getCommands: () => (opts.commands ?? []).map((name) => ({ name, source: name.startsWith("prompt:") ? "prompt" : "extension", sourceInfo: { path: name.endsWith("subagents") ? SUBAGENTS : "/other/index.ts" } })),
+    events: { on: (event: string, handler: (data: unknown) => void) => void listeners.set(event, handler) },
     registerCommand: (name: string, def: { handler: (args: any, ctx: any) => Promise<void> }) => {
       registrations.commands.push(name);
       commandHandlers.set(name, def.handler);
@@ -129,14 +154,25 @@ export function boot(opts: HarnessOptions = {}) {
     },
   };
 
-  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, getSystemPrompt: () => opts.systemPrompt ?? "" });
+  const id = opts.session?.id ?? `s${++sessions}`;
+  const sessionManager = {
+    getSessionId: () => id,
+    getSessionFile: () => opts.session?.file,
+    getHeader: () => (opts.session?.parent ? { parentSession: opts.session.parent } : {}),
+  };
+  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager, ...(opts.trusted === undefined ? {} : { isProjectTrusted: () => opts.trusted }), getSystemPrompt: () => opts.systemPrompt ?? "" });
+  if (opts.guarded ?? (opts.child && !opts.required)) markRunning("guard", id);
 
   let booted: Promise<void> | undefined;
-  const ensureBooted = () => (booted ??= extension(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));
+  const ensureBooted = () => (booted ??= (opts.required ? guard : extension)(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));
 
   let seq = 0;
-  return {
+  let over = false;
+  const harness = {
+    /** Runs while a dialog is open. */
+    duringDialog: undefined as (() => Promise<void>) | undefined,
     home,
+    sessionId: id,
     agentDir,
     cwd,
     dialogs,
@@ -150,8 +186,27 @@ export function boot(opts: HarnessOptions = {}) {
       await ensureBooted();
       return handlers.get("session_start")!({}, makeCtx(true));
     },
-    shutdown: async () => {
+    /** pi-subagents, listed before this extension, announces the session it has bound. */
+    subagentsReady: async () => {
+      await ensureBooted();
+      listeners.get("subagents:rpc:v1:ready")!({ session: { cwd, sessionId: id, sessionFile: opts.session?.file ?? null } });
+    },
+    /** pi-subagents starts a background run or a workflow. */
+    subagentsStarted: async (event = "subagent:async-started") => {
+      await ensureBooted();
+      await listeners.get(event)!({});
+    },
+    /** Another extension asks pi-subagents for something over its RPC. */
+    subagentsRequest: async (method: string) => {
+      await ensureBooted();
+      await listeners.get("subagents:rpc:v1:request")!({ version: 1, requestId: "r", method });
+    },
+    /** The handler that was registered for an event on the shared bus. */
+    listener: (event: string) => listeners.get(event)!,
+    /** The session ends; `ending`: other extensions are still handling that. */
+    shutdown: async (ending = false) => {
       await handlers.get("session_shutdown")!({}, makeCtx(false));
+      over = !ending;
     },
     /** Fire before_agent_start with the prompt parts pi-subagents launched the child with. */
     agentStart: async (systemPromptOptions: { customPrompt?: string; appendSystemPrompt?: string }) => {
@@ -193,7 +248,9 @@ export function boot(opts: HarnessOptions = {}) {
     fakeWatchHandles: fakeWatch?.handles,
 
     dispose: () => {
-      handlers.get("session_shutdown")?.({}, { ui, hasUI: false, cwd });
+      handlers.get("session_shutdown")?.({}, makeCtx(false));
+      over = true;
+      unmarkRunning("guard", id);
       for (const [key, value] of Object.entries(savedEnv)) {
         if (value !== undefined) process.env[key] = value;
         else delete process.env[key];
@@ -203,6 +260,7 @@ export function boot(opts: HarnessOptions = {}) {
       rmSync(cwd, { recursive: true, force: true });
     },
   };
+  return harness;
 }
 
 export type Harness = ReturnType<typeof boot>;
