@@ -321,7 +321,7 @@ test("MCP direct tools: mcp__server__* allow rule passes in default", async () =
 test("/permissions dialog applies the selected mode", async () => {
   await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
     await h.sessionStart();
-    h.choices.push("Accept Edits — Allow write/edit silently; confirm the rest");
+    h.choices.push("Accept Edits — Allow write/edit, reads and read-only commands; confirm the rest");
     await h.permissionsCommand();
     assert.equal(h.statuses.at(-1)?.text, "⏵⏵ Accept Edits");
   });

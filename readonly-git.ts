@@ -7,7 +7,8 @@
 
 import { execFile } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { canonicalize } from "./canonicalize.ts";
 import { isSelfContained } from "./readonly-gitdir.ts";
 import { PROGRAM_FORMAT, readOnlyCallParts } from "./readonly-parse.ts";
@@ -63,24 +64,26 @@ const LFS_FILTERS = new Set(["git-lfs clean -- %f", "git-lfs smudge -- %f", "git
 /** A key written without a value means true. */
 const isFalse = (value: string | undefined): boolean => value !== undefined && FALSE_VALUES.has(value.toLowerCase());
 
-/** Whether a key of the user's, the system's or the command line's config starts a program, writes a file or prints another one. */
+/** Whether a key of the user's, the system's or the command line's config starts a program, writes a file or prints another one. A name in a key may be empty: `[filter ""]` gives `filter..clean`. */
 function isRiskyOutsideRepository(key: string, value: string | undefined): boolean {
   // A path names a program, and true starts git's own monitor, which keeps running.
   if (key === "core.fsmonitor") return !isFalse(value);
   // git-lfs runs extensions and transfer agents as commands.
-  if (/^lfs\.(extension|customtransfer)\.|^lfs\.(.+\.)?standalonetransferagent$/s.test(key)) return true;
+  if (/^lfs\.(extension|customtransfer)\.|^lfs\.(.*\.)?standalonetransferagent$/s.test(key)) return true;
   // git quotes what it cannot read in that file, and the file may be a protected one.
   if (key === "core.attributesfile") return true;
-  if (/^(core\.alternaterefscommand|diff\.external)$|^diff\..+\.(command|textconv)$|^(hook|trace2)\./s.test(key)) return true;
-  if (/^filter\..+\.(clean|smudge|process)$/s.test(key)) return !LFS_FILTERS.has(value ?? "");
+  // git log prints the names in that file.
+  if (key.startsWith("mailmap.")) return true;
+  if (/^(core\.alternaterefscommand|diff\.external)$|^diff\.(.*\.)?(command|textconv)$|^(hook|trace2)\./s.test(key)) return true;
+  if (/^filter\.(.*\.)?(clean|smudge|process)$/s.test(key)) return !LFS_FILTERS.has(value ?? "");
   if (key === "log.showsignature" || key === "status.submodulesummary") return !isFalse(value);
   if (key === "format.pretty" || key.startsWith("pretty.")) return PROGRAM_FORMAT.test(value ?? "");
   if (key === "diff.submodule") return value !== "short";
   // Redoes the merge of a merge commit, which starts the merge drivers.
   if (key === "log.diffmerges") return /^(r|remerge)$/i.test(value ?? "");
   // A promisor remote makes git fetch a missing object, which starts the transport's programs.
-  if (/^remote\..+\.promisor$/s.test(key)) return !isFalse(value);
-  return /^remote\..+\.partialclonefilter$/s.test(key);
+  if (/^remote\.(.*\.)?promisor$/s.test(key)) return !isFalse(value);
+  return /^remote\.(.*\.)?partialclonefilter$/s.test(key);
 }
 
 type ConfigVerdict = { usesLfs: boolean };
@@ -133,6 +136,23 @@ export type Probe = {
 const PROBE_TIMEOUT_MS = 5000;
 const PROBE_MAX_BYTES = 256 * 1024 * 1024;
 
+/**
+ * Whether every entry of `git ls-files --stage` is a plain file for git. A
+ * submodule (mode 160000) has a config of its own, and where a folder took the
+ * place of an indexed file, git reads the `.git` in it.
+ */
+async function indexesOnlyFiles(entries: string[], top: string): Promise<boolean> {
+  for (const [i, entry] of entries.entries()) {
+    // A large index must not block the event loop.
+    if (i % 1000 === 999) await setImmediate();
+    const path = /^(?!160000)\d{6} [^\t]*\t(.+)$/s.exec(entry)?.[1];
+    // U+FFFD may stand for a name that is not UTF-8.
+    if (path === undefined || path.includes("\uFFFD")) return false;
+    if (lstatSync(join(top, path), { throwIfNoEntry: false })?.isDirectory()) return false;
+  }
+  return true;
+}
+
 /** The repository at `cwd` if git can read it without starting anything of its own; throws when a probe fails. */
 export async function inspectRepository({ git, cwd, bases, env, timeoutMs = PROBE_TIMEOUT_MS }: Probe): Promise<Repository | undefined> {
   const run = (...args: string[]) =>
@@ -161,9 +181,8 @@ export async function inspectRepository({ git, cwd, bases, env, timeoutMs = PROB
   const hook = (await run("rev-parse", "--git-path", "hooks/post-index-change")).replace(/\n$/, "");
   if (!hook || hook.includes("\n") || bases.some((base) => exists(resolve(base, hook)))) return undefined;
 
-  const index = (await run("ls-files", "--stage", "-z", "--", ":/")).split("\0");
-  // A submodule (mode 160000) has a config of its own.
-  if (index.pop() !== "" || index.some((entry) => !/^(?!160000)\d{6} /.test(entry))) return undefined;
+  const index = (await run("ls-files", "--stage", "--full-name", "-z", "--", ":/")).split("\0");
+  if (index.pop() !== "" || !(await indexesOnlyFiles(index, top))) return undefined;
 
   return { top, common, usesLfs: config.usesLfs };
 }

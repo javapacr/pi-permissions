@@ -16,24 +16,29 @@ import {
   type SiblingContext,
 } from "./readonly-git.ts";
 import { parseReadOnly, readOnlyCallParts, type ReadOnlyPart, type Word } from "./readonly-parse.ts";
-import { realpathLenient } from "./safety.ts";
+import { plainCommandMatcher } from "./rules/bash.ts";
+import { resolveCompiledPath } from "./rules/paths.ts";
+import { isAutomountPath, realpathLenient } from "./safety.ts";
 import type { CanonicalTarget, EvalResult, ParsedRule } from "./types.ts";
 
 export { parseReadOnly };
 
 /**
  * `ruled` with the deny and ask rules of each part of a read-only command added:
- * a rule for `cat .env` must also hold for `ls; cat '.env'`.
+ * a rule for `cat .env` must also hold for `ls; cat '.env'`. A part is one
+ * command, so quoted text such as `'a|b'` is never split into more.
  */
 export function withPartRules(rules: ParsedRule[], target: CanonicalTarget, ruled: EvalResult): EvalResult {
   if (ruled.action === "deny" || target.piTool !== "bash") return ruled;
-  const verdicts = (parseReadOnly(target.command ?? "") ?? [])
-    .flatMap((part) => [part.text, part.joined])
-    .map((command) => evaluate(rules, { spec: `Bash(${command})`, family: "bash", tool: "Bash", piTool: "bash", command }));
-  const denied = verdicts.find((verdict) => verdict.action === "deny");
-  if (denied) return denied;
-  if (ruled.action === "ask") return ruled;
-  return verdicts.find((verdict) => verdict.action === "ask") ?? ruled;
+  const commands = (parseReadOnly(target.command ?? "") ?? []).flatMap((part) => [part.text, part.joined]);
+  for (const action of ["deny", "ask"] as const) {
+    if (action === ruled.action) return ruled;
+    const matchedRule = rules.find(
+      (rule) => rule.action === action && rule.tool === "Bash" && rule.glob !== undefined && commands.some(plainCommandMatcher(rule.glob)),
+    );
+    if (matchedRule) return { action, matchedRule, source: matchedRule.sources[0] };
+  }
+  return ruled;
 }
 
 export type ReadOnlyContext = SiblingContext & {
@@ -50,6 +55,12 @@ export type ReadOnlyCall = {
 
 const BUILTINS = new Set(["echo", "pwd"]);
 const READS_NO_PATH = new Set(["echo", "which", "pwd"]);
+/** Any other command can wait (`tail -f`) and hold back a git that comes after it, until its config has changed. */
+const MAY_PRECEDE_GIT = new Set(["git", "echo", "pwd"]);
+
+/** Each path is looked up many times, so a longer command would freeze pi. */
+const MAX_CHECKED_TEXTS = 100;
+const MAX_CHECKED_CHARS = 16_384;
 
 /** Over-folds on purpose: a wrong match only makes a command prompt. */
 const fold = (path: string): string => path.normalize("NFKD").toLowerCase();
@@ -78,25 +89,33 @@ function shellPath(): string {
   return [binDir, current].filter(Boolean).join(":");
 }
 
-function isExecutableFile(path: string): boolean {
+function canAccess(path: string, mode: number): boolean {
   try {
-    accessSync(path, constants.X_OK);
-    return statSync(path).isFile();
+    accessSync(path, mode);
+    return true;
   } catch {
     return false;
   }
 }
 
 /**
+ * Apple's /usr/bin/git starts the git that `xcrun_db` names, a cache in the
+ * user's temp folder that the user's account can write to.
+ */
+const isAppleShim = (realProgram: string): boolean => process.platform === "darwin" && realProgram === "/usr/bin/git";
+
+/**
  * The program bash would run for `name`; undefined when there is none, or when
- * the agent could have put it there: in a folder it may write to, or found
- * through a PATH entry that follows the current folder.
+ * the agent could have supplied it: in the work folders (`writable`), in a file
+ * the user's account can write to, or found through a PATH entry that follows
+ * the current folder.
  */
 function findProgram(name: string, path: string, writable: string[]): string | undefined {
   for (const folder of path.split(":")) {
     if (!isAbsolute(folder)) return undefined;
     const program = join(folder, name);
-    if (!isExecutableFile(program)) continue;
+    if (!canAccess(program, constants.X_OK) || !statSync(program).isFile()) continue;
+    if (canAccess(program, constants.W_OK) || isAppleShim(realpathLenient(program))) return undefined;
     return withRealpaths([program]).some((each) => writable.some((root) => isInside(each, root))) ? undefined : program;
   }
   return undefined;
@@ -119,8 +138,20 @@ function climbsBack(path: string, startsWithName: boolean): boolean {
 const hasReadRule = (rules: ParsedRule[]): boolean =>
   rules.some((rule) => rule.action !== "allow" && (rule.toolGlob === "*" || (rule.family === "path" && rule.tool === "Read")));
 
+/** The deny and ask rules, those with a path also for the place they name through links. */
+function withResolvedRules(rules: ParsedRule[], bases: string[]): ParsedRule[] {
+  const real = (path: string) => (isAutomountPath(path) ? path : realpathLenient(path));
+  return rules
+    .filter((rule) => rule.action !== "allow")
+    .flatMap((rule) => {
+      const places = rule.tool === "Read" && rule.path ? resolveCompiledPath(rule.path, bases, real) : [];
+      return [rule, ...places.map((path) => ({ ...rule, path }))];
+    });
+}
+
 /** Whether neither the floor nor a Read deny or ask rule stops a read of `path`, as written or resolved. */
 function mayRead(path: string, isRecursive: boolean, ctx: ReadOnlyContext): boolean {
+  if (isAutomountPath(path)) return false;
   return withRealpaths([path]).every((each) => {
     // The floor looks inside a folder only for the searching tools.
     const target: CanonicalTarget = {
@@ -166,6 +197,13 @@ function mayReadGitPaths(part: ReadOnlyPart, cwdBases: string[], roots: string[]
   );
 }
 
+/** Counts before any lookup. */
+function isTooLongToCheck(parts: ReadOnlyPart[]): boolean {
+  const words = parts.filter(({ name }) => !READS_NO_PATH.has(name)).flatMap(({ name, args }) => args.map(({ value }) => ({ name, value })));
+  const texts = words.reduce((count, { name, value }) => count + (name === "git" ? value.split(":").length : 1), parts.length);
+  return texts > MAX_CHECKED_TEXTS || words.reduce((chars, { value }) => chars + value.length, 0) > MAX_CHECKED_CHARS;
+}
+
 type GitRun = {
   parts: ReadOnlyPart[];
   toolCallId: string;
@@ -188,13 +226,16 @@ async function allowsGit({ parts, toolCallId, path, git, cwdBases, tops }: GitRu
 }
 
 /** Whether the call only reads what it may read, and can be run without a prompt. Any doubt or error: no. */
-export async function runsReadOnly(call: ReadOnlyCall, ctx: ReadOnlyContext): Promise<boolean> {
+export async function runsReadOnly(call: ReadOnlyCall, session: ReadOnlyContext): Promise<boolean> {
   try {
     const parts = readOnlyCallParts(call.toolName, call.input, call.target);
-    if (!parts || hasShellStartup(process.env)) return false;
-    const cwdBases = withRealpaths([ctx.cwd]);
+    if (!parts || isTooLongToCheck(parts) || hasShellStartup(process.env)) return false;
+    const names = parts.map(({ name }) => name);
+    if (!names.slice(0, Math.max(names.lastIndexOf("git"), 0)).every((name) => MAY_PRECEDE_GIT.has(name))) return false;
+    const cwdBases = withRealpaths([session.cwd]);
     const tops = cwdBases.map(repositoryTopAbove).filter((top) => top !== undefined);
     const writable = [...cwdBases, ...tops];
+    const ctx = { ...session, rules: withResolvedRules(session.rules, writable) };
     const path = shellPath();
     const programs = new Map(
       parts.filter(({ name }) => !BUILTINS.has(name)).map(({ name }) => [name, findProgram(name, path, writable)]),

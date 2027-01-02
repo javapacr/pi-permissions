@@ -6,9 +6,10 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import {
+import fs, {
   appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -27,7 +28,11 @@ delete process.env.BASH_ENV;
 // A system-wide filter or trace setting would make git prompt.
 process.env.GIT_CONFIG_NOSYSTEM = "1";
 
-const GIT = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+const FOUND_GIT = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+// Apple's /usr/bin/git only starts another git, so it never runs free.
+const GIT = process.platform === "darwin" && FOUND_GIT === "/usr/bin/git"
+  ? execFileSync("/usr/bin/xcrun", ["--find", "git"], { encoding: "utf8" }).trim()
+  : FOUND_GIT;
 process.env.PATH = [dirname(GIT), "/usr/bin", "/bin"].join(delimiter);
 
 const DEFAULT = { flags: { "permission-mode": "default" } } as const;
@@ -92,6 +97,12 @@ function program(path: string, body = "") {
   chmodSync(path, 0o755);
 }
 
+/** A program the user's account cannot write to. */
+function lockedProgram(path: string) {
+  program(path);
+  chmodSync(path, 0o555);
+}
+
 function makeRepo(folder: string) {
   git(folder, "init", "-q", "-b", "main");
   put(join(folder, "a.txt"), "one\n");
@@ -149,6 +160,15 @@ test("W2-102 a chain or pipe of listed commands runs free", async () => {
     await expectAll(h, "free", [
       "ls | wc -l", "git log --oneline | head -3", "cat a.txt && ls || echo no; pwd", "ls|grep a", "ls\t;\tpwd",
     ]);
+  });
+});
+
+test("W2-102 git runs free in a chain only after git, echo and pwd, which cannot hold it back", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    await expectAll(h, "prompt", [
+      "tail -f go.txt | head -n 1; git status", "ls; git status", "git log | head -3; git status", "cat a.txt | git log", "git status; ls && git log",
+    ]);
+    await expectAll(h, "free", ["echo a; pwd && git status; git log | head -3; ls", "git status | cat"]);
   });
 });
 
@@ -349,7 +369,7 @@ test("W2-105 a relative or empty PATH entry before the program prompts", async (
 
 test("W2-105 a program inside the cwd, directly or through a link, prompts", async () => {
   await session(DEFAULT, async (h) => {
-    program(join(h.cwd, "bin", "ls"));
+    lockedProgram(join(h.cwd, "bin", "ls"));
     await withEnv({ PATH: `${join(h.cwd, "bin")}${delimiter}${process.env.PATH}` }, () => expectAll(h, "prompt", ["ls"]));
     await withFolder(async (folder) => {
       symlinkSync(join(h.cwd, "bin", "ls"), join(folder, "ls"));
@@ -362,7 +382,7 @@ test("W2-105 a program in the repository above the cwd prompts", async () => {
   await withHarness({ ...DEFAULT, cwdInHome: "repo/sub" }, async (h) => {
     const top = dirname(h.cwd);
     makeRepo(top);
-    program(join(top, "node_modules", ".bin", "ls"));
+    lockedProgram(join(top, "node_modules", ".bin", "ls"));
     await h.sessionStart();
     await withEnv({ PATH: `${join(top, "node_modules", ".bin")}${delimiter}${process.env.PATH}` }, () => expectAll(h, "prompt", ["ls"]));
   });
@@ -370,11 +390,114 @@ test("W2-105 a program in the repository above the cwd prompts", async () => {
 
 test("W2-105 the agent dir's bin folder, which pi puts first, is searched", async () => {
   await session(DEFAULT, async (h) => {
-    program(join(h.cwd, "planted"));
+    lockedProgram(join(h.cwd, "planted"));
     mkdirSync(join(h.agentDir, "bin"));
     symlinkSync(join(h.cwd, "planted"), join(h.agentDir, "bin", "ls"));
     await expectAll(h, "prompt", ["ls"]);
   });
+});
+
+test("W2-105 a program the user's account can write to prompts, wherever it is and also through a link", async () => {
+  await session(DEFAULT, async (h) => {
+    await withFolder(async (folder) => {
+      const tool = join(folder, "tools", "ls");
+      const env = { PATH: `${join(folder, "bin")}${delimiter}${process.env.PATH}` };
+      program(tool);
+      mkdirSync(join(folder, "bin"));
+      symlinkSync(tool, join(folder, "bin", "ls"));
+      await withEnv(env, () => expectAll(h, "prompt", ["ls"]));
+      chmodSync(tool, 0o555);
+      await withEnv(env, () => expectAll(h, "free", ["ls"]));
+    });
+  });
+});
+
+test("W2-105 Apple's /usr/bin/git, which starts the git a user-writable file names, prompts", darwinOnly, async () => {
+  await repoSession(DEFAULT, async (h) => {
+    await expectAll(h, "free", ["git status"]);
+    await withEnv({ PATH: "/usr/bin:/bin" }, () => expectAll(h, "prompt", ["git status"]));
+    await withFolder(async (folder) => {
+      symlinkSync("/usr/bin/git", join(folder, "git"));
+      await withEnv({ PATH: `${folder}:/bin` }, () => expectAll(h, "prompt", ["git status"]));
+    });
+  });
+});
+
+// ---------------------------------------------------------------- W2-105: limits
+
+/** What `runsReadOnly` says, and how many floor checks it took. */
+async function countChecks(command: string): Promise<{ isFree: boolean; checks: number }> {
+  let checks = 0;
+  const cwd = tmpdir();
+  const input = { command };
+  const call = { toolName: "bash", toolCallId: "x", input, target: canonicalize("bash", input, { cwd }) };
+  const checkSafety = () => void checks++;
+  return { isFree: await runsReadOnly(call, { cwd, home: cwd, rules: [], checkSafety }), checks };
+}
+
+test("W2-105 past the limit of parts, words and git path texts a command prompts before any check", async () => {
+  const words = (count: number) => Array.from({ length: count }, (_, i) => `f${i}`).join(" ");
+  const within = await countChecks(`cat ${words(99)}`);
+  assert.ok(within.isFree && within.checks >= 99 && within.checks <= 500, String(within.checks));
+  for (const command of [
+    `cat ${words(100)}`, `cat ${words(5000)}`, Array(101).fill("ls").join(";"), `git log --grep=${":".repeat(99)}`,
+    `git log ${Array(20).fill("a:b:c:d:e").join(" ")}`, `cat ${"a/".repeat(8193)}`,
+  ]) {
+    assert.deepEqual(await countChecks(command), { isFree: false, checks: 0 }, command.slice(0, 30));
+  }
+  assert.equal((await countChecks(`echo ${words(5000)}`)).isFree, true, "echo reads no path");
+});
+
+test("W2-105 for git each text after a colon counts towards the limit", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    await expectAll(h, "free", [`git log --grep=${":".repeat(98)}`]);
+    await expectAll(h, "prompt", [`git log --grep=${":".repeat(99)}`]);
+  });
+});
+
+test("W2-105 a long run of blanks inside a command does not freeze the check", async () => {
+  const start = process.cpuUsage();
+  assert.equal((await countChecks(`echo a${" ".repeat(200_000)}b`)).isFree, true);
+  const ms = process.cpuUsage(start).user / 1000;
+  assert.ok(ms < 5000, `took ${ms}ms`);
+});
+
+test("W2-106 past the limit deny rules, ask rules and the floor still see every part", async () => {
+  const many = (last: string) => `${"ls;".repeat(300)}${last}`;
+  for (const mode of ["default", "bypassPermissions"]) {
+    const permissions = { deny: ["Bash(cat .env)"], ask: ["Bash(wc -l)"] };
+    await session({ flags: { "permission-mode": mode }, projectConfig: { permissions } }, async (h) => {
+      await expectAll(h, "blocked", [many("cat '.env'"), many("cat ~/.ssh/id_rsa"), `cat ${"x ".repeat(300)}~/.ssh/id_rsa`]);
+      h.choices.push("Allow now");
+      assert.equal(await h.toolCall("bash", { command: many("wc '-l'") }), undefined);
+      assert.match(h.dialogs[0]!.title, /wc '-l'/);
+    });
+  }
+});
+
+test("W2-105 a word below a macOS automount root prompts without a lookup there", darwinOnly, async (t) => {
+  const looked: string[] = [];
+  const { lstatSync } = fs;
+  const native = fs.realpathSync.native;
+  t.after(() => {
+    Object.assign(fs, { lstatSync });
+    fs.realpathSync.native = native;
+    syncBuiltinESMExports();
+  });
+  const spy = <F extends (...args: never[]) => unknown>(f: F): F =>
+    ((...args: never[]) => {
+      looked.push(String(args[0]));
+      return f(...args);
+    }) as F;
+  await session({ ...DEFAULT, projectConfig: { permissions: { deny: ["Read(//home/none/rule)"] } } }, async (h) => {
+    Object.assign(fs, { lstatSync: spy(lstatSync) });
+    fs.realpathSync.native = spy(native);
+    syncBuiltinESMExports();
+    await expectAll(h, "free", ["cat /tmp/x"]);
+    await expectAll(h, "prompt", ["cat /home/none/x", "grep '/net/h/x' a.txt", "cat /HOME/none/x", "cat /System/Volumes/Data/home/none/x"]);
+  });
+  assert.ok(looked.includes("/tmp/x"), "the spy sees lookups");
+  assert.deepEqual(looked.filter((path) => /^(\/System\/Volumes\/Data)?\/(home|net|Network)\//i.test(path)), []);
 });
 
 test("W2-105 a missing program prompts; echo and pwd are bash builtins", async () => {
@@ -443,6 +566,13 @@ for (const [scope, set] of [["repository", localConfig], ["global", globalConfig
     return { run: ["status"] };
   });
 }
+
+startsProgram("a clean filter with an empty name in the global config", (h, _marker, hook) => {
+  put(join(h.cwd, ".gitattributes"), "* filter=\n");
+  put(join(h.home, ".gitconfig"), `[filter ""]\n\tclean = ${hook}\n`);
+  touch(join(h.cwd, "a.txt"));
+  return { run: ["status"] };
+});
 
 startsProgram("the post-index-change hook", (h, marker) => {
   program(join(h.cwd, ".git", "hooks", "post-index-change"), `: > '${marker}'`);
@@ -574,6 +704,15 @@ test("W2-107 core.attributesFile, whose lines git quotes in warnings, makes git 
   });
 });
 
+test("W2-107 mailmap.file, whose names git log prints, makes git prompt", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    put(join(h.home, "private"), "FAKE!SECRET <t@example.com>\n");
+    globalConfig(h, "mailmap.file", join(h.home, "private"));
+    assert.match(git(h.cwd, "log"), /FAKE!SECRET/, "the real command prints the file");
+    await expectAll(h, "prompt", ["git log"]);
+  });
+});
+
 test("W2-104 keys that would start a program only elsewhere prompt too", async () => {
   await repoSession(DEFAULT, async (h) => {
     for (const [scope, key] of [[localConfig, "core.pager"], [localConfig, "include.path"], [localConfig, "core.worktree"],
@@ -633,6 +772,9 @@ test("W2-104 keys of other scopes that start a program or write a file rule out 
     ["log.diffmerges", "remerge"], ["log.diffmerges", "r"], ["format.pretty", "%G?"], ["pretty.a", "%h %GS"], ["diff.submodule", "log"],
     ["format.pretty", "%(describe)"], ["pretty.a", "%h %(describe:tags)"], ["remote.x.partialclonefilter", "blob:none"],
     ["remote.x.promisor", "true"], ["core.fsmonitor", "true"], ["lfs.extension.a.clean", "x"], ["lfs.extension.a.smudge", "x"],
+    ["filter..clean", "x"], ["filter..smudge", "x"], ["filter..process", "x"], ["diff..command", "x"], ["diff..textconv", "x"],
+    ["remote..promisor", "true"], ["remote..partialclonefilter", "x"], ["lfs..standalonetransferagent", "x"], ["lfs.extension..clean", "x"],
+    ["lfs.customtransfer..path", "x"], ["hook..command", "x"], ["pretty.", "%G?"], ["mailmap.file", "/x"], ["mailmap.blob", "HEAD:x"],
     ["lfs.customtransfer.a.path", "x"], ["lfs.standalonetransferagent", "a"], ["lfs.some.host/x.standalonetransferagent", "a"],
   ];
   for (const scope of ["global", "system", "command", "unknown"]) {
@@ -655,8 +797,11 @@ test("W2-104 the standard git-lfs filters are free only while git-lfs is a safe 
       symlinkSync(GIT, join(folder, "only-git", "git"));
       await withEnv({ PATH: join(folder, "only-git") }, () => expectAll(h, "prompt", ["git status"]));
       program(join(folder, "git-lfs"));
-      await withEnv({ PATH: `${process.env.PATH}${delimiter}${folder}` }, () => expectAll(h, "free", ["git status"]));
-      program(join(h.cwd, "bin", "git-lfs"));
+      const withLfs = { PATH: `${process.env.PATH}${delimiter}${folder}` };
+      await withEnv(withLfs, () => expectAll(h, "prompt", ["git status"]));
+      lockedProgram(join(folder, "git-lfs"));
+      await withEnv(withLfs, () => expectAll(h, "free", ["git status"]));
+      lockedProgram(join(h.cwd, "bin", "git-lfs"));
       await withEnv({ PATH: `${join(h.cwd, "bin")}${delimiter}${process.env.PATH}` }, () => expectAll(h, "prompt", ["git status"]));
     });
   });
@@ -745,6 +890,29 @@ test("W2-106 a deny rule on a part as written holds, quotes and all", async () =
   });
 });
 
+for (const mode of ["default", "bypassPermissions"]) {
+  test(`W2-106 quoted text with an operator or a substitution is no command in ${mode} mode`, async () => {
+    const permissions = { deny: ["Bash(curl *)", "Bash(git push *)"], ask: ["Bash(sudo *)"] };
+    await repoSession({ flags: { "permission-mode": mode }, projectConfig: { permissions } }, async (h) => {
+      await expectAll(h, "free", [
+        "grep -rnE 'wget|curl x' src", "grep -rn 'git add|git push' .", "grep -nE 'npm publish|git push origin' a.txt", "echo 'run x; git push origin'",
+        "git log --grep 'foo|git push x'", "echo '$(git push x)'", "echo 'a `curl x`'", "echo 'cd x && rm -rf y'", "echo 'a; sudo is not needed'",
+        "grep -rnE 'gh pr merge|gh release create' src", 'echo "a & curl x"', "echo '(curl x)'", "ls | grep 'x|curl y'",
+      ]);
+      // What main stops in these commands is still stopped.
+      await expectAll(h, "blocked", ["grep 'a|b' x; curl y", "echo 'a|b' | curl x"]);
+      await expectAll(h, "prompt", ["echo 'a;b' && sudo x"]);
+    });
+  });
+}
+
+test("W2-106 a rule for a part sees its quoted operators as text", async () => {
+  await session({ projectConfig: { permissions: { deny: ["Bash(echo a|b)", "Bash(grep 'x;y' *)"] } } }, async (h) => {
+    await expectAll(h, "blocked", ["echo 'a|b'", "ls; echo 'a|b'", "ls;  grep  'x;y' f"]);
+    await expectAll(h, "free", ["echo 'a|c'"]);
+  });
+});
+
 test("W2-105 a git probe that hangs is killed at the time limit", async () => {
   await withFolder(async (folder) => {
     program(join(folder, "git"), "exec sleep 20");
@@ -796,6 +964,37 @@ for (const action of ["deny", "ask"]) {
     });
   });
 }
+
+for (const action of ["deny", "ask"]) {
+  test(`W2-107 a Read ${action} rule spelled through a link also covers the real path`, async () => {
+    const rules = ["Read(~/vault/**)", "Read(~/one.txt)", "Read(~/glob/*.key)", "Read(linked.env)", "Read(sub/**)"];
+    await withHarness({ ...DEFAULT, cwdInHome: "proj", userConfig: { permissions: { [action]: rules } } }, async (h) => {
+      const real = realpathSync(h.home);
+      put(join(h.home, "store", "s.txt"));
+      put(join(h.home, "store[1]", "a.key"));
+      put(join(h.cwd, "config", "real.env"));
+      symlinkSync("store", join(h.home, "vault"));
+      symlinkSync("store[1]", join(h.home, "glob"));
+      symlinkSync(join(h.home, "other.txt"), join(h.home, "one.txt"));
+      symlinkSync("config/real.env", join(h.cwd, "linked.env"));
+      symlinkSync("../beside", join(h.cwd, "sub"));
+      makeRepo(h.cwd);
+      await h.sessionStart();
+      await expectAll(h, "prompt", [
+        "cat ~/vault/s.txt", "cat ~/store/s.txt", `cat ${real}/store/s.txt`, "ls ~/store", "cat ../store/s.txt", "cat ~/other.txt",
+        "cat '../store[1]/a.key'", "cat config/real.env", "cat ~/beside/x", "git rev-parse HEAD:config/real.env",
+      ]);
+      await expectAll(h, "free", ["cat ~/stores/s.txt", "cat '../store[1]/a.txt'", "cat ../store1/a.key", "cat a.txt", "git status"]);
+    });
+  });
+}
+
+test("W2-107 a Read rule on /etc/hosts covers /private/etc/hosts", darwinOnly, async () => {
+  await session({ ...DEFAULT, projectConfig: { permissions: { deny: ["Read(//etc/hosts)"] } } }, async (h) => {
+    await expectAll(h, "prompt", ["cat /etc/hosts", "cat /private/etc/hosts"]);
+    await expectAll(h, "free", ["cat /private/etc/shells"]);
+  });
+});
 
 test("W2-107 a differently cased name of a denied file prompts", darwinOnly, async () => {
   await session({ ...DEFAULT, projectConfig: { permissions: { deny: ["Read(.env)"] } } }, async (h) => {
@@ -1016,6 +1215,35 @@ test("W2-107 a link anywhere in git's folder makes git prompt, below hooks it do
     await expectAll(h, "free", ["git status"]);
     put(dotGit(h, "refs", "heads", "hooks", "x"));
     symlinkSync("x", dotGit(h, "refs", "heads", "hooks", "y"));
+    await expectAll(h, "prompt", ["git status"]);
+  });
+});
+
+for (const cwd of ["repo", "repo/sub"]) {
+  test(`W2-107 a folder in place of an indexed file, whose .git git reads, makes git prompt, with the cwd in ${cwd}`, async () => {
+    await withHarness({ ...DEFAULT, cwdInHome: cwd }, async (h) => {
+      const top = join(h.home, "repo");
+      makeRepo(top);
+      await h.sessionStart();
+      await expectAll(h, "free", ["git status"]);
+      const nested = join(top, "a.txt");
+      rmSync(nested);
+      await expectAll(h, "free", ["git status"]);
+      mkdirSync(nested);
+      git(nested, "init", "-q");
+      put(join(h.home, "private"), `password ${SECRET}\n`);
+      symlinkSync(join(h.home, "private"), join(nested, ".git", "packed-refs"));
+      for (const command of ["git status", "git status -sb"]) await leaks(h, command);
+      await expectAll(h, "prompt", ["git log"]);
+    });
+  });
+}
+
+test("W2-107 a pipe in git's folder, which could hold git back, makes git prompt", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    rmSync(dotGit(h, "info", "exclude"), { force: true });
+    mkdirSync(dotGit(h, "info"), { recursive: true });
+    execFileSync("mkfifo", [dotGit(h, "info", "exclude")]);
     await expectAll(h, "prompt", ["git status"]);
   });
 });

@@ -74,6 +74,17 @@ function matchesLiterals(parts: string[], text: string): boolean {
 	return at <= end;
 }
 
+/**
+ * Matches one command whose words are already known, as one plain text: its
+ * quotes may be gone, so a `|` or `$(` in it is text and must not be read as
+ * shell again (#39). Blanks count as in {@link matchBashRule}.
+ */
+export function plainCommandMatcher(glob: string): (command: string) => boolean {
+	const collapse = (text: string) => text.replace(/\s+/g, " ");
+	const matches = linearGlobMatcher(collapse(glob));
+	return (command) => matches(collapse(command).trim());
+}
+
 /** Case folding as the regex `i` flag does it: one UTF-16 unit at a time, never from non-ASCII to ASCII. */
 function foldCase(text: string): string {
 	return text.replace(/[a-z]+|[^\0-\x7f]/g, (part) => {

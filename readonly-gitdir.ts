@@ -34,7 +34,7 @@ function belongsToTop(top: string, gitDir: string, common: string): boolean {
 }
 
 /** Hooks are left out: the hook check follows them. */
-async function holdsNoLink(common: string, maxEntries: number): Promise<boolean> {
+async function holdsOnlyFiles(common: string, maxEntries: number): Promise<boolean> {
   const worktrees = join(common, "worktrees");
   const pending = [common];
   let seen = 0;
@@ -42,7 +42,8 @@ async function holdsNoLink(common: string, maxEntries: number): Promise<boolean>
     for await (const entry of await opendir(folder)) {
       if (++seen > maxEntries) return false;
       if (entry.name === "hooks" && (folder === common || dirname(folder) === worktrees)) continue;
-      if (entry.isSymbolicLink()) return false;
+      // A pipe would hold git back while its config changes.
+      if (!entry.isFile() && !entry.isDirectory()) return false;
       if (entry.isDirectory()) pending.push(join(folder, entry.name));
     }
   }
@@ -58,5 +59,5 @@ export async function isSelfContained({ top, gitDir, common }: GitFolders, maxEn
   const realCommon = real(common);
   if (!belongsToTop(top, real(gitDir), realCommon)) return false;
   if (BORROWED_OBJECTS.some((name) => exists(join(realCommon, "objects", "info", name)))) return false;
-  return holdsNoLink(realCommon, maxEntries);
+  return holdsOnlyFiles(realCommon, maxEntries);
 }

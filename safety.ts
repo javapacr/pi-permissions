@@ -578,6 +578,9 @@ function resolveShellTarget(target: string, cwd: string, home: string): string {
  * 20 ms, or a network wait), and any bash word may name one. */
 const AUTOMOUNT = process.platform === "darwin" ? /^(?:\/System\/Volumes\/Data)?\/(?:home|net|Network)\//i : /(?!)/;
 
+/** Whether looking up `path` (absolute, normalized) would ask the macOS automounter. */
+export const isAutomountPath = (path: string): boolean => AUTOMOUNT.test(path);
+
 type Realpath = {
   of(absolute: string): string;
   /** The real path of a directory entry, left on the data volume (see parentOf),

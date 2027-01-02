@@ -173,8 +173,17 @@ export function parseReadOnly(command: string): ReadOnlyPart[] | undefined {
 
 const SANDBOX_ORIGINAL_COMMAND: symbol = Symbol.for("pi-claude-sandbox.original-command");
 
-/** bash keeps other white space, such as U+00A0, as part of a word; canonicalize trims it off. */
-const trimAsBash = (command: string): string => command.replace(/^[ \t\n]+|[ \t\n]+$/g, "");
+/**
+ * bash keeps other white space, such as U+00A0, as part of a word; canonicalize
+ * trims it off. Not a regex: one for the end is quadratic in a long blank run.
+ */
+function trimAsBash(command: string): string {
+  let start = 0;
+  let end = command.length;
+  while (" \t\n".includes(command[start] ?? "x")) start++;
+  while (end > start && " \t\n".includes(command[end - 1]!)) end--;
+  return command.slice(start, end);
+}
 
 /**
  * The parts of a `bash` tool call that reads only, judged on the command as the

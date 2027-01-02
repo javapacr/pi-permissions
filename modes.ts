@@ -23,13 +23,13 @@ export const BUILT_IN_MODES: ModeDefinition[] = [
  {
   id: "default",
   label: "Default",
-  description: "Ask before non-read tools; reads free",
+  description: "Ask before other tools; reads and read-only commands free",
   status: "⏵",
  },
  {
   id: "acceptEdits",
   label: "Accept Edits",
-  description: "Allow write/edit silently; confirm the rest",
+  description: "Allow write/edit, reads and read-only commands; confirm the rest",
   status: "⏵⏵",
  },
  {
