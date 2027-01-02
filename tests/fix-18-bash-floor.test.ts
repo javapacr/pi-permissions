@@ -657,3 +657,47 @@ test("#18: a block names the folder it assumed (RC-a78ca6afc944)", () => {
   blocks(["cat .npmrc", "cd ~/app || exit $?\ncat ~/'.npmrc'"], /resolves to it\)/, atHome); // one folder, or any
   blocks(["rm -rf *", "cd app || true; rm -r '/etc'"], /critical path\./, atHome);
 });
+
+// The third council's findings on PR #28.
+const IFS = Array.from({ length: 40 }, (_, i) => `if (k === ${i}) {`).join("\n");
+
+test("#18: in a substitution, `EOF)` ends a heredoc before a later lone EOF (RC-85d8bade4e08)", () => {
+  const later = (x: string) => `\n${x}\ncat > notes.md <<'EOF'\nx\nEOF`;
+  const starts = [
+    "git commit -m \"$(cat <<'EOF'\nmsg\nEOF)\"", "git commit -m \"$(cat <<'EOF'\nmsg\nEOF )\"", "x=$(cat <<EOF\nmsg\nEOF)", "git commit -m \"$(cat <<-'EOF'\n\tmsg\n\tEOF)\"", "cat <(cat <<'EOF'\nmsg\nEOF)",
+    "echo \"$(echo \"$(cat <<'EOF'\nmsg\nEOF)\")\"", "echo \"$( (cat <<'EOF'\nmsg\nEOF) )\"", "echo \"$(cat <<'EOF'\nmsg\nEOF\t | tr a b)\"", "echo \"$(cat <<'EOF'\nfoo (bar\nEOF)\"",
+  ];
+  blocks(starts.flatMap((c) => [c + later("cat ../.netrc"), MISE + c + later("cat ../.netrc"), c + later("bash <<'X'\ncat ../.netrc\nX")]), PROTECTED);
+  blocks(starts.flatMap((c) => [c + later('rm -rf "$HOME"'), c + later("cd .. && rm -rf *")]), RM);
+  blocks(starts.map((c) => c + later("rm -rf *")), RM, atHome);
+  passes(starts.map((c) => c + later("npm test")));
+  // Elsewhere the heredoc goes on to the lone EOF.
+  passes([`git commit -m "$(cat <<'EOF'\nit's in ../.netrc\nEOF (see ../.netrc)\nEOFS\nEOF\n)"`, `cat > a.md <<'EOF'\nEOF) ends it\ncat ../.netrc\nEOF`, `(cat > a.md <<'EOF'\nEOF)\ncat ../.netrc\nEOF\n)`]);
+});
+
+test("#18: a heredoc printed into the code of `bash -c` or `eval` is code", () => {
+  const sub = (command: string, body: string, q = "'") => `${command} "$(cat <<${q}EOF${q}\n${body}\nEOF\n)"`;
+  const runs = ["bash -c", "sh -ec", "bash -euo pipefail -c", "bash -c -e", "bash --login -c", "sudo bash -lc", "docker exec -i bash sh -c", "su app -c", "eval", "eval --", "eval x", "x && bash -c", "echo | bash -c"];
+  blocks(runs.flatMap((c) => [sub(c, "cat ../.netrc"), sub(c, "cat ../.netrc", ""), MISE + sub(c, "cat ../.netrc"), sub(c, "cat ../.netrc").replace("\n)", ")")]), PROTECTED);
+  blocks(runs.map((c) => sub(c, 'rm -rf "$HOME"')), RM);
+  blocks(["bash -c \"set -e; $(cat <<'E'\ncat ../.netrc\nE\n)\"", "bash -c \"$(sed s/a/b/ <<'E'\ncat ../.netrc\nE\n)\"", "bash -c \"$(cat <<'E' | tr a a\ncat ../.netrc\nE\n)\"", "eval $(cat <<'E'\ncat ../.netrc\nE\n)"], PROTECTED);
+  passes([
+    ...["bash notify.sh", "bash notify.sh -c", "bash -c 'echo \"$1\"' _", "git commit -m", "eval 'x=1'; git commit -m", "bash -c ls; gh pr create --body"].flatMap((c) => [sub(c, "Read ../.netrc once"), sub(c, IFS)]),
+    `eval "$(python3 - <<'EOF'\n${IFS}\nEOF\n)"`, sub("bash -c", "npm ci\nnpm test"),
+  ]);
+});
+
+test("#18: a heredoc for `sh -c 'cat > file'` is data for cat (RC-d28efc44d5b4)", () => {
+  const writes = [
+    "docker exec -i app sh -c 'cat > /app/src/a.ts'", "sudo sh -c 'cat > /opt/app/a.ts'", "sudo bash -c 'cat > /etc/motd'", "cat x - | docker exec -i app sh -c 'cat > /app/a.ts'", "sudo bash -euo pipefail -c 'mkdir -p /opt/x && cat > /opt/x/a'",
+    "docker exec -i app sh -c 'cat > \"$1\"' _ /app/a", 'docker exec -i app sh -c "mkdir -p $D && cat > $D/a"', "sudo sh -c 'tee /etc/motd >/dev/null'", "docker exec -i db sh -c 'psql -U app'", "sh -c cat", "su app -c 'cat > a'",
+  ];
+  passes(writes.flatMap((c) => [IFS, "Read ../.netrc once", "RUN rm -r /tmp"].flatMap((body) => [heredoc(c, body), MISE + heredoc(c, body)])));
+  const runs = [
+    "sh -c bash", "sh -c 'bash -s'", "sudo sh -c 'cat | bash'", "sh -c 'tee x | sudo sh'", "sh -c '. /dev/stdin'", "bash -c 'source /dev/stdin'", "sh -c 'eval \"$(cat)\"'", "sh -c \"$X\"", "sh -c '$SHELL'", "sh -c 'sudo $0' bash", 'bash -c "$(cat)"',
+    "sh -c 'while read -r l; do $l; done'", "sh -c 'while read -r l; do sh -c \"$l\"; done'", "xargs -I{} sh -c {}", "sh -c 'xargs -I{} sh -c {}'", "sh -c 'exec 3<&0; bash <&3'", "sh -c 'f() { bash; }; f'", "f() { bash; }; sh -c f", "bash -s -- -c 'cat'", "bash $X -c cat", "bash x.sh -c cat", "fish -c 'eval (cat)'", "cat | sh -c 'sh'", "{ sh -c bash; }",
+    "sh -c 'cat > >(bash)'",
+  ];
+  blocks(runs.map((c) => heredoc(c, "cat ../.netrc")), PROTECTED);
+  blocks([heredoc("sh -c 'cat ../.netrc > a'", "x"), "sh -c 'cat > a' <<EOF\n$(cat ../.netrc)\nEOF"], PROTECTED);
+});

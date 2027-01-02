@@ -67,6 +67,15 @@ const MAX_BRACE_CHARS = 1 << 18;
 
 /** Commands whose arguments are themselves shell code. */
 const SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "trap", "watch"]);
+/** The ones that take code after `-c`. Not `fish`, where `eval (cat)` runs the input. */
+const DASH_C_SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "su"]);
+/** How many words after a shell are looked at for `-c` and its code. */
+const MAX_SHELL_ARGS = 64;
+/** Commands that run none of their arguments, so `mkdir -p "$X"` is harmless and `sudo $X` may be `sudo bash`.
+ * The last three stand for a header or an array (see {@link Reader.simple}). */
+const RUNS_NO_ARGUMENT = new Set(["cat", "tee", "mkdir", "cd", "touch", "chmod", "chown", "rm", "cp", "mv", "ls", "echo", "printf", "test", "[", "[[", "for", "case", "array"]);
+/** Commands that print their input, so `bash -c "$(cat <<EOF …)"` runs the heredoc. */
+const COPIERS = new Set(["cat", "tee", "sed", "envsubst"]);
 /** Commands that leave a shell, function or loop, and the numbers they surely take. */
 const JUMPS = new Map([["exit", /^\d{1,3}$/], ["return", /^\d{1,3}$/], ["break", /^[1-9]$/], ["continue", /^[1-9]$/]]);
 /** With one of these anywhere in the command, no jump is trusted: it may be redefined or
@@ -181,8 +190,9 @@ type Budget = {
 type JumpCount = { all: number; unsure: number; ofLoop: number };
 const noJumps = (): JumpCount => ({ all: 0, unsure: 0, ofLoop: 0 });
 
-/** `isCode` when it feeds a shell, which may show only after its `body` was passed. */
-type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds; isCode: boolean; body?: string };
+/** `isCode` when it feeds a shell, which may show only after its `body` was passed.
+ * `copied` when it is given to one of {@link COPIERS}. */
+type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds; isCode: boolean; copied?: boolean; body?: string };
 
 class Reader {
   private i = 0;
@@ -197,8 +207,12 @@ class Reader {
   private ignoreParameters = false;
   /** A `[[` without its `]]` was found: later ones are read as plain words. */
   private openTests = false;
+  /** Open `$(…)`, `<(…)` and `>(…)`. */
+  private substitutions = 0;
   /** Heredocs opened so far, and those whose body starts after the current line. */
   private readonly heredocs: Heredoc[] = [];
+  /** The heredocs in the substitutions of a word. */
+  private readonly inWord = new WeakMap<ShellWord, Heredoc[]>();
   private pending: Heredoc[] = [];
   private dirs: Dirs;
   /** Where `break` and `continue` left the loop being read, where `break 2` left
@@ -599,7 +613,9 @@ class Reader {
   private substitution(cwds: Cwds, arithmetic: boolean): void {
     const outer = this.pending;
     const before = outer.length;
+    this.substitutions++;
     this.subshell(cwds, arithmetic);
+    this.substitutions--;
     let unclear: Heredoc[] = [];
     if (this.pending !== outer) unclear = [...outer.slice(0, before), ...this.pending];
     else if (outer.length > before) unclear = outer;
@@ -697,6 +713,7 @@ class Reader {
     let redirected = false;
     const own: Heredoc[] = [];
     let feedsShell = false; // `> >(bash)`
+    let opened = this.heredocs.length;
     const endWord = (): void => {
       if (!this.open) return;
       if (heredoc !== undefined) {
@@ -706,8 +723,14 @@ class Reader {
         this.heredocs.push(doc);
         own.push(doc);
       } else {
-        for (const text of this.expandBraces(this.word)) words.push({ text: this.expandTilde(text), redirect });
+        const docs = this.heredocs.slice(opened);
+        for (const text of this.expandBraces(this.word)) {
+          const word = { text: this.expandTilde(text), redirect };
+          words.push(word);
+          if (docs.length > 0) this.inWord.set(word, docs);
+        }
       }
+      opened = this.heredocs.length;
       this.word = "";
       this.open = false;
       redirect = undefined;
@@ -768,6 +791,7 @@ class Reader {
     }
     endWord();
     if (words.length === 0) return stay(cwds);
+    if (own.length > 0 && words.some((w) => COPIERS.has(commandName(w.text)))) for (const doc of own) doc.copied = true;
     this.emit(words, cwds);
     if (header !== undefined) return stay(cwds);
     const { shells } = this;
@@ -1163,14 +1187,56 @@ class Reader {
       const args = words.slice(at + 1).filter((w) => w.redirect === undefined);
       // `eval` does not read its input, but what only the shell knows may be `bash`.
       if (args.some((w) => w.text.includes(DYNAMIC))) this.shells++;
+      for (const arg of args) this.readCopied(arg);
       if (args[0]?.text === "--") args.shift();
       return args.length > 0 ? this.nestedCode(args.map((w) => w.text).join(" "), cwds, true) : stay(cwds);
     }
-    this.shells++;
-    for (const { text, redirect } of words) {
-      if ((redirect === undefined || redirect === "<<<") && /[\s<>{;&|$`(]/.test(unmask(text))) this.nestedCode(text, cwds);
+    for (let i = at; i < words.length; i++) {
+      const code = this.dashCWord(words, i);
+      if (code !== undefined) this.readCopied(code);
     }
+    const code = this.dashCWord(words, at);
+    let readsInput = code === undefined || words.slice(0, at).some((w) => feedsInput(w.text));
+    for (const word of words) {
+      const { text, redirect } = word;
+      if (word !== code && !((redirect === undefined || redirect === "<<<") && /[\s<>{;&|$`(]/.test(unmask(text)))) continue;
+      const from = this.out.length;
+      this.nestedCode(text, cwds);
+      if (word === code) readsInput ||= this.out.slice(from).some((c) => mayRunInput(c.words));
+    }
+    // With `-c`, the input is for the commands in the code. Shells among those were counted there.
+    if (readsInput) this.shells++;
     return stay(cwds);
+  }
+
+  /** The code of `bash -c CODE`, where `words[at]` is the shell. Undefined when it may take
+   * its code from elsewhere: a script, or its input. */
+  private dashCWord(words: ShellWord[], at: number): ShellWord | undefined {
+    const name = commandName(words[at]!.text);
+    if (words[at]!.redirect !== undefined || !DASH_C_SHELLS.has(name)) return undefined;
+    let dashC = false;
+    let values = 0; // still to come, of options such as `-o pipefail`
+    for (const word of words.slice(at + 1, at + 1 + MAX_SHELL_ARGS)) {
+      const { text, redirect } = word;
+      this.step();
+      if (redirect !== undefined) continue;
+      if (values > 0) values--;
+      else if (/^[-+][A-Za-z]+$/.test(text)) {
+        dashC ||= /^-.*c/.test(text);
+        if (name !== "su") values = text.replace(/[^oO]/g, "").length;
+      } else if (dashC && text !== "--") return word;
+      else if (!/^--(?:login|norc|noprofile|posix)?$/.test(text) && name !== "su") return undefined;
+      else if (!dashC && text === "--") return undefined;
+    }
+    return undefined;
+  }
+
+  /** A shell runs what the substitutions of `word` print. */
+  private readCopied(word: ShellWord): void {
+    for (const doc of this.inWord.get(word) ?? []) {
+      this.step();
+      if (doc.copied) this.readHeredoc(doc, true);
+    }
   }
 
   /** Pass a heredoc body. */
@@ -1181,6 +1247,10 @@ class Reader {
     const start = this.i;
     let at = start;
     let beforeParen: number | undefined;
+    // In a substitution, `EOF)` ends the heredoc, also when a later line holds the delimiter
+    // alone. So does `EOF | sort)`: bash 3.2 ends the substitution there, and bash 5 any
+    // heredoc whose delimiter starts a line with a `)`.
+    const endsAtParen = (line: string): boolean => this.substitutions > 0 && line.startsWith(doc.delimiter) && /^[^()]*\)/.test(line.slice(doc.delimiter.length));
     while (at < s.length) {
       this.step();
       const newline = s.indexOf("\n", at);
@@ -1192,11 +1262,17 @@ class Reader {
         this.i = Math.min(end + 1, s.length);
         return;
       }
+      if (endsAtParen(line)) {
+        doc.body = s.slice(start, at);
+        this.readHeredoc(doc, doc.isCode);
+        this.i = end - line.length + doc.delimiter.length;
+        return;
+      }
       if (beforeParen === undefined && line.startsWith(`${doc.delimiter})`)) beforeParen = at;
       at = end + 1;
     }
     if (beforeParen !== undefined) {
-      // `EOF)`: bash 5 ends the heredoc here when no line holds the delimiter alone.
+      // `(cat <<EOF … EOF)` with no delimiter line: a syntax error in bash. What follows is still read.
       doc.body = s.slice(start, beforeParen);
       this.readHeredoc(doc, doc.isCode);
       this.i = s.indexOf(")", beforeParen + doc.delimiter.length);
@@ -1275,6 +1351,16 @@ class Reader {
       return before + (who === "+" ? HERE : DYNAMIC);
     });
   }
+}
+
+/** `xargs` and `parallel` turn their input into arguments. */
+const feedsInput = (word: string): boolean => /^(?:xargs|parallel)$/.test(commandName(word));
+
+/** May this command of `-c` code run its input as code, in a way the reader doesn't count? */
+function mayRunInput(words: ShellWord[]): boolean {
+  const program = words[programIndex(words)]?.text ?? "";
+  if (program === "." || program === "source" || words.some((w) => feedsInput(w.text))) return true;
+  return program !== "" && !RUNS_NO_ARGUMENT.has(commandName(program)) && words.some((w) => w.redirect === undefined && w.text.includes(DYNAMIC));
 }
 
 /** The first `{…}` with a comma at its own level: `cuts` holds the offsets of
