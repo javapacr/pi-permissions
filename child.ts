@@ -449,13 +449,20 @@ function userMode(input: ResolveModeInput): PermissionMode {
   const user = userOnly({ ...input, startedAs });
   const file = agentDefinition(input);
   const configured = configAgentModes(user.children);
-  if (!file) return unreadAgentMode(user, configured);
+  if (!file) return mayHoldUnreadAgent(input) ? unreadAgentMode(user, configured) : lookUpMode(user);
   if (file.filePath === agentDefinition(user)?.filePath) return lookUpMode(user);
   return strictestMode(...file.names.map((agentName) => {
     const definition = agentDefinition({ ...user, agentName, fullNameOnly: false });
     const isUsersAgent = definition !== undefined || Object.hasOwn(configured, agentName);
     return isUsersAgent || agentName === input.agentName ? lookUpMode({ ...user, agentName }, definition) : undefined;
   }))!;
+}
+
+/** Whether the project can bring an agent that only pi-subagents reads: in a form we do not parse, or through its settings. */
+function mayHoldUnreadAgent({ cwd, home = homedir(), files = FILES_ON_DISK }: AgentOverrideInput): boolean {
+  const root = projectRoot(cwd, home, files);
+  if (!root) return false;
+  return files.isDirectory(join(root, ".pi", "agents")) || files.isDirectory(join(root, ".agents")) || existsSync(join(root, ".pi", "settings.json"));
 }
 
 /**

@@ -358,6 +358,21 @@ test("W3-111 a looser entry for the called name also counts for a project's agen
   for (const call of [single("reviewer"), workflow("reviewer")]) await assertMode({ mode: d, ...ofPackagedReviewer, call }, 2, call.form);
 });
 
+test("W3-111 without project files, an agent that is not read keeps the session's mode, with no warning", async () => {
+  for (const agent of ["pkg.worker", "w"]) {
+    for (const call of [single(agent), workflow(agent)]) {
+      const files = { [USER_FILE]: agentFile("worker", `aliases: helper\n${pin(d)}`), [USER_CONFIG]: config({ worker: d }) };
+      const warned: string[] = [];
+      const watched: typeof withHarness = (opts, run) => withHarness({ ...opts, fakeWatch: true }, async (h) => {
+        await run(h);
+        warned.push(...warnings(h));
+      });
+      assert.equal(await outcome(watched, { mode: b, files, call }, () => agent), 2, `${agent}, ${call.form}`);
+      assert.deepEqual(warned, []);
+    }
+  }
+});
+
 test("W3-111 `async` in a project's agent file still counts", async () => {
   const start = (fields: string) => ({ mode: d, files: { [PROJECT_FILES[0]!]: agentFile("worker", fields), ...setting(USER_FILE, d) }, call: single("worker") });
   await assertMode(start("async: false\n"), -1, "the foreground check");

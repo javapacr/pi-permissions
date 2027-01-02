@@ -45,7 +45,7 @@ Both the full and the user-only lookup run, and the stricter result wins.
 
 A project agent file can answer to the name of one of the user's agents, through `name`, `package` or `aliases`. A child cannot tell by which name it was started. So when the full and the user-only lookup find different files, `userMode` takes the strictest of the user's modes for all names of the project file that are the user's, and for the name used.
 
-When the full lookup finds no file, the name, and what follows a package in it, is also tried as a short name or alias of the user's agents (`unreadAgentMode`): pi-subagents may read a project file that this extension cannot (README, Known gaps).
+When the full lookup finds no file and the project has an agent folder or a `.pi/settings.json`, the name, and what follows a package in it, is also tried as a short name or alias of the user's agents (`unreadAgentMode`): pi-subagents may read a project file that this extension cannot (README, Known gaps).
 
 ### A single start looser than the session
 
