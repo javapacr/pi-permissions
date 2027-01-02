@@ -11,8 +11,8 @@
 
 import { existsSync, readdirSync, readFileSync, type Dirent } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { definitionNames, FILES_ON_DISK, parseFrontmatter, PRUNED_DIRS, resolveChildMode, type AgentFiles, type ResolveModeInput } from "./child.ts";
-import { agentDirs, earlierPin, pinNames } from "./earlier-pins.ts";
+import { definitionNames, FILES_ON_DISK, lookUpMode, parseFrontmatter, PRUNED_DIRS, resolveChildMode, type AgentFiles, type ResolveModeInput } from "./child.ts";
+import { agentDirs, earlierPin, lookUpPin, pinNames } from "./earlier-pins.ts";
 import { defaultLoaderPaths } from "./loader.ts";
 import { SHIFT_TAB_ORDER } from "./modes.ts";
 import { candidates, foldName, isCaseInsensitiveFs, PART_SEPARATOR, PRINTS, realpathLenient, wordParts, wordRealpath, wordRoles, type Realpath } from "./safety.ts";
@@ -308,7 +308,7 @@ function modeChange(edited: EditedFile, names: Set<string>, starts: Set<string>,
   // The earlier lookup takes the first match in the order the folder lists its files, which a new file's place decides.
   const afters = (["unshift", "push"] as const).map((add) => ({ files: withEdit(edited, add), lookups: new Map() }));
   // A config entry can hide a change here and not in another project, or once it is removed.
-  const configs = [env, { ...env, children: undefined, policyModes: undefined }];
+  const configs = [env, { ...env, children: undefined, userChildren: undefined, policyModes: undefined }];
   for (const cwd of starts) {
     for (const agentName of names) {
       for (const config of configs) {
@@ -324,10 +324,13 @@ function modeChange(edited: EditedFile, names: Set<string>, starts: Set<string>,
   return undefined;
 }
 
-/** The mode of an agent in each session mode, as its parent and as the child itself looks it up, and its earlier pin. */
+/**
+ * The mode of an agent in each session mode, as its parent and as the child itself looks it up, and its earlier pin.
+ * Also without the limit that the user's own settings put on a project: those can change later.
+ */
 function modesOf(input: ResolveModeInput) {
-  const resolved = [false, true].flatMap((fullNameOnly) => SHIFT_TAB_ORDER.map((inherited) => resolveChildMode({ ...input, fullNameOnly, inherited })));
-  return [...resolved, earlierPin(input)];
+  const inputs = [false, true].flatMap((fullNameOnly) => SHIFT_TAB_ORDER.map((inherited) => ({ ...input, fullNameOnly, inherited })));
+  return [...inputs.map((each) => resolveChildMode(each)), earlierPin(input), ...inputs.map((each) => lookUpMode(each)), lookUpPin(input)];
 }
 
 /** The files as the edit would leave them, with the folders it would make. */

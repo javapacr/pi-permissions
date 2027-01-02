@@ -150,6 +150,8 @@ export type LoadedConfig = {
 	sources: Array<{ file: string; scope: PiScope }>;
 	/** Merged pi config keys (local > project > user). */
 	keys: PiConfigKeys;
+	/** `children` of the pi-user file alone: what a project's block can only tighten. */
+	userChildren?: Record<string, unknown> | undefined;
 	/** Merged safety floor: bundled defaults (iff `useDefaults.floor`) plus every pi scope, add-only. */
 	floor: Floor;
 	/** Bundled-defaults switches resolved from the pi-user file alone (D10). */

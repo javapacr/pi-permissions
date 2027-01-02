@@ -136,7 +136,8 @@ test("#23 a tool call reads each agent file at most once, however many agents we
 
 test("#23 an agent file edited between two calls, or while a prompt is open, counts for the start", async () => {
   await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
-    h.writeAgentDef("worker.md", { name: "worker", permissionMode: bypass });
+    const pin = (mode: string) => h.writeUserAgent("worker.md", agentFile(`name: worker\npermissionMode: ${mode}`));
+    pin(bypass);
     await h.sessionStart();
     const start = async () => {
       const input: Record<string, unknown> = task("worker");
@@ -145,12 +146,12 @@ test("#23 an agent file edited between two calls, or while a prompt is open, cou
       return (input.extensionBindings as Record<string, { mode: string }>)["pi-permissions/1"]!.mode;
     };
     assert.equal(await start(), bypass);
-    h.writeAgentDef("worker.md", { name: "worker", permissionMode: "acceptEdits" });
+    pin("acceptEdits");
     assert.equal(await start(), "acceptEdits");
 
     const shift = h.choices.shift.bind(h.choices);
     h.choices.shift = () => { // the user edits the file before answering
-      h.writeAgentDef("worker.md", { name: "worker", permissionMode: "default" });
+      pin("default");
       return shift();
     };
     assert.equal(await start(), "default");

@@ -5,12 +5,13 @@
  * runs in code/proj.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type { Harness, HarnessOptions } from "./harness.ts";
 
 type WithHarness = (opts: HarnessOptions, fn: (h: Harness) => Promise<void>) => Promise<void>;
-type Call = { form: "single" | "tasks" | "chain" | "workflow"; agent: string; cwd?: string; async?: boolean };
+export type Call = { form: "single" | "tasks" | "chain" | "workflow"; agent: string; cwd?: string; async?: boolean };
 export type Scenario = {
   /** --permission-mode of the session. */
   mode?: string;
@@ -20,6 +21,8 @@ export type Scenario = {
   childFiles?: Record<string, string>;
   /** Which process is judged; default: the child of `call`. */
   then?: { grandchild: Call } | { resumedFrom: string } | { foreground: { mode?: string } };
+  /** `code/` and `other/` lie outside the home directory. */
+  outside?: boolean;
   /** An older pi-subagents, which names the agent in the environment. */
   envName?: boolean;
 };
@@ -29,9 +32,10 @@ export type Outcome = -1 | 0 | 1 | 2;
 const POLICY = "PI_PERMISSIONS_SPAWN_POLICY";
 const tag = (name: string) => `<active_agent name="${name}"/>\n\nAgent body.`;
 
-function put(h: Harness, files: Record<string, string>): void {
+/** `projects`: where `code/` and `other/` lie, relative to the home directory. */
+function put(h: Harness, files: Record<string, string>, projects: string): void {
   for (const [path, content] of Object.entries(files)) {
-    const target = path.startsWith("A:") ? join(h.agentDir, path.slice(2)) : join(h.home, path);
+    const target = path.startsWith("A:") ? join(h.agentDir, path.slice(2)) : join(h.home, /^(code|other)\//.test(path) ? projects : "", path);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, content);
   }
@@ -70,15 +74,25 @@ async function start(h: Harness, call: Call): Promise<{ cwdInHome: string; env: 
 
 /** `agentName` names the agent pi-subagents starts for a call; it runs in the calling session's environment. */
 export async function outcome(withHarness: WithHarness, s: Scenario, agentName: (call: Call, cwd: string) => string): Promise<Outcome> {
+  if (!s.outside) return outcomeIn("", withHarness, s, agentName);
+  const dir = mkdtempSync(join(tmpdir(), "piperm-o-"));
+  try {
+    return await outcomeIn(`../${basename(dir)}`, withHarness, s, agentName);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function outcomeIn(projects: string, withHarness: WithHarness, s: Scenario, agentName: (call: Call, cwd: string) => string): Promise<Outcome> {
   let result: Outcome = -1;
   const allow = { permissions: { allow: ["Agent", "subagent_launch", "subagent_workflow"] } };
-  const session = { userConfig: allow, cwdInHome: "code/proj", ...(s.mode ? { flags: { "permission-mode": s.mode } } : {}) };
+  const session = { userConfig: allow, cwdInHome: join(projects, "code/proj"), ...(s.mode ? { flags: { "permission-mode": s.mode } } : {}) };
   const named = (name: string, env: Record<string, string>): Record<string, string> => ({ ...env, ...(s.envName ? { PI_SUBAGENT_CHILD_AGENT: name } : {}) });
 
   let started: Awaited<ReturnType<typeof start>>;
   let name = "";
   await withHarness(session, async (h) => {
-    put(h, s.files);
+    put(h, s.files, projects);
     await h.sessionStart();
     name = agentName(s.call, resolve(h.cwd, s.call.cwd ?? "."));
     started = await start(h, s.call);
@@ -87,7 +101,7 @@ export async function outcome(withHarness: WithHarness, s: Scenario, agentName: 
     const env = { ...started.env, ...(process.env[POLICY] ? { [POLICY]: process.env[POLICY]! } : {}) };
     const flags = s.then.foreground.mode ? { "permission-mode": s.then.foreground.mode } : {};
     await withHarness({ userConfig: allow, cwdInHome: started.cwdInHome, env, flags, systemPrompt: tag(name) }, async (child) => {
-      put(child, { ...s.files, ...s.childFiles });
+      put(child, { ...s.files, ...s.childFiles }, projects);
       await child.sessionStart();
       await agentStart(child, name);
       result = await modeOf(child);
@@ -101,7 +115,7 @@ export async function outcome(withHarness: WithHarness, s: Scenario, agentName: 
   }
   let nested: Awaited<ReturnType<typeof start>>;
   await withHarness({ child: true, userConfig: allow, cwdInHome: started.cwdInHome, env }, async (h) => {
-    put(h, { ...s.files, ...s.childFiles });
+    put(h, { ...s.files, ...s.childFiles }, projects);
     await h.sessionStart();
     await agentStart(h, name);
     if (!s.then || !("grandchild" in s.then)) {
@@ -114,7 +128,7 @@ export async function outcome(withHarness: WithHarness, s: Scenario, agentName: 
   });
   if (!nested) return result;
   await withHarness({ child: true, userConfig: allow, cwdInHome: nested.cwdInHome, env: named(name, nested.env) }, async (h) => {
-    put(h, { ...s.files, ...s.childFiles });
+    put(h, { ...s.files, ...s.childFiles }, projects);
     await h.sessionStart();
     await agentStart(h, name);
     result = await modeOf(h);

@@ -149,7 +149,7 @@ test("INJECTION skips non-agent families: bash call input untouched", async () =
 test("AGENT per-agent override resolved parent-side: config agentModes worker→bypass under a default parent", async () => {
   await withHarness({
     flags: { "permission-mode": "default" },
-    projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
+    userConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
   }, async (h) => {
     await h.sessionStart();
     h.choices.push("Allow now"); // default parent still prompts for the spawn itself
@@ -159,11 +159,11 @@ test("AGENT per-agent override resolved parent-side: config agentModes worker→
   });
 });
 
-test("AGENT frontmatter permissionMode resolved parent-side (project .pi/agents)", async () => {
+test("AGENT frontmatter permissionMode resolved parent-side (user agent folder)", async () => {
   await withHarness({
     flags: { "permission-mode": "default" },
   }, async (h) => {
-    h.writeAgentDef("worker.md", { name: "worker", permissionMode: "acceptEdits" });
+    h.writeUserAgent("worker.md", "---\nname: worker\ndescription: d\npermissionMode: acceptEdits\n---\n");
     await h.sessionStart();
     h.choices.push("Allow now");
     const input = spawn("worker");
@@ -225,7 +225,7 @@ test("R3: default CHILD + Agent allow rule → injection resolves override > chi
   await withHarness({
     child: true,
     env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding("default") },
-    projectConfig: {
+    userConfig: {
       permissions: { allow: ["Agent(worker)"] },
       children: { agentModes: { worker: "acceptEdits" } },
     },

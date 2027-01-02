@@ -72,7 +72,7 @@ import {
   strictestModes,
   type Lookups,
 } from "./child.ts";
-import { earlierPin } from "./earlier-pins.ts";
+import { earlierPin, isPinnedByUser } from "./earlier-pins.ts";
 import {
   LAUNCH_TOOL,
   agentRules,
@@ -168,6 +168,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let evaluateOpts: EvaluateOptions = {};
   let dangerLists: RiskLists = { blockPatterns: [], dangerLabels: [] };
   let childrenKeys: Record<string, unknown> | undefined;
+  let userChildren: Record<string, unknown> | undefined;
   const watcher = new ConfigWatcher(deps.watchFn);
   let lastLoadTime = new Date(0).toISOString();
 
@@ -214,6 +215,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     };
     dangerLists = { blockPatterns: loaded.floor.blockPatterns, dangerLabels: loaded.floor.dangerLabels };
     childrenKeys = loaded.keys.children;
+    userChildren = loaded.userChildren;
     lookups.clear();
     return loaded;
   };
@@ -228,18 +230,20 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    * the called name in the session's own directory counts too, whatever
    * directory the agent runs in.
    */
-  const startMode = ({ agentName, cwd, from }: SpawnRecord, onRemoved?: (warning: string) => void) => {
-    const pin = earlierPin({ ...agentInput(agentName, from), onRemoved });
-    return { pin, mode: strictestMode(resolveChildMode({ ...agentInput(agentName, cwd), onRemoved }), pin)! };
+  const startMode = ({ agentName, cwd, from }: SpawnRecord, warn?: (warning: string) => void): PermissionMode => {
+    const warnings = { onRemoved: warn, onIgnored: warn };
+    const resolved = resolveChildMode({ ...agentInput(agentName, cwd), ...warnings });
+    return strictestMode(resolved, earlierPin({ ...agentInput(agentName, from), inherited: resolved, ...warnings }))!;
   };
   /**
    * The same under a `subagent` call's limit, which is what such a child got
    * before #23: in a batch this session's mode, for a single start the mode the
-   * earlier lookup finds, else this session's.
+   * earlier lookup finds, else this session's. A mode only a project sets does
+   * not lift that limit (#40).
    */
   const limitedMode = (start: SpawnRecord, batch: boolean): PermissionMode => {
-    const { pin, mode: own } = startMode(start);
-    return strictestMode(own, pin && !batch ? undefined : isChild ? childMode : mode)!;
+    const isLifted = !batch && isPinnedByUser(agentInput(start.agentName, start.from));
+    return strictestMode(startMode(start), isLifted ? undefined : isChild ? childMode : mode)!;
   };
   const fullName = ({ agentName, cwd }: SpawnRecord) => agentDefinition(agentInput(agentName, cwd))?.names[0] ?? agentName;
   const modesOf = (records: SpawnRecord[], modeOf: (record: SpawnRecord) => PermissionMode) =>
@@ -257,7 +261,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const records = [...spawned.values()].filter(({ cwd }) => existsSync(cwd));
     const startedAs = mergeNames(...records.filter((record) => fullName(record) !== record.agentName).map((record) => ({ [fullName(record)]: [record.agentName] })));
     return {
-      spawnedModes: modesOf(records, (record) => startMode(record).mode),
+      spawnedModes: modesOf(records, (record) => startMode(record)),
       ...(Object.keys(startedAs).length > 0 ? { startedAs } : {}),
     };
   };
@@ -282,13 +286,14 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       if (!childAgentName) return strictestMode(...Object.values(modes));
       return Object.hasOwn(modes, childAgentName) ? modes[childAgentName] : undefined;
     };
-    const strictest = childAgentName ? undefined : mine(strictestModes(configAgentModes(childrenKeys), handed?.agentModes, handed?.spawnedModes));
+    const strictest = childAgentName ? undefined : mine(strictestModes(configAgentModes(childrenKeys), configAgentModes(userChildren), handed?.agentModes, handed?.spawnedModes));
     const pins = strictest && currentMode(strictest, "strictest mode in children.agentModes or of a started agent", onRemoved);
     const resolved = resolveChildMode({
       agentName: childAgentName,
       fullNameOnly: true,
       cwd,
       children: childrenKeys,
+      userChildren,
       policyModes: handed?.agentModes,
       recorded: childAgentName ? mine(handed?.spawnedModes) : undefined,
       parentMode: handed?.mode,
@@ -297,6 +302,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       home,
       agentDir: getPiAgentDir(),
       onRemoved,
+      onIgnored: onRemoved,
     });
     const limits = [bindingMode, mine(boundModes)].map((limit) => limit && currentMode(limit, "mode inherited from the parent session", onRemoved));
     childMode = strictestMode(resolved, ...limits, startupLimit)!;
@@ -413,7 +419,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         startupWarning = warning;
       };
       startupLimit = ownProcessChild
-        ? earlierPin({ agentName: envAgentName, cwd, children: childrenKeys, home, agentDir: getPiAgentDir(), onRemoved })
+        ? earlierPin({ agentName: envAgentName, cwd, children: childrenKeys, userChildren, inherited: inheritedMode, home, agentDir: getPiAgentDir(), onRemoved, onIgnored: onRemoved })
         : mode;
       setChildMode(cwd);
     }
@@ -549,6 +555,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     agentName,
     cwd,
     children: childrenKeys,
+    userChildren,
     ...(isChild && handed ? { policyModes: handed.agentModes } : {}),
     inherited: isChild ? childMode : mode,
     home,
@@ -592,9 +599,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       : [{ agent: targets[0]!.agent, cwd: input?.cwd, async: input?.async }];
     for (const spawn of spawns) {
       const agent = agentInput(spawn.agent, spawnCwd(cwd, spawn.cwd));
-      const onRemoved = (warning: string) => warnOnce(warning, ctx);
       const start = spawn.agent ? { agentName: spawn.agent, cwd: agent.cwd, from: cwd } : undefined;
-      const own = start ? startMode(start, onRemoved).mode : agent.inherited;
+      const own = start ? startMode(start, (warning) => warnOnce(warning, ctx)) : agent.inherited;
       if (start) starts.push(start);
       const childSpawnMode = !start ? own
         : toolName === LAUNCH_TOOL ? strictestMode(own, batchLimits.get(start.agentName))!

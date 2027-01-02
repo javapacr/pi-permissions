@@ -166,6 +166,12 @@ export function boot(opts: HarnessOptions = {}) {
       writeFileSync(join(dir, file), `---\n${lines.join("\n")}\n---\n\nAgent body.\n`);
     },
 
+    /** Write an agent file into ~/.agents (user scope). */
+    writeUserAgent: (file: string, content: string) => {
+      mkdirSync(join(home, ".agents"), { recursive: true });
+      writeFileSync(join(home, ".agents", file), content);
+    },
+
     toolCall: async (toolName: string, input: Record<string, unknown>, hasUI = true) => {
       await ensureBooted();
       return handlers.get("tool_call")!({ toolName, input, toolCallId: `t${++seq}` }, makeCtx(hasUI));

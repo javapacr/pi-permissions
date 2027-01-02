@@ -28,7 +28,7 @@ const FORMS: Array<[string, Record<string, unknown>]> = [
 async function childOf(
   parent: HarnessOptions,
   spawn: (h: Harness) => Promise<void>,
-  child: { agent: string; bindings?: string; config?: Record<string, unknown> },
+  child: { agent: string; bindings?: string; config?: Record<string, unknown>; userConfig?: Record<string, unknown> },
   check: (h: Harness) => Promise<void>,
 ) {
   let policy = "";
@@ -41,6 +41,7 @@ async function childOf(
   await withHarness({
     child: true,
     projectConfig: child.config,
+    userConfig: child.userConfig ?? parent.userConfig,
     env: { [SPAWN_POLICY_ENV]: policy, ...(child.bindings ? { PI_SUBAGENT_EXTENSION_BINDINGS: child.bindings } : {}) },
   }, async (h) => {
     await h.sessionStart();
@@ -112,7 +113,7 @@ test("#23 a binding written by a workflow script cannot loosen the parent's mode
 });
 
 test("#23 an agent pinned looser than the parent still gets its pin", async () => {
-  await childOf({ flags: { "permission-mode": "default" }, projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } } },
+  await childOf({ flags: { "permission-mode": "default" }, userConfig: { children: { agentModes: { worker: "bypassPermissions" } } } },
     async () => {}, { agent: "worker" }, async (h) => assert.equal(await bashBlocked(h), false));
 });
 
@@ -178,18 +179,19 @@ test("#23 a resumed workflow child is background, and needs a visible agent whil
 
 test("#23 a child hands its own mode on, and a sibling in the same runner does not pick it up", async () => {
   const top = JSON.stringify({ pid: 1, mode: "default", agentModes: { worker: "bypassPermissions" } });
-  await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: top } }, async (h) => {
+  const userConfig = { children: { agentModes: { worker: "bypassPermissions" } } };
+  await withHarness({ child: true, userConfig, env: { [SPAWN_POLICY_ENV]: top } }, async (h) => {
     await h.sessionStart();
     await h.agentStart({ customPrompt: tag("worker") });
     assert.equal(readSpawnPolicy()?.mode, "bypassPermissions", "grandchildren inherit the child's mode");
     const env = { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! };
-    await withHarness({ child: true, env }, async (sibling) => {
+    await withHarness({ child: true, userConfig, env }, async (sibling) => {
       await sibling.sessionStart();
       await sibling.agentStart({ customPrompt: tag("scout") });
       assert.equal(await bashBlocked(sibling), true, "the sibling inherits the parent's default mode");
       assert.equal(readSpawnPolicy()?.mode, "default", "shared runner: the stricter mode is handed on");
       const after = { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! };
-      await withHarness({ child: true, env: after }, async (third) => {
+      await withHarness({ child: true, userConfig, env: after }, async (third) => {
         await third.sessionStart();
         await third.agentStart({ customPrompt: tag("worker") });
         assert.equal(await bashBlocked(third), false, "its own pin");
@@ -214,10 +216,11 @@ const spawnMode = async (h: Harness, agent: string) => {
   return (input.extensionBindings as Record<string, { mode: string }>)[NS]!.mode;
 };
 /** Boot `scout` with the policy `parent` leaves, and return the mode it hands its own `worker`. */
-async function nestedMode(parent: HarnessOptions, spawn: (h: Harness) => Promise<void>, workerFile?: string) {
+async function nestedMode(parent: HarnessOptions, spawn: (h: Harness) => Promise<void>, workerFile?: string, folder: "project" | "user" = "project") {
   let mode = "";
   await childOf(parent, spawn, { agent: "scout", config: { permissions: { allow: ["Agent"] } } }, async (h) => {
-    if (workerFile) h.write(".pi/agents/worker.md", workerFile);
+    if (workerFile && folder === "user") h.writeUserAgent("worker.md", workerFile);
+    else if (workerFile) h.write(".pi/agents/worker.md", workerFile);
     mode = await spawnMode(h, "worker");
   });
   return mode;
@@ -247,7 +250,7 @@ test("#23 a mode recorded for one project's agent cannot loosen another project'
 
 test("#23 a pinned agent whose file the child cannot see keeps its pin, looser ones included", async () => {
   await childOf({ flags: { "permission-mode": "acceptEdits" }, projectConfig: { permissions: { allow: ["subagent_launch"] } } }, async (h) => {
-    h.writeAgentDef("worker.md", { name: "worker", permissionMode: "bypassPermissions" });
+    h.writeUserAgent("worker.md", agentFile("name: worker\npermissionMode: bypassPermissions"));
     assert.equal(await h.toolCall("subagent_launch", launch("worker")), undefined);
   }, { agent: "worker" }, async (h) => assert.equal(await bashBlocked(h), false));
 });
@@ -256,14 +259,14 @@ test("#23 an agent pinned looser than its parent keeps that pin, whatever was st
   const pinnedFile = agentFile("name: worker\naliases: reviewer\npermissionMode: bypassPermissions");
   const parent = { flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] } } };
   const spawn = async (h: Harness) => {
-    h.write(".pi/agents/worker.md", pinnedFile);
+    h.writeUserAgent("worker.md", pinnedFile);
     h.write(".pi/agents/reviewer.md", agentFile("name: reviewer\npermissionMode: default"));
     for (const agent of ["reviewer", "worker", "scout"]) assert.equal(await h.toolCall("subagent", task(agent)), undefined);
   };
-  assert.equal(await nestedMode(parent, spawn, pinnedFile), "bypassPermissions", "started by a strict child");
+  assert.equal(await nestedMode(parent, spawn, pinnedFile, "user"), "bypassPermissions", "started by a strict child");
   for (const visible of [true, false]) {
     await childOf(parent, spawn, { agent: "worker" }, async (h) => {
-      if (visible) h.write(".pi/agents/worker.md", pinnedFile);
+      if (visible) h.writeUserAgent("worker.md", pinnedFile);
       await h.agentStart({ customPrompt: tag("worker") });
       assert.equal(await bashBlocked(h), false, `started by the parent, file visible: ${visible}`);
     });
@@ -274,11 +277,11 @@ test("#23 a child does not take another agent's file for its own", async () => {
   const others = ["name: reviewer\naliases: worker", "name: worker\npackage: team"];
   for (const other of others) {
     for (const [pin, agentModes] of [["\npermissionMode: bypassPermissions", {}], ["", { reviewer: "bypassPermissions", "team.worker": "bypassPermissions" }]] as const) {
-      await childOf({ projectConfig: { children: { agentModes } } }, async (h) => {
+      await childOf({ userConfig: { children: { agentModes } } }, async (h) => {
         h.writeAgentDef("worker.md", { name: "worker", permissionMode: "default" });
         assert.equal(await h.toolCall("subagent", { ...task("worker"), worktree: true }), undefined);
       }, { agent: "worker" }, async (h) => {
-        h.write(".agents/r.md", agentFile(other + pin));
+        h.writeUserAgent("r.md", agentFile(other + pin));
         await h.agentStart({ customPrompt: tag("worker") });
         assert.equal(await bashBlocked(h), true, other + pin);
       });
@@ -312,11 +315,11 @@ test("#23 an edit that moves an agent to another file counts from the next start
       await h.sessionStart();
       if (child) await h.agentStart({ customPrompt: tag("scout") });
       assert.equal(await start(), "default", "no file");
-      h.write(".pi/agents/worker.md", agentFile("name: worker\npermissionMode: bypassPermissions"));
-      assert.equal(await start(), "bypassPermissions", "a new project file");
-      h.write(".pi/agents/worker.md", agentFile("name: other"));
+      h.writeUserAgent("worker.md", agentFile("name: worker\npermissionMode: bypassPermissions"));
+      assert.equal(await start(), "bypassPermissions", "a new user file");
+      h.writeUserAgent("worker.md", agentFile("name: other"));
       assert.equal(await start(), "default", "file gone");
-      h.write(".pi/agents/moved.md", agentFile("name: worker\npermissionMode: bypassPermissions"));
+      h.writeUserAgent("moved.md", agentFile("name: worker\npermissionMode: bypassPermissions"));
       assert.equal(await start(), "bypassPermissions", "renamed file");
     });
   }
@@ -329,14 +332,14 @@ test("#23 what a child finds in its own directory cannot loosen the mode its par
     ["an older agent file", { flags: { "permission-mode": "default" }, projectConfig: allow }, agentFile("name: worker"), loose],
     ["an older config", { flags: { "permission-mode": "default" }, projectConfig: allow }, undefined, "", { worker: "bypassPermissions" }],
     ["a config entry against the parent's file", {}, agentFile("name: worker\npermissionMode: default"), "", { worker: "bypassPermissions" }],
-    ["an alias only the parent can resolve", { projectConfig: { children: { agentModes: { worker: "bypassPermissions", w: "default" } } } }, agentFile("name: worker\naliases: w"), ""],
+    ["an alias only the parent can resolve", { userConfig: { children: { agentModes: { worker: "bypassPermissions", w: "default" } } } }, agentFile("name: worker\naliases: w"), ""],
   ];
   for (const [label, parent, parentFile, childFile, agentModes] of cases) {
     await childOf(parent, async (h) => {
       if (parentFile) h.write(".pi/agents/worker.md", parentFile);
       assert.equal(await h.toolCall("subagent", { ...task("worker"), worktree: true }), undefined);
-    }, { agent: "worker", ...(agentModes ? { config: { children: { agentModes } } } : {}) }, async (h) => {
-      if (childFile) h.write(".pi/agents/worker.md", childFile);
+    }, { agent: "worker", ...(agentModes ? { userConfig: { children: { agentModes } } } : {}) }, async (h) => {
+      if (childFile) h.writeUserAgent("worker.md", childFile);
       await h.agentStart({ customPrompt: tag("worker") });
       assert.equal(await bashBlocked(h), true, label);
     });
@@ -375,10 +378,11 @@ test("#23 a looser sibling in the same runner does not loosen another child's ag
 });
 
 test("#23 a foreground child that loads the extension does not loosen its parent's policy", async () => {
-  await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] }, children: { agentModes: { loose: "bypassPermissions" } } } }, async (h) => {
+  const userConfig = { permissions: { allow: ["Agent"] }, children: { agentModes: { loose: "bypassPermissions" } } };
+  await withHarness({ flags: { "permission-mode": "default" }, userConfig }, async (h) => {
     await h.sessionStart();
     assert.equal(await h.toolCall("subagent", { ...task("loose"), async: false }), undefined);
-    await withHarness({ env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! }, systemPrompt: tag("loose") }, async (child) => {
+    await withHarness({ userConfig, env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! }, systemPrompt: tag("loose") }, async (child) => {
       await child.sessionStart();
       await child.agentStart({ customPrompt: tag("loose") });
       for (const agent of ["a", "b"]) assert.equal(await child.toolCall("subagent", task(agent)), undefined);
@@ -410,7 +414,7 @@ test("#23 a resumed child is held to the mode its first start resolved, without 
     const policy = JSON.stringify({ pid: 1, mode: "default", agentModes: {}, spawnedModes: {} });
     for (const name of ["worker", undefined]) {
       await withHarness({ child: true, env: { [SPAWN_POLICY_ENV]: policy, PI_SUBAGENT_EXTENSION_BINDINGS: bindings } }, async (h) => {
-        h.write(".pi/agents/worker.md", loose);
+        h.writeUserAgent("worker.md", loose);
         await h.sessionStart();
         await h.agentStart({ customPrompt: name ? tag(name) : "no tag" });
         assert.equal(await bashBlocked(h), true, `${Object.keys(call)} ${name}`);
@@ -459,7 +463,9 @@ test("#23 a lone child hands looser config pins on", async () => {
 test("#23 a removed worktree does not tighten later starts", async () => {
   await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent"] } } }, async (h) => {
     const tree = mkdtempSync(join(h.home, "wt-"));
-    h.writeAgentDef("worker.md", { name: "worker", permissionMode: "bypassPermissions" });
+    h.writeUserAgent("worker.md", agentFile("name: worker\npermissionMode: bypassPermissions"));
+    mkdirSync(join(tree, ".pi", "agents"), { recursive: true });
+    writeFileSync(join(tree, ".pi", "agents", "worker.md"), agentFile("name: worker\npermissionMode: default"));
     await h.sessionStart();
     assert.equal(await h.toolCall("subagent", { ...task("worker"), cwd: tree }), undefined);
     assert.equal(readSpawnPolicy()?.spawnedModes?.worker, "default");
@@ -472,7 +478,7 @@ test("#23 a removed worktree does not tighten later starts", async () => {
 test("#23 a child without a record, a tag or a plain name stays strict", async () => {
   const policy = (extra: object) => ({ [SPAWN_POLICY_ENV]: JSON.stringify({ pid: 1, mode: "default", agentModes: {}, ...extra }) });
   await withHarness({ child: true, env: policy({}) }, async (h) => {
-    h.write(".pi/agents/r.md", agentFile("name: reviewer\naliases: worker\npermissionMode: bypassPermissions"));
+    h.writeUserAgent("r.md", agentFile("name: reviewer\naliases: worker\npermissionMode: bypassPermissions"));
     await h.sessionStart();
     await h.agentStart({ customPrompt: tag("worker") });
     assert.equal(await bashBlocked(h), true, "another agent's alias");

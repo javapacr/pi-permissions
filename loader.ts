@@ -111,6 +111,7 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 	}
 
 	let userMode = DEFAULT_MODE;
+	let userChildren: LoadedConfig["userChildren"];
 	for (const scopeSpec of fileScopes) {
 		const file = files.get(scopeSpec.scope)!;
 		if (file.kind === "absent") continue;
@@ -118,6 +119,7 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 		if (scopeSpec.scope === "pi-user") {
 			parsed.issues.push(...resolved.issues.map((issue) => ({ ...issue, file: scopeSpec.file })));
 			userMode = normalizeMode(parsed.keys?.defaultMode);
+			userChildren = parsed.keys?.children;
 		} else if (file.kind === "root" && file.root.useDefaults !== undefined) {
 			parsed.issues.push({
 				spec: "useDefaults",
@@ -130,7 +132,7 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 		absorb(scopeSpec, parsed);
 	}
 
-	return { rules, issues, sources, keys, floor, useDefaults: resolved.useDefaults };
+	return { rules, issues, sources, keys, userChildren, floor, useDefaults: resolved.useDefaults };
 }
 
 /** D10: `false` = both off; `true`/absent = both on; object = per switch, a missing key is on. */

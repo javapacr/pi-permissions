@@ -8,15 +8,15 @@
 
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { configAgentModes, currentMode, FILES_ON_DISK, getPiAgentDirSafe, once, readDefinition, validModeOrUndefined, type AgentFiles, type AgentOverrideInput } from "./child.ts";
-import type { PermissionMode } from "./modes.ts";
+import { configAgentModes, currentMode, FILES_ON_DISK, getPiAgentDirSafe, ignoredWarning, once, readDefinition, userOnly, validModeOrUndefined, type AgentFiles, type AgentOverrideInput, type ResolveModeInput } from "./child.ts";
+import { strictestMode, type PermissionMode } from "./modes.ts";
 
 export function agentDirs(input: AgentOverrideInput): string[] {
   const home = input.home ?? homedir();
   const agentDir = getPiAgentDirSafe(input.agentDir);
   const dirs: string[] = [];
   for (let dir = input.cwd; ; dir = dirname(dir)) {
-    dirs.push(join(dir, ".pi", "agents"), join(dir, ".agents"));
+    if (!input.isUserOnly || dir === home) dirs.push(join(dir, ".pi", "agents"), join(dir, ".agents"));
     if (dir === home || dirname(dir) === dir) break;
   }
   dirs.push(join(home, ".agents"), join(agentDir, "agents"), join(agentDir, "npm", "node_modules", "pi-subagents", "agents"));
@@ -38,7 +38,7 @@ export function pinNames(entry: string, fields: Record<string, string>): Array<s
 }
 
 function filePin(input: AgentOverrideInput, agentName: string): PermissionMode | undefined {
-  const dirs = once(input.lookups, `earlier ${input.cwd}`, () => agentDirs(input).map((dir) => ({ dir, entries: definitionEntries(dir, input.files) })));
+  const dirs = once(input.lookups, `${input.isUserOnly ? "user " : ""}earlier ${input.cwd}`, () => agentDirs(input).map((dir) => ({ dir, entries: definitionEntries(dir, input.files) })));
   for (const { dir, entries } of dirs) {
     for (const entry of new Set([`${agentName}.md`, ...entries])) {
       const fields = readDefinition(join(dir, entry), input);
@@ -50,8 +50,10 @@ function filePin(input: AgentOverrideInput, agentName: string): PermissionMode |
   return undefined;
 }
 
+type PinInput = AgentOverrideInput & Pick<ResolveModeInput, "inherited" | "onRemoved" | "onIgnored">;
+
 /** The mode set for exactly this name in config, else in the first file that matches it; undefined when none is. */
-export function earlierPin(input: AgentOverrideInput & { onRemoved?: (warning: string) => void }): PermissionMode | undefined {
+export function lookUpPin(input: PinInput): PermissionMode | undefined {
   const { agentName } = input;
   if (!agentName) return undefined;
   const config = configAgentModes(input.children);
@@ -59,4 +61,22 @@ export function earlierPin(input: AgentOverrideInput & { onRemoved?: (warning: s
   if (configured) return currentMode(configured, `children.agentModes.${agentName}`, input.onRemoved);
   const pinned = filePin(input, agentName);
   return pinned && currentMode(pinned, `permissionMode of agent ${agentName}`, input.onRemoved);
+}
+
+/**
+ * lookUpPin, held to what the user's own settings alone give: a project can only
+ * tighten (#40). `inherited`: the mode the agent has without a pin.
+ */
+export function earlierPin(input: PinInput): PermissionMode | undefined {
+  const merged = lookUpPin(input);
+  const pin = strictestMode(merged, lookUpPin(userOnly(input)));
+  const unlimited = strictestMode(merged, input.inherited ?? "bypassPermissions")!;
+  const limited = strictestMode(unlimited, pin)!;
+  if (limited !== unlimited) input.onIgnored?.(ignoredWarning(input.agentName, unlimited, limited));
+  return pin;
+}
+
+/** Whether the user set a mode for this name, and no project file without one hides it. */
+export function isPinnedByUser(input: PinInput): boolean {
+  return lookUpPin(userOnly(input)) !== undefined && lookUpPin(input) !== undefined;
 }

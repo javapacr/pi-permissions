@@ -196,7 +196,7 @@ test("old config: an override that beats the removed inherited mode raises no wa
   const seen: string[] = [];
   const mode = resolveChildMode({
     agentName: "worker", cwd: "/nonexistent-21", home: "/nonexistent-21", agentDir: "/nonexistent-21",
-    children: { agentModes: { worker: "acceptEdits" } }, inherited: OLD, onRemoved: (w) => seen.push(w),
+    children: { agentModes: { worker: "acceptEdits" } }, userChildren: { agentModes: { worker: "acceptEdits" } }, inherited: OLD, onRemoved: (w) => seen.push(w),
   });
   assert.equal(mode, "acceptEdits");
   assert.deepEqual(seen, []);

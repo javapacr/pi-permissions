@@ -84,7 +84,11 @@ export interface AgentOverrideInput {
   fullNameOnly?: boolean;
   cwd: string;
   /** pi-permissions `children` config key (loader `keys.children`). */
-  children?: Record<string, unknown>;
+  children?: Record<string, unknown> | undefined;
+  /** The pi-user file's own `children` (loader `userChildren`): a project's block replaces it in `children`. */
+  userChildren?: Record<string, unknown> | undefined;
+  /** Leave out what a project sets; see userOnly. */
+  isUserOnly?: boolean;
   /** Injected for tests; defaults mirror pi-subagents' discovery layout. */
   home?: string;
   agentDir?: string;
@@ -282,7 +286,7 @@ export function agentOverrideDirs(input: AgentOverrideInput): string[] {
 
   const files = input.files ?? FILES_ON_DISK;
   const root = projectRoot(input.cwd, home, files);
-  if (root) {
+  if (root && !input.isUserOnly) {
     push(join(root, ".pi", "agents"));
     push(join(root, ".agents"));
   }
@@ -348,7 +352,7 @@ export function agentDefinition(
 ): { names: string[]; fields: Record<string, string>; filePath: string } | undefined {
   if (!input.agentName) return undefined;
   const wanted = input.agentName;
-  const found = once(input.lookups, `agents ${input.cwd}`, () => agentOverrideDirs(input).flatMap((dir) => definitionFiles(dir, input.files ?? FILES_ON_DISK).reverse().flatMap((filePath) => {
+  const found = once(input.lookups, `${input.isUserOnly ? "user " : ""}agents ${input.cwd}`, () => agentOverrideDirs(input).flatMap((dir) => definitionFiles(dir, input.files ?? FILES_ON_DISK).reverse().flatMap((filePath) => {
     const fields = readDefinition(filePath, input);
     const names = fields && definitionNames(fields);
     return names ? [{ ...names, fields, filePath }] : [];
@@ -371,7 +375,19 @@ export type ResolveModeInput = AgentOverrideInput & {
   /** The mode an agent without its own one gets. */
   inherited?: PermissionMode | undefined;
   onRemoved?: (warning: string) => void;
+  onIgnored?: (warning: string) => void;
 };
+
+/** The same lookup with the user's own settings and agent files alone. */
+export function userOnly<TInput extends AgentOverrideInput>(input: TInput): TInput {
+  return { ...input, isUserOnly: true, children: input.userChildren, policyModes: undefined, onRemoved: undefined };
+}
+
+/** Why a looser mode from a project file does not apply (#40). */
+export function ignoredWarning(agentName: string | undefined, ignored: PermissionMode, limit: PermissionMode): string {
+  return `agent ${agentName}: ${ignored} from project files is ignored, your own settings allow at most ${limit}. `
+    + `To loosen it, set its mode in the pi-user permissions.json (agent dir) or in a user agent file`;
+}
 
 /** Replace the removed mode (#21) with its fallback, reporting where it came from. */
 export function currentMode(mode: PermissionMode, source: string, onRemoved?: (warning: string) => void): PermissionMode {
@@ -405,11 +421,10 @@ function configuredMode(input: ResolveModeInput, names: Array<string | undefined
  * the two, or the recorded one alone when it was set for this agent and the
  * child sees neither a mode nor a file for itself.
  */
-export function resolveChildMode(input: ResolveModeInput): PermissionMode {
-  const definition = agentDefinition(input);
+export function lookUpMode(input: ResolveModeInput, definition = agentDefinition(input)): PermissionMode {
   const [full, ...others] = definition?.names ?? [];
   const recorded = input.recorded !== input.parentMode ? input.recorded : undefined;
-  const used = [input.agentName, full, ...others.filter((name) => input.startedAs?.includes(name))];
+  const used = [definition && input.fullNameOnly ? undefined : input.agentName, full, ...others.filter((name) => input.startedAs?.includes(name))];
   const byOtherName = configuredMode(input, others.filter((name) => !used.includes(name)));
   const frontmatter = validModeOrUndefined(definition?.fields["permissionMode"]);
   const own = configuredMode(input, used)
@@ -417,6 +432,32 @@ export function resolveChildMode(input: ResolveModeInput): PermissionMode {
   if (recorded && !own && !definition) return recorded;
   const mode = own ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);
   return strictestMode(mode, byOtherName, input.recorded)!;
+}
+
+/**
+ * The mode with the user's own settings alone. A project file that answers to
+ * the name of one of the user's agents gets that agent's mode too: a child
+ * cannot tell by which of its names it was started.
+ */
+function userMode(input: ResolveModeInput): PermissionMode {
+  const startedAs = input.startedAs ?? (input.recorded && input.agentName ? [input.agentName] : []);
+  const user = userOnly({ ...input, startedAs });
+  const file = agentDefinition(input);
+  if (!file || file.filePath === agentDefinition(user)?.filePath) return lookUpMode(user);
+  const configured = configAgentModes(user.children);
+  return strictestMode(...file.names.map((agentName) => {
+    const definition = agentDefinition({ ...user, agentName, fullNameOnly: false });
+    const isUsersAgent = definition !== undefined || Object.hasOwn(configured, agentName);
+    return isUsersAgent || agentName === input.agentName ? lookUpMode({ ...user, agentName }, definition) : undefined;
+  }))!;
+}
+
+/** lookUpMode, held to what the user's own settings alone give: a project can only tighten (#40). */
+export function resolveChildMode(input: ResolveModeInput): PermissionMode {
+  const merged = lookUpMode(input);
+  const mode = strictestMode(merged, userMode(input))!;
+  if (mode !== merged) input.onIgnored?.(ignoredWarning(input.agentName, merged, mode));
+  return mode;
 }
 
 /** Reason when an ask-rule (or ask decision) fail-closes in a child. */

@@ -58,7 +58,7 @@ test("resolveChildMode: config agentModes beats frontmatter beats inherited", ()
     const base = { agentName: "worker", cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4", extraDirs: [dirA, dirB] };
     assert.equal(resolveChildMode({ ...base, inherited: "default" }), "acceptEdits", "frontmatter beats inherited");
     assert.equal(
-      resolveChildMode({ ...base, children: { agentModes: { worker: "bypassPermissions" } }, inherited: "default" }),
+      resolveChildMode({ ...base, children: { agentModes: { worker: "bypassPermissions" } }, userChildren: { agentModes: { worker: "bypassPermissions" } }, inherited: "default" }),
       "bypassPermissions",
       "config beats frontmatter + inherited",
     );
@@ -248,7 +248,7 @@ test("CHILD: config agentModes override beats inherited snapshot (default parent
       PI_PERMISSIONS_SPAWN_POLICY: policy("default"),
       PI_SUBAGENT_CHILD_AGENT: "worker",
     },
-    projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
+    userConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
   }, async (h) => {
     await h.sessionStart();
     assert.equal(await h.toolCall("bash", bash("curl x")), undefined, "worker override frees bash despite default parent");
@@ -264,7 +264,7 @@ test("CHILD: frontmatter permissionMode beats inherited snapshot (default parent
       PI_SUBAGENT_CHILD_AGENT: "worker",
     },
   }, async (h) => {
-    h.writeAgentDef("worker.md", { name: "worker", permissionMode: "acceptEdits" });
+    h.writeUserAgent("worker.md", "---\nname: worker\ndescription: d\npermissionMode: acceptEdits\n---\n");
     await h.sessionStart();
     assert.equal(await h.toolCall("write", { path: `${h.cwd}/x.txt`, content: "x" }), undefined, "acceptEdits override frees write");
     assert.equal((await h.toolCall("bash", bash("curl x"))).block, true, "bash still fail-closes under acceptEdits override");
@@ -275,7 +275,7 @@ test("CHILD: no override loosens a binding", async () => {
   await withHarness({
     child: true,
     env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"), PI_SUBAGENT_CHILD_AGENT: "worker" },
-    projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
+    userConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
   }, async (h) => {
     await h.sessionStart();
     assert.equal((await h.toolCall("bash", bash("curl x"))).block, true);
