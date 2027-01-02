@@ -45,7 +45,7 @@ In `default` and `acceptEdits` mode these `bash` commands run without a prompt a
 
 `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `find`, `du`, `stat`, `pwd`, `echo`, `which`, `git status`, `git log`, `git rev-parse`, `git ls-files`
 
-`git diff` and `git show` always prompt, and so does every form of `git log` that can print file content, such as `-p`, `--patch` and `-U`. A protected file in git's history can't always be recognised ([#56](https://github.com/javapacr/pi-permissions/issues/56)).
+`git diff` and `git show` are not on the list and prompt unless an allow rule matches. So does every form of `git log` that can print file content, such as `-p`, `--patch` and `-U`. A protected file in git's history can't always be recognised ([#56](https://github.com/javapacr/pi-permissions/issues/56)).
 
 You can join them with `|`, `&&`, `||` and `;`. Every part must be on the list. The list cannot be extended; use an allow rule for other commands.
 
