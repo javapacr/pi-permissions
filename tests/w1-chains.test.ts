@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
 import { test } from "node:test";
 import { matchBashRule } from "../rules/bash.ts";
 import { withHarness, type Harness } from "./harness.ts";
@@ -46,6 +47,33 @@ const MORE_RM_COMMANDS = [
 	"find . -okdir rm -rf {} +",
 	"bash <<EOF\ncd x && rm -rf y\nEOF",
 	"/bin/rm -rf 'a\nb'",
+	"cd x && sudo -p '' rm -rf y",
+	"cd x && sudo -p 'a b' rm -rf y",
+	"cd x && sudo FOO='a b' rm -rf y",
+	"cd x && sudo -p '\\'' rm -rf y",
+	"/usr/bin/sudo rm -rf y",
+	"cd x && /usr/bin/sudo -u root rm -rf y",
+	"find . -exec sudo rm -rf {} +",
+	"find . -exec sudo -u root /bin/rm -fr {} \\;",
+	"find . -ok rm -rf {} +",
+	"find . -okdir rm -rf {} +",
+	"doas rm -rf y",
+	"nice -n 5 rm -rf y",
+	"ionice -c 3 rm -rf y",
+	"timeout 5 rm -rf y",
+	"gtimeout 5 rm -rf y",
+	"stdbuf -oL rm -rf y",
+	"setsid rm -rf y",
+	"exec rm -rf y",
+	"caffeinate -i rm -rf y",
+	"flock /l rm -rf y",
+	"chroot /r rm -rf y",
+	"/usr/bin/command rm -rf y",
+	"/usr/bin/builtin rm -rf y",
+	"watch rm -rf y",
+	// Accepted false positives, named in the README.
+	"git ls-files | xargs grep 'rm -rf'",
+	"rg -t sh 'rm -rf' .",
 ];
 
 const ORDINARY = [
@@ -64,6 +92,10 @@ const ORDINARY = [
 	"rm -- -rf",
 	"cd x && rm -r y",
 	"gh pr view 1",
+	"sudo bash -c 'echo not rm -rf x'",
+	"find . -exec echo sudo rm -rf {} +",
+	"cd x && sudo -p rm -r y",
+	`sudo bash -c "echo ${"a ".repeat(70)}"`,
 ];
 
 async function assertPrompts(h: Harness, commands: string[]): Promise<void> {
@@ -95,6 +127,33 @@ test("W1-101 a gh pr merge ask rule does not prompt for ordinary mentions of it"
 	}
 });
 
+test("W1-101 rules match the words of a command, and its file name in either case", () => {
+	const cases: Array<[string, string]> = [
+		["Rscript *", "/usr/bin/Rscript a"],
+		["Rscript *", "cd x && /usr/bin/Rscript a"],
+		["gh pr merge *", "gh 2>/dev/null pr merge 1"],
+		["rm -fr *", "cd x && rm -fr y"],
+		["rm -rf -v y", "rm -rfv y"],
+		["rm -rf -- y", "cd x && rm -fr -- y"],
+		[`rm -rf ${homedir()}/x`, "cd x && rm -rf ~/x"],
+	];
+	for (const [pattern, command] of cases) {
+		assert.equal(matchBashRule(pattern, command, { normalize: true }), true, `${pattern} <- ${command}`);
+	}
+	const script = `sudo bash -c "echo ${"a ".repeat(70)}"`;
+	assert.equal(matchBashRule("gh pr merge *", script, { normalize: true }), false, script);
+});
+
+test("W1-102 a rule written with ~ is enough on its own to block", async () => {
+	const userConfig = { ...NO_SEEDS, permissions: { deny: ["Bash(rm -rf ~/x)"] } };
+	await withHarness({ flags: BYPASS, userConfig }, async (h) => {
+		await h.sessionStart();
+		const verdict = await h.toolCall("bash", bash("cd x && rm -rf ~/x"));
+		assert.equal(verdict?.block, true);
+		assert.ok(verdict.reason.includes("Bash(rm -rf ~/x)"), verdict.reason);
+	});
+});
+
 test("W1-102 a deny rule blocks the same commands and the reason names the rule", async () => {
 	const deny = ["Bash(rm -rf *)", "Bash(./deploy.sh *)", "Bash(Rscript *)", "Bash(rm -rf ~/x)"];
 	const cases: Array<[string, string]> = [
@@ -122,12 +181,16 @@ test("W1-103 a command too complex to read matches every ask and deny rule", asy
 		`env ${"a ".repeat(65)}`,
 		`command ls ${"a ".repeat(65)}`,
 		`find . ${"-exec a ".repeat(65)}`,
+		`cd x && ${"sudo -h ".repeat(100)}ls`,
+		`sudo env ${"a ".repeat(65)}`,
+		`env ${"a ".repeat(60)}${"x".repeat(100_000)}`, // forms past the size cap
 	];
 	for (const command of tooComplex) {
 		assert.equal(matchBashRule("gh pr merge *", command, { normalize: true }), true, command);
 		assert.equal(matchBashRule("gh pr merge *", command), false, command);
 	}
 	assert.equal(matchBashRule("gh pr merge *", `env ${"a ".repeat(64)}`, { normalize: true }), false, "within the bound");
+	assert.equal(matchBashRule("gh pr merge *", `env ${"a ".repeat(60)}${"x".repeat(10_000)}`, { normalize: true }), false, "under the size cap");
 	assert.equal(matchBashRule("gh pr merge *", `ls ${"a ".repeat(500)}`, { normalize: true }), false, "no wrapper");
 
 	for (const [action, isBlocked] of [["ask", false], ["deny", true]] as const) {

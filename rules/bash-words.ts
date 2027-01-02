@@ -1,18 +1,22 @@
 /**
  * The word-level side of deny/ask bash matching: every command inside a chain
  * or a wrapper, as the shell would see its words. `rules/bash.ts` imports this
- * file and this file imports its `normalise`; neither calls the other while
+ * file and this file imports its `peeledStarts`; neither calls the other while
  * loading, so the cycle is harmless.
  */
 
 import { homedir } from "node:os";
+import { basename } from "node:path";
 import { commandIndex, commandName, readShell, SHELLS, TooComplexError, unmask, type ShellWord } from "../shell-words.ts";
-import { normalise } from "./bash.ts";
+import { peeledStarts } from "./bash.ts";
 
 /** Words after a wrapper (or `-exec`s of one find) that are each read as a command start. */
 const MAX_LATER_WORDS = 64;
 
-/** Commands that run a command given in their arguments. `sudo` is `normalise`'s job. */
+/** Total length of all forms built for one command line; bounds the time and memory they take. */
+const MAX_FORM_CHARS = 4_000_000;
+
+/** Commands that run a command given in their arguments. `sudo` is `peeledStarts`' job. */
 const WRAPPERS = new Set([
 	...SHELLS,
 	"env", "doas", "nice", "ionice", "nohup", "timeout", "gtimeout", "stdbuf", "setsid",
@@ -28,7 +32,7 @@ const FIND_EXEC = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
  * is too complex to read, so every rule must match it.
  */
 export function wordForms(command: string): string[] | undefined {
-	const forms = new Set<string>();
+	const forms: Forms = { texts: new Set(), chars: 0 };
 	try {
 		// "~" keeps `~` as a rule writes it; the real home matches absolute rules.
 		for (const home of ["~", homedir()]) {
@@ -40,53 +44,81 @@ export function wordForms(command: string): string[] | undefined {
 		if (error instanceof TooComplexError) return undefined;
 		throw error;
 	}
-	return [...forms];
+	return [...forms.texts];
 }
 
+/** The forms of one command line, and the length of all built, repeats included. */
+type Forms = { texts: Set<string>; chars: number };
+
 /** False when the command is past a bound. */
-function addSimpleCommand(forms: Set<string>, words: ShellWord[]): boolean {
+function addSimpleCommand(forms: Forms, words: ShellWord[]): boolean {
 	const at = commandIndex(words);
 	if (at < 0) return true;
 	const isWrapperSkipped = words.slice(0, at).some((w) => w.redirect === undefined && SKIPPED_WRAPPERS.has(w.text));
 	const args = words.slice(at).filter((w) => w.redirect === undefined).map((w) => unmask(w.text));
-	if (!addStarts(forms, args, isWrapperSkipped)) return false;
-	// One line, so that only `sudo`/`VAR=` peeling yields other forms: a line of a
-	// quoted argument is not a command position.
-	const joined = args.join(" ").replace(/\s+/g, " ").trim();
-	const peeled = normalise(joined);
-	if (peeled.overflow) return false;
-	// `joined` itself was read above, with its quoted words still whole.
-	return peeled.forms.every((form) => form === joined || addStarts(forms, form.split(" "), false));
+	return addStarts(forms, args, isWrapperSkipped);
 }
 
-/** Add the forms of every command that `args` may start. */
-function addStarts(forms: Set<string>, args: string[], isWrapperSkipped: boolean): boolean {
-	const starts = new Set([0]);
-	if (commandName(args[0]!) === "find") {
-		for (let i = 1; i < args.length - 1; i++) {
-			if (FIND_EXEC.has(args[i]!)) starts.add(i + 1);
+/**
+ * Add the forms of every command that `args` may start: past `sudo`/`VAR=`
+ * prefixes, at `find`'s `-exec` words and at every word after a wrapper, each
+ * of which may lead to more.
+ */
+function addStarts(forms: Forms, args: string[], isWrapperSkipped: boolean): boolean {
+	if (isWrapperSkipped && args.length > MAX_LATER_WORDS) return false;
+	const pending = isWrapperSkipped ? [...args.keys()] : [0];
+	const seen = new Set<number>();
+	// Peeling is transitive, so what one peel reached needs none of its own.
+	const peeled = new Set<number>();
+	// The loop also visits what it appends to `pending`.
+	for (const at of pending) {
+		if (seen.has(at)) continue;
+		seen.add(at);
+		if (!addCommand(forms, args.slice(at))) return false;
+		if (!peeled.has(at)) {
+			const starts = peeledStarts(args.slice(at));
+			if (starts === undefined) return false;
+			for (const start of starts) {
+				peeled.add(at + start);
+				pending.push(at + start);
+			}
 		}
-		if (starts.size > MAX_LATER_WORDS + 1) return false;
+		const name = commandName(args[at]!);
+		if (name === "find") {
+			let execs = 0;
+			for (let i = at + 1; i < args.length - 1; i++) {
+				if (!FIND_EXEC.has(args[i]!)) continue;
+				if (++execs > MAX_LATER_WORDS) return false;
+				pending.push(i + 1);
+			}
+		}
+		if (WRAPPERS.has(name)) {
+			if (args.length - 1 - at > MAX_LATER_WORDS) return false;
+			for (let i = at + 1; i < args.length; i++) pending.push(i);
+		}
 	}
-	const wrapperAt = isWrapperSkipped ? -1 : [...starts].find((i) => WRAPPERS.has(commandName(args[i]!)));
-	if (wrapperAt !== undefined) {
-		if (args.length - 1 - wrapperAt > MAX_LATER_WORDS) return false;
-		for (let i = wrapperAt + 1; i < args.length; i++) starts.add(i);
-	}
-	for (const start of starts) addCommand(forms, args.slice(start));
 	return true;
 }
 
-/** The head as written and as a lowercased basename, each also with `rm` flags merged. */
-function addCommand(forms: Set<string>, [head, ...rest]: string[]): void {
+/**
+ * The head as written, as its file name and as that in lowercase, each also
+ * with `rm` flags merged. False past {@link MAX_FORM_CHARS}.
+ */
+function addCommand(forms: Forms, [head, ...rest]: string[]): boolean {
 	const name = commandName(head!);
 	const argLists = [rest];
 	const merged = name === "rm" ? mergeRmFlags(rest) : undefined;
 	if (merged !== undefined) argLists.push(merged);
-	for (const written of new Set([head!, name])) {
-		// Rules do not match across line breaks, which a quoted word may hold.
-		for (const list of argLists) forms.add([written, ...list].join(" ").replace(/\s+/g, " ").trim());
+	for (const written of new Set([head!, basename(head!), name])) {
+		for (const list of argLists) {
+			// Rules do not match across line breaks, which a quoted word may hold.
+			const form = [written, ...list].join(" ").replace(/\s+/g, " ").trim();
+			forms.chars += form.length;
+			if (forms.chars > MAX_FORM_CHARS) return false;
+			forms.texts.add(form);
+		}
 	}
+	return true;
 }
 
 /**

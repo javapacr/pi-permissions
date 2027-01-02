@@ -255,6 +255,13 @@ test("#10: PowerShell deny rules normalise too, case-insensitively", () => {
 	else assert.fail(`no PowerShell bash-family target: ${JSON.stringify(target)}`);
 });
 
+test("#10: PowerShell deny rules match inside a chain", () => {
+	const r = rules(["PowerShell(Remove-Item *)", "deny"]);
+	const action = (command: string) => evaluate(r, canonicalize("powershell", { command }, CTX)).action;
+	assert.equal(action("cd x; remove-item y"), "deny");
+	assert.equal(action("Get-ChildItem | % { $_.Name }"), "none");
+});
+
 test("#10: matchBashRule keeps raw semantics unless normalise is requested", () => {
 	assert.equal(matchBashRule("rm -rf *", "sudo rm -rf x"), false);
 	assert.equal(matchBashRule("rm -rf *", "sudo rm -rf x", { normalize: true }), true);

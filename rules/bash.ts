@@ -12,6 +12,7 @@
  *   compound approval for them are phase 2 (parking lot).
  */
 
+import { commandName } from "../shell-words.ts";
 import { wordForms } from "./bash-words.ts";
 
 /** Translate a Claude bash glob into an anchored RegExp. */
@@ -128,7 +129,7 @@ export function bashMatchCandidates(command: string): string[] {
 	return normalise(command).forms;
 }
 
-export function normalise(command: string): Normalised {
+function normalise(command: string): Normalised {
 	const forms = new Set<string>();
 	const collapse = (s: string): string => s.replace(/\s+/g, " ").trim();
 	const units = new Set<string>();
@@ -160,6 +161,20 @@ export function normalise(command: string): Normalised {
 		}
 	}
 	return { forms: [...forms], overflow: false };
+}
+
+/**
+ * Indices of the words that may start a command once `VAR=val` and `sudo …`
+ * prefixes are peeled off `words`, which are already split and unquoted; `sudo`
+ * also counts by path. `undefined` past {@link MAX_STARTS_PER_LINE}.
+ */
+export function peeledStarts(words: string[]): number[] | undefined {
+	const tokens = words.map((word, start) => ({
+		start,
+		text: !ENV_ASSIGNMENT.test(word) && commandName(word) === "sudo" ? "sudo" : word,
+	}));
+	// `fallbackFrom` is for words whose bounds are unsure; these are exact.
+	return commandStarts(tokens)?.starts;
 }
 
 type Token = { start: number; text: string };
