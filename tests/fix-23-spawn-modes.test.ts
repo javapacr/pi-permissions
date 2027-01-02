@@ -894,7 +894,7 @@ const pinned = { projectConfig: { children: { agentModes: { worker: "default" } 
 test("#23 a foreground child is blocked when its mode is stricter than bypass", async () => {
   await withHarness(pinned, async (h) => {
     await h.sessionStart();
-    assert.match((await h.toolCall("subagent", { ...task("worker"), async: false })).reason, /foreground.*Default mode cannot be enforced/);
+    assert.match((await h.toolCall("subagent", { ...task("worker"), async: false })).reason, /foreground.*held to Default mode may run only in the background/);
     assert.match((await h.toolCall("subagent_launch", launch("worker", { async: false }))).reason, /foreground/);
     assert.equal(await h.toolCall("subagent", { ...task("scout"), async: false }), undefined, "bypass child: as before");
     assert.equal(await h.toolCall("subagent", task("worker")), undefined, "background is the default");

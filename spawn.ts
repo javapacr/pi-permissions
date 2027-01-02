@@ -278,8 +278,8 @@ export function namedAgentRule(rules: ParsedRule[]): ParsedRule | undefined {
 }
 
 export function foregroundReason(target: CanonicalTarget, modeLabel: string): string {
-  return `Blocked by child permission policy: ${target.spec} would run in the foreground, inside this process, `
-    + `where its ${modeLabel} mode cannot be enforced. Run it in the background: `
+  return `Blocked by child permission policy: ${target.spec} would run in the foreground, inside this process. `
+    + `An agent held to ${modeLabel} mode may run only in the background: `
     + `omit async or pass async: true (an agent file with async: false needs async: true). `
     + `In tasks and chain the call's async has no effect: set async: true in the agent file, or start the agent on its own.`;
 }
