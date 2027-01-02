@@ -467,7 +467,7 @@ function mayHoldUnreadAgent({ cwd, home = homedir(), files = FILES_ON_DISK }: Ag
   if (projectRoot(cwd, home, files)) return true;
   try {
     const manifest = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")) as { "pi-subagents"?: unknown; pi?: { subagents?: unknown } } | null;
-    return Boolean(manifest?.["pi-subagents"] ?? manifest?.pi?.subagents);
+    return Boolean(manifest?.["pi-subagents"] || manifest?.pi?.subagents);
   } catch {
     return false; // none, or pi-subagents cannot read it either
   }
