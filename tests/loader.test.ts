@@ -52,7 +52,7 @@ test("missing files are absent scopes, not errors", async () => {
 		piLocal: "/nonexistent/.pi/permissions.local.json",
 	});
 	assert.equal(loaded.sources.length, 2); // pi-defaults + pi-user
-	assert.equal(loaded.keys.defaultMode, "default"); // only pi-user carries keys now
+	assert.equal(loaded.keys.defaultMode, "bypassPermissions"); // only pi-user carries keys now
 });
 
 test("broken arrays produce counted issues", async () => {

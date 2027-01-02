@@ -26,7 +26,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { getModeMeta, isValidMode, REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE } from "./modes.ts";
+import { getModeMeta, isValidMode, REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE, strictestMode } from "./modes.ts";
 import type { PermissionMode } from "./modes.ts";
 import type { CanonicalTarget, ParsedRule } from "./types.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
@@ -144,9 +144,6 @@ export function packageAgentsDir(toolPath: string | undefined): string | undefin
   return undefined;
 }
 
-/** Loosest last; the removed mode ranks with its fallback. */
-const STRICTNESS: PermissionMode[] = [REMOVED_MODE, "default", "acceptEdits", "bypassPermissions"];
-
 /** Per-agent mode maps merged by name, strictest entry first. */
 export function strictestModes(...maps: Array<Record<string, PermissionMode> | undefined>): Record<string, PermissionMode> {
   const merged = new Map<string, PermissionMode>();
@@ -154,13 +151,6 @@ export function strictestModes(...maps: Array<Record<string, PermissionMode> | u
     merged.set(name, strictestMode(merged.get(name), mode)!);
   }
   return Object.fromEntries(merged);
-}
-
-/** The strictest of the given modes; undefined when none is given. */
-export function strictestMode(...modes: Array<PermissionMode | undefined>): PermissionMode | undefined {
-  return modes
-    .filter((mode): mode is PermissionMode => mode !== undefined)
-    .sort((a, b) => STRICTNESS.indexOf(a) - STRICTNESS.indexOf(b))[0];
 }
 
 /** Also passes the removed mode (#21): dropping it here would fall through to the bypass floor. */

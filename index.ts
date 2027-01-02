@@ -36,6 +36,7 @@ import {
   getModeMeta,
   isValidMode,
   normalizeMode,
+  strictestMode,
 } from "./modes.ts";
 import type { PermissionMode } from "./modes.ts";
 import { loadRules } from "./loader.ts";
@@ -68,7 +69,6 @@ import {
   readBoundModes,
   readInheritedMode,
   resolveChildMode,
-  strictestMode,
   strictestModes,
   type Lookups,
 } from "./child.ts";

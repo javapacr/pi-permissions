@@ -203,11 +203,12 @@ test("old config: an override that beats the removed inherited mode raises no wa
 });
 
 test("old config: a later scope and --dangerously-skip-permissions still win over the replaced value", async () => {
-  for (const opts of [
-    { userConfig: { defaultMode: OLD }, projectConfig: { defaultMode: "bypassPermissions" } },
+  for (const { local, ...opts } of [
+    { projectConfig: { defaultMode: OLD }, local: { defaultMode: "bypassPermissions" } },
     { userConfig: { defaultMode: OLD }, flags: { "dangerously-skip-permissions": true, "permission-mode": OLD } },
   ]) {
     await withHarness(opts, async (h) => {
+      if (local) h.write(".pi/permissions.local.json", JSON.stringify(local));
       await h.sessionStart();
       assert.equal(h.statuses.at(-1)?.text, "⏭ Bypass Permissions");
       assert.match(warnings(h)[0]!, /^defaultMode: production-support mode was removed — treated as default/);

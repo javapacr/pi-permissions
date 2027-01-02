@@ -37,7 +37,7 @@ pi 0.84.3 binds `shift+tab` natively (`app.thinking.cycle`) and places it on the
 
 ### Mode resolution at startup
 
-`--dangerously-skip-permissions` (forces bypass) > `--permission-mode <mode>` flag > `defaultMode` config key > hard default `bypassPermissions` (both flags are checked in that order; when both are passed, bypass wins). There is **no persistence across restarts** — a deliberate choice (predictable sessions; pin with `defaultMode` when wanted). Changing mode clears the session ask-cache.
+`--dangerously-skip-permissions` (forces bypass) > `--permission-mode <mode>` flag > `defaultMode` config key > hard default `bypassPermissions` (both flags are checked in that order; when both are passed, bypass wins). A `defaultMode` in a project file counts only if it is [not looser than yours](#project-files-can-only-tighten). An unknown mode name in the flag is ignored with a warning, and `defaultMode` applies. There is **no persistence across restarts** — a deliberate choice (predictable sessions; pin with `defaultMode` when wanted). Changing mode clears the session ask-cache.
 
 ## Rule grammar
 
@@ -106,13 +106,13 @@ If you relied on rules in Claude Code settings files, move them into a pi file: 
 
 ### pi-scope config keys
 
-Pi scope files may additionally carry these root-level keys (merged per key in order user → project → local, later wins; the floor keys below are the exception: they only add — see Safety floor):
+Pi scope files may additionally carry these root-level keys (merged per key in order user → project → local, later wins, with two exceptions: a `defaultMode` in a project file [can only tighten yours](#project-files-can-only-tighten), and the floor keys below only add — see Safety floor):
 
 ```jsonc
 // ~/.pi/agent/permissions.json  (or <agentDir>, or .pi/permissions.json variants)
 {
   "permissions": { "allow": ["Bash(git status)"], "deny": [], "ask": [] },
-  "defaultMode": "default",                     // one of the 3 modes; startup default when no flag
+  "defaultMode": "default",                     // one of the 3 modes; startup default when no flag; a project file can only make it stricter
   "protectedPaths": ["~/.config/sops/age/keys.txt"], // floor keys add to the bundled defaults, never replace them — see Safety floor
   "safety": { "blockPatterns": [{ "pattern": "curl evil", "description": "exfiltration" }], "criticalDeletePaths": ["/data"], "dangerLabels": [] },
   "children": { "agentModes": { "worker": "bypassPermissions" } }
@@ -123,7 +123,7 @@ Pi scope files may additionally carry these root-level keys (merged per key in o
 
 The `production-support` mode was removed. Old configs keep loading, each with a warning notification (permissions-file uses also count as a ⚠ issue):
 
-- `defaultMode`, `--permission-mode`, a `children.agentModes` entry, an agent's frontmatter `permissionMode` or a mode inherited from an older parent session naming it is treated as `default`; the usual precedence still applies, so another scope or `--dangerously-skip-permissions` can win. A child cannot prompt, so what `default` would ask about is blocked there; the parent session shows the warning; the block reason carries it only when the child itself resolves the old value (for example a mode inherited from an older parent, which shows none).
+- `defaultMode`, `--permission-mode`, a `children.agentModes` entry, an agent's frontmatter `permissionMode` or a mode inherited from an older parent session naming it is treated as `default`; the usual precedence still applies, so another scope or `--dangerously-skip-permissions` can win (for `defaultMode`, a project file cannot make [your own value](#project-files-can-only-tighten) looser). A child cannot prompt, so what `default` would ask about is blocked there; the parent session shows the warning; the block reason carries it only when the child itself resolves the old value (for example a mode inherited from an older parent, which shows none).
 - Allow rules now apply. The old mode ignored them; `default` does not, so a call that matches one runs without a prompt unless a deny or ask rule or the safety floor also matches. Check your `allow` lists for rules broader than you want.
 - A `productionSupport` key is ignored.
 
@@ -219,6 +219,27 @@ The check has limits. It does not see:
 - **Other projects' agents when a user agent file changes**: modes are compared for this project and for your user agents alone, so a user file that takes over the name of an agent in another project can pass.
 - **A new `.pi` or `.agents` folder inside the project**: it makes that subfolder a project of its own, so agents started there can miss the outer project's agent files.
 - **Several edits of one agent file in the same turn**: each is checked against the file as it is when the check runs.
+
+## Project files can only tighten
+
+A project you open can make your session's permission mode stricter, never looser.
+
+**`defaultMode`** in the project's `.pi/permissions.json` or `.pi/permissions.local.json` is compared with yours: the `defaultMode` in your pi-user file, or the built-in `bypassPermissions` if that file sets none, sets an unknown one or cannot be read. From strict to loose, the modes are `default`, `acceptEdits`, `bypassPermissions`.
+
+- An equal or stricter value applies. If both project files have one, the local file wins, even if its value is the looser of the two.
+- A looser value, or one that is not a mode, is ignored with a warning. The other project file's value, or else yours, then applies.
+
+| Your `defaultMode` | Project says `default` | Project says `acceptEdits` | Project says `bypassPermissions` |
+|---|---|---|---|
+| `default` | `default` | ignored: `default` | ignored: `default` |
+| `acceptEdits` | `default` | `acceptEdits` | ignored: `acceptEdits` |
+| `bypassPermissions` or not set | `default` | `acceptEdits` | `bypassPermissions` |
+
+`--permission-mode`, `--dangerously-skip-permissions`, the `/permissions` picker and the cycle key are your own choice and can still set any mode.
+
+**Upgrade note:** a project `defaultMode` looser than yours stops working. To keep the looser mode, set `defaultMode` in your pi-user file, `<agentDir>/permissions.json` (by default `~/.pi/agent/permissions.json`). It then holds for every project that does not set a stricter one.
+
+This is about modes only. Allow rules in project files work as before: a call that matches one runs without a prompt in the prompting modes, unless a deny or ask rule, the safety floor or the [permission file check](#permission-files-are-protected) also matches.
 
 ## Child policy (pi-subagents)
 

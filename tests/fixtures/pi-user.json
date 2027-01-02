@@ -4,6 +4,6 @@
     "deny": [],
     "ask": []
   },
-  "defaultMode": "default",
+  "defaultMode": "bypassPermissions",
   "protectedPaths": ["~/.ssh", "~/.gnupg"]
 }

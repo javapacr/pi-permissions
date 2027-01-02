@@ -80,6 +80,16 @@ export function normalizeMode(
  return isValidMode(mode) ? mode : fallback;
 }
 
+/** Loosest last; the removed mode ranks with its fallback. */
+const STRICTNESS: PermissionMode[] = [REMOVED_MODE, "default", "acceptEdits", "bypassPermissions"];
+
+/** The strictest of the given modes; undefined when none is given. */
+export function strictestMode(...modes: Array<PermissionMode | undefined>): PermissionMode | undefined {
+ return modes
+  .filter((mode): mode is PermissionMode => mode !== undefined)
+  .sort((a, b) => STRICTNESS.indexOf(a) - STRICTNESS.indexOf(b))[0];
+}
+
 export function getModeMeta(mode: PermissionMode): ModeDefinition {
  return (
   BUILT_IN_MODES.find((m) => m.id === mode) ??
