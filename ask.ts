@@ -40,6 +40,9 @@ export function askOptions(matchedRule?: ParsedRule): string[] {
   return [...ASK_OPTIONS];
 }
 
+/** The prompt for a self-edit: one answer for one call. */
+const ONCE_OPTIONS = ["Allow now", "Deny"] as const;
+
 /** Session-scoped allow memory, keyed on askKey(). */
 export class AskCache {
   private readonly allowed = new Set<string>();
@@ -84,6 +87,8 @@ export type ResolveAskOptions = {
   onPersist?: (spec: string, file: string) => void;
   /** Called when a dialog was shown and closed; files may have changed while it was open. */
   onDialogClosed?: () => void;
+  /** Ask about this one call only, and why. No earlier approval counts and none is kept. */
+  once?: string | undefined;
 };
 
 /**
@@ -98,6 +103,7 @@ export function askKey(target: CanonicalTarget, matchedRule?: ParsedRule): strin
 
 /** Resolve one ask decision point. Never throws. */
 export async function resolveAsk(opts: ResolveAskOptions): Promise<AskResult> {
+  if (opts.once !== undefined) return askOnce(opts, opts.once);
   const key = askKey(opts.target, opts.matchedRule);
   if (opts.cache.isAllowed(key)) return { allow: true };
 
@@ -159,6 +165,21 @@ export async function resolveAsk(opts: ResolveAskOptions): Promise<AskResult> {
     default:
       return { allow: false, reason: `User denied ${opts.target.spec}` };
   }
+}
+
+async function askOnce({ target, ctx, home, riskLists, onDialogClosed }: ResolveAskOptions, why: string): Promise<AskResult> {
+  if (!ctx.hasUI) return { allow: false, reason: onceReason(target, why) };
+  const title = dialogTitle(target, { cwd: ctx.cwd, home, ...riskLists });
+  const choice = await ctx.ui.select(`${title}\n   ⚠️  ${why}`, [...ONCE_OPTIONS]);
+  onDialogClosed?.();
+  return choice === "Allow now" ? { allow: true } : { allow: false, reason: `User denied ${target.spec}` };
+}
+
+/** Block reason where nobody can answer the prompt for one call. No rule or mode helps, so it names none. */
+export function onceReason(target: CanonicalTarget, why: string): string {
+  return `Permission required: ${target.spec}. ${why}. The user has to approve this each time, `
+    + `and nobody can be asked here (headless and subagent sessions cannot prompt). Do not try another way: `
+    + `surface this request to the user or the parent session in your final result.`;
 }
 
 /** Dialog title: icon + canonical spec (+ bash risk annotation). */

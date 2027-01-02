@@ -818,6 +818,7 @@ accepted follow-up (post-rollout design decision, parity-with-today noted)."
 
 `..` in bash text was CLOSED by #18: see `docs/domain/safety-floor-bash-checks.md`.
 The commands inside a substitution are read too; its output stays unknown.
+R5 config self-modification protection was done by #40: see `docs/domain/permission-self-edits.md`.
 
 ## Investigation mode removed (#21)
 

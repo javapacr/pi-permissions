@@ -196,18 +196,19 @@ test("old config: an override that beats the removed inherited mode raises no wa
   const seen: string[] = [];
   const mode = resolveChildMode({
     agentName: "worker", cwd: "/nonexistent-21", home: "/nonexistent-21", agentDir: "/nonexistent-21",
-    children: { agentModes: { worker: "acceptEdits" } }, inherited: OLD, onRemoved: (w) => seen.push(w),
+    children: { agentModes: { worker: "acceptEdits" } }, userChildren: { agentModes: { worker: "acceptEdits" } }, inherited: OLD, onRemoved: (w) => seen.push(w),
   });
   assert.equal(mode, "acceptEdits");
   assert.deepEqual(seen, []);
 });
 
 test("old config: a later scope and --dangerously-skip-permissions still win over the replaced value", async () => {
-  for (const opts of [
-    { userConfig: { defaultMode: OLD }, projectConfig: { defaultMode: "bypassPermissions" } },
+  for (const { local, ...opts } of [
+    { projectConfig: { defaultMode: OLD }, local: { defaultMode: "bypassPermissions" } },
     { userConfig: { defaultMode: OLD }, flags: { "dangerously-skip-permissions": true, "permission-mode": OLD } },
   ]) {
     await withHarness(opts, async (h) => {
+      if (local) h.write(".pi/permissions.local.json", JSON.stringify(local));
       await h.sessionStart();
       assert.equal(h.statuses.at(-1)?.text, "⏭ Bypass Permissions");
       assert.match(warnings(h)[0]!, /^defaultMode: production-support mode was removed — treated as default/);

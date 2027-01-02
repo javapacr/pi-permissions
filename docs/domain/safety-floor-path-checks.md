@@ -89,6 +89,7 @@ None of these is fixed.
 - **New pi version:** compare its `dist/core/tools/path-utils.js` with `piToolPathCandidates` and add any new spelling or order. Test against pi's own functions with random input, not only hand-picked names.
 - **New path tool:** map it in `PI_TO_CLAUDE`. Check which input fields it takes as paths (only `path` is read), and whether it walks folders (then add it to the `grep`/`find` ancestor check).
 - **Bash-side checks:** see [safety-floor-bash-checks](safety-floor-bash-checks.md). They share `stripDataVolume`, `isMacAliasPath`, `isTooDeepToResolve` and `realpathLenient`. `isMacAliasPath` expects an absolute, normalized path; apply `stripDataVolume` to realpaths.
+- **Self-edit check:** [permission-self-edits](permission-self-edits.md) uses `realpathLenient`, `candidates`, `foldName` and `isCaseInsensitiveFs` from `safety.ts` too. A change there also changes what it asks about.
 - **Tests:** plant real links and files in a temporary folder and run new regression tests on the old code first. See `tests/fix-18-*`, `tests/fix-24-*`, `tests/fix-25-*`.
 
 ## Related Domains

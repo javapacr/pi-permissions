@@ -25,7 +25,8 @@ import type { Floor, FloorPattern, LoadedConfig, ParsedRule, PiConfigKeys, PiSco
 import { parseRuleSpec } from "./rules/parse.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
 import { BUNDLED_DEFAULTS, BUNDLED_DEFAULTS_FILE, BUNDLED_FLOOR } from "./defaults.ts";
-import { REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE, stringOrUndefined } from "./modes.ts";
+import { DEFAULT_MODE, isValidMode, normalizeMode, REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE, strictestMode, stringOrUndefined } from "./modes.ts";
+import type { PermissionMode } from "./modes.ts";
 
 export type LoaderPaths = {
 	piUser?: string;
@@ -109,12 +110,17 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 		mergeFloor(floor, BUNDLED_FLOOR);
 	}
 
+	let userMode = DEFAULT_MODE;
+	let userChildren: LoadedConfig["userChildren"];
 	for (const scopeSpec of fileScopes) {
 		const file = files.get(scopeSpec.scope)!;
 		if (file.kind === "absent") continue;
 		const parsed = file.kind === "failed" ? file.parsed : parseRoot(file.root, scopeSpec, ctx);
-		if (scopeSpec.scope === "pi-user") parsed.issues.push(...resolved.issues.map((issue) => ({ ...issue, file: scopeSpec.file })));
-		else if (file.kind === "root" && file.root.useDefaults !== undefined) {
+		if (scopeSpec.scope === "pi-user") {
+			parsed.issues.push(...resolved.issues.map((issue) => ({ ...issue, file: scopeSpec.file })));
+			userMode = normalizeMode(parsed.keys?.defaultMode);
+			userChildren = parsed.keys?.children;
+		} else if (file.kind === "root" && file.root.useDefaults !== undefined) {
 			parsed.issues.push({
 				spec: "useDefaults",
 				action: "allow",
@@ -122,10 +128,11 @@ export async function loadRules(paths?: LoaderPaths): Promise<LoadedConfig> {
 				message: `useDefaults is ignored in ${scopeSpec.scope} — set it in the pi-user permissions.json (agent dir)`,
 			});
 		}
+		if (scopeSpec.scope !== "pi-user" && file.kind === "root") dropLooserDefaultMode(file.root, parsed, userMode, scopeSpec.file);
 		absorb(scopeSpec, parsed);
 	}
 
-	return { rules, issues, sources, keys, floor, useDefaults: resolved.useDefaults };
+	return { rules, issues, sources, keys, userChildren, floor, useDefaults: resolved.useDefaults };
 }
 
 /** D10: `false` = both off; `true`/absent = both on; object = per switch, a missing key is on. */
@@ -258,6 +265,25 @@ function replaceRemovedConfig(root: Record<string, unknown>, keys: PiConfigKeys,
 		warn("productionSupport", `key ignored — ${REMOVED_MODE} mode was removed`);
 	}
 	return issues;
+}
+
+/** A project or local file can only make the user's mode stricter (D30): any other `defaultMode` is dropped with a warning. */
+function dropLooserDefaultMode(root: Record<string, unknown>, parsed: ParsedScope, userMode: PermissionMode, file: string) {
+	const written = root.defaultMode;
+	if (written === undefined) return;
+	const mode = parsed.keys?.defaultMode; // the removed mode is replaced here already
+	const isKnown = isValidMode(mode);
+	if (isKnown && strictestMode(mode, userMode) === mode) return;
+	delete parsed.keys?.defaultMode;
+	const shown = typeof written === "object" && written !== null ? "a list or object" : JSON.stringify(written);
+	parsed.issues.push({
+		spec: "defaultMode",
+		action: "allow",
+		file,
+		message: `${shown} is ${isKnown ? "looser than your default mode" : "not a permission mode"} and is ignored. `
+			+ `Your default mode is "${userMode}"; to change it, set defaultMode in the pi-user permissions.json (agent dir)`,
+		warn: true,
+	});
 }
 
 /** Later scopes (user → project → local) win per key. */

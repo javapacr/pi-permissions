@@ -11,18 +11,22 @@ import { outcome, scenarios, type Scenario } from "./fix-23-scenarios.ts";
 import { withHarness } from "./harness.ts";
 
 const PROJECT = "code/proj/.pi/agents/";
+/** Looser modes are set here: a project file can only tighten (#40). */
+const USER = ".agents/";
 const worker = (fields = "", head = "name: worker\ndescription: d\n") => `---\n${head}${fields}---\nBody.\n`;
 const strict = "permissionMode: default\n";
 const loose = "permissionMode: bypassPermissions\n";
-const config = (agentModes: Record<string, string>, extra = {}) => ({ "code/proj/.pi/permissions.json": JSON.stringify({ children: { agentModes }, ...extra }) });
+const config = (agentModes: Record<string, string>, extra = {}) => ({
+  "A:permissions.json": JSON.stringify({ permissions: { allow: ["Agent", "subagent_launch", "subagent_workflow"] }, children: { agentModes }, ...extra }),
+});
 const single = (agent: string, extra = {}) => ({ form: "single" as const, agent, ...extra });
 const bypass = "bypassPermissions";
 
 /** Each child runs in default mode (0). `runs`: the agent pi-subagents starts, per call. */
 const CASES: Array<[string, Scenario, string?, string?]> = [
   // RC-4133d1073615: an alias the parent cannot resolve
-  ["block-list alias of a file pinned looser", { mode: "default", files: { [`${PROJECT}worker.md`]: worker(`aliases:\n  - w\n${loose}`) }, call: single("w") }],
-  ["block-list alias pinned strict in config", { files: { [`${PROJECT}worker.md`]: worker(`aliases:\n  - w\n${loose}`), ...config({ w: "default" }) }, call: single("w") }],
+  ["block-list alias of a file pinned looser", { mode: "default", files: { [`${USER}worker.md`]: worker(`aliases:\n  - w\n${loose}`) }, call: single("w") }],
+  ["block-list alias pinned strict in config", { files: { [`${USER}worker.md`]: worker(`aliases:\n  - w\n${loose}`), ...config({ w: "default" }) }, call: single("w") }],
   ["builtin alias pinned strict, the agent itself looser", { files: config({ advisor: "default", oracle: bypass }), call: single("advisor") }, "oracle"],
   ["tasks: builtin alias, the agent itself pinned looser", { mode: "default", files: config({ worker: bypass }), call: { form: "tasks", agent: "coder" } }],
   // RC-9e575d99a120: `cwd` on the call
@@ -42,14 +46,14 @@ const CASES: Array<[string, Scenario, string?, string?]> = [
   // RC-149732230947: a foreground child that loads the extension
   ["a foreground child under defaultMode", { mode: bypass, files: config({}, { defaultMode: "default" }), call: single("worker", { async: false }), then: { foreground: {} } }],
   // RC-ba055fe4aa19: entries a child was handed
-  ["a strict child's own start", { files: config({ scout: "default", worker: bypass }), call: single("scout", { cwd: "../../other" }), then: { grandchild: single("worker") } }, "scout", "worker"],
+  ["a strict child's own start", { files: { "code/proj/.pi/permissions.json": JSON.stringify({ children: { agentModes: { scout: "default", worker: bypass } } }) }, call: single("scout", { cwd: "../../other" }), then: { grandchild: single("worker") } }, "scout", "worker"],
   // RC-67d70f939a1a: parent folders pi-subagents only reads as agentScanDirs
   ["a pin in ~/.pi/agents", { files: { ".pi/agents/worker.md": worker(strict) }, call: single("worker") }],
   ["a pin in an outer project", { files: { "code/.pi/agents/worker.md": worker(strict), "code/proj/.pi/x": "" }, call: single("worker") }],
   // The user can loosen `tasks` and `chain` children only by changing the session's mode.
-  ["tasks: a pin looser than the session", { mode: "default", files: { [`${PROJECT}worker.md`]: worker(loose) }, call: { form: "tasks", agent: "worker" } }],
+  ["tasks: a pin looser than the session", { mode: "default", files: { [`${USER}worker.md`]: worker(loose) }, call: { form: "tasks", agent: "worker" } }],
   ["chain: a pin looser than the session", { mode: "default", files: config({ worker: bypass }), call: { form: "chain", agent: "worker" } }],
-  ["a resumed child keeps the limit", { mode: "default", files: { [`${PROJECT}worker.md`]: worker(loose) }, call: { form: "tasks", agent: "worker" }, then: { resumedFrom: bypass } }],
+  ["a resumed child keeps the limit", { mode: "default", files: { [`${USER}worker.md`]: worker(loose) }, call: { form: "tasks", agent: "worker" }, then: { resumedFrom: bypass } }],
 ];
 
 for (const [label, scenario, first = "worker", second = first] of CASES) {
@@ -66,7 +70,7 @@ test("#23 a single start still gets a looser mode set for the name it uses", asy
       assert.equal(await outcome(withHarness, { mode: "default", files: { ...files, ...config({ [name]: bypass }) }, call: { form, agent: name } }, () => "team.worker"), 2, `${form} ${name}`);
     }
   }
-  assert.equal(await outcome(withHarness, { mode: "default", files: { [`${PROJECT}worker.md`]: worker(loose) }, call: single("worker") }, () => "worker"), 2);
+  assert.equal(await outcome(withHarness, { mode: "default", files: { [`${USER}worker.md`]: worker(loose) }, call: single("worker") }, () => "worker"), 2);
 });
 
 test("#23 a mode set for the alias used beats the agent file in the child too, whatever the session's mode", async () => {
@@ -80,7 +84,7 @@ test("#23 a mode set for the alias used beats the agent file in the child too, w
 
 test("#23 a tasks or chain child with a looser pin is not started in the foreground of a stricter session", async () => {
   for (const [form, head, expected] of [["tasks", "", -1], ["chain", "", -1], ["workflow", "", 2], ["tasks", "async: true\n", 0]] as const) {
-    const files = { [`${PROJECT}worker.md`]: worker(`${loose}${head}`), "A:extensions/subagent/config.json": JSON.stringify({ asyncByDefault: false }) };
+    const files = { [`${USER}worker.md`]: worker(`${loose}${head}`), "A:extensions/subagent/config.json": JSON.stringify({ asyncByDefault: false }) };
     assert.equal(await outcome(withHarness, { mode: "default", files, call: { form, agent: "worker" } }, () => "worker"), expected, `${form} ${head}`);
   }
 });
@@ -89,9 +93,9 @@ test("#23 the foreground check keeps a batch's limit when the task text or the a
   await withHarness({ flags: { "permission-mode": "default" }, projectConfig: { permissions: { allow: ["Agent", "subagent_launch"] } } }, async (h) => {
     await h.sessionStart();
     const offer = (extra = {}) => h.toolCall("subagent_launch", { workflowRunId: "r", key: "k", agent: "worker", task: "expanded", async: false, ...extra });
-    h.write(".pi/agents/worker.md", worker(strict));
+    h.writeUserAgent("worker.md", worker(strict));
     assert.equal(await h.toolCall("subagent", { options: { chain: [{ agent: "scout", task: "t" }, { agent: "worker" }] } }), undefined);
-    h.write(".pi/agents/worker.md", worker(loose));
+    h.writeUserAgent("worker.md", worker(loose));
     assert.match((await offer()).reason, /foreground/);
     assert.equal(await offer({ async: true }), undefined, "an agent pi-subagents forces into the background");
     for (let i = 0; i < 3; i++) await h.cycleMode(); // back to default

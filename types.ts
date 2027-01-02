@@ -105,10 +105,12 @@ export type EvalResult = {
 	action: RuleAction | "none";
 	/** The rule that produced the decision (undefined for "none"). */
 	matchedRule?: ParsedRule;
-	/** Primary source file of matchedRule, or "safety" for a safety floor block. */
+	/** Primary source file of matchedRule, "safety" for a safety floor block, or "self-edit". */
 	source?: string;
 	/** Set when the safety hook blocked (FS3 wires the real floor; FS1 = pass-through). */
 	safetyReason?: string;
+	/** Set on an "ask" that no rule made: the call may change the agent's own permissions (self-edit.ts). */
+	selfEditReason?: string;
 };
 
 /** Config-scope identifiers (D3/D6/D11: bundled defaults + three pi scopes). */
@@ -148,6 +150,8 @@ export type LoadedConfig = {
 	sources: Array<{ file: string; scope: PiScope }>;
 	/** Merged pi config keys (local > project > user). */
 	keys: PiConfigKeys;
+	/** `children` of the pi-user file alone: what a project's block can only tighten. */
+	userChildren?: Record<string, unknown> | undefined;
 	/** Merged safety floor: bundled defaults (iff `useDefaults.floor`) plus every pi scope, add-only. */
 	floor: Floor;
 	/** Bundled-defaults switches resolved from the pi-user file alone (D10). */

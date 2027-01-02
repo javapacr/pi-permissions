@@ -16,10 +16,10 @@ Cycle with **`ctrl+shift+m`** (or `/permissions`). Order: `default → acceptEdi
 | Mode | Status | Behavior |
 |---|---|---|
 | `default` | ⏵ | Reads free; every other tool prompts unless an allow rule matches |
-| `acceptEdits` | ⏵⏵ | Write/edit auto-allowed (minus deny/ask rules + safety floor); rest per `default` |
-| `bypassPermissions` | ⏭ | **Startup default.** Everything passes except deny/ask rules + safety floor |
+| `acceptEdits` | ⏵⏵ | Write/edit auto-allowed (minus deny/ask rules, safety floor and [permission files](#permission-files-are-protected)); rest per `default` |
+| `bypassPermissions` | ⏭ | **Startup default.** Everything passes except deny/ask rules, safety floor and [permission files](#permission-files-are-protected) |
 
-**Invariant: `deny > ask > mode baseline > allow`.** Deny rules and the always-on safety floor block in *every* mode, including bypass; ask rules prompt in *every* mode, including bypass. Allow rules are consulted only where they change the outcome.
+**Invariant: `deny > ask > mode baseline > allow`.** Deny rules and the always-on safety floor block in *every* mode, including bypass; ask rules prompt in *every* mode, including bypass. Allow rules are consulted only where they change the outcome. A call that may change the agent's own permissions [prompts in every mode too](#permission-files-are-protected); that check comes after deny and before ask.
 
 Composition matrix (as unit-pinned):
 
@@ -29,7 +29,7 @@ Composition matrix (as unit-pinned):
 | `default` | block | prompt | pass | prompt |
 | `acceptEdits` | block | prompt | pass | Edit/Write pass; else prompt |
 
-Free in every non-bypass baseline: read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`.
+Free in every non-bypass baseline (and never asked about by the [permission file check](#permission-files-are-protected)): read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`.
 
 ### Keyboard shortcut — why not Shift+Tab
 
@@ -37,7 +37,7 @@ pi 0.84.3 binds `shift+tab` natively (`app.thinking.cycle`) and places it on the
 
 ### Mode resolution at startup
 
-`--dangerously-skip-permissions` (forces bypass) > `--permission-mode <mode>` flag > `defaultMode` config key > hard default `bypassPermissions` (both flags are checked in that order; when both are passed, bypass wins). There is **no persistence across restarts** — a deliberate choice (predictable sessions; pin with `defaultMode` when wanted). Changing mode clears the session ask-cache.
+`--dangerously-skip-permissions` (forces bypass) > `--permission-mode <mode>` flag > `defaultMode` config key > hard default `bypassPermissions` (both flags are checked in that order; when both are passed, bypass wins). A `defaultMode` in a project file counts only if it is [not looser than yours](#project-files-can-only-tighten). An unknown mode name in the flag is ignored with a warning, and `defaultMode` applies. There is **no persistence across restarts** — a deliberate choice (predictable sessions; pin with `defaultMode` when wanted). Changing mode clears the session ask-cache.
 
 ## Rule grammar
 
@@ -106,28 +106,30 @@ If you relied on rules in Claude Code settings files, move them into a pi file: 
 
 ### pi-scope config keys
 
-Pi scope files may additionally carry these root-level keys (merged per key in order user → project → local, later wins; the floor keys below are the exception: they only add — see Safety floor):
+Pi scope files may additionally carry these root-level keys (merged per key in order user → project → local, later wins, with two exceptions: `defaultMode` and `children` in a project file [can only tighten yours](#project-files-can-only-tighten), and the floor keys below only add — see Safety floor):
 
 ```jsonc
 // ~/.pi/agent/permissions.json  (or <agentDir>, or .pi/permissions.json variants)
 {
   "permissions": { "allow": ["Bash(git status)"], "deny": [], "ask": [] },
-  "defaultMode": "default",                     // one of the 3 modes; startup default when no flag
+  "defaultMode": "default",                     // one of the 3 modes; startup default when no flag; a project file can only make it stricter
   "protectedPaths": ["~/.config/sops/age/keys.txt"], // floor keys add to the bundled defaults, never replace them — see Safety floor
   "safety": { "blockPatterns": [{ "pattern": "curl evil", "description": "exfiltration" }], "criticalDeletePaths": ["/data"], "dangerLabels": [] },
-  "children": { "agentModes": { "worker": "bypassPermissions" } }
+  "children": { "agentModes": { "worker": "bypassPermissions" } } // modes per subagent; a project file can only make them stricter
 }
 ```
+
+A project's `children` block replaces yours as a whole, and the local file's replaces the project's. Your own block still counts as a limit: leaving an entry out of a project file does not remove it.
 
 ### Configs that still name production-support
 
 The `production-support` mode was removed. Old configs keep loading, each with a warning notification (permissions-file uses also count as a ⚠ issue):
 
-- `defaultMode`, `--permission-mode`, a `children.agentModes` entry, an agent's frontmatter `permissionMode` or a mode inherited from an older parent session naming it is treated as `default`; the usual precedence still applies, so another scope or `--dangerously-skip-permissions` can win. A child cannot prompt, so what `default` would ask about is blocked there; the parent session shows the warning; the block reason carries it only when the child itself resolves the old value (for example a mode inherited from an older parent, which shows none).
+- `defaultMode`, `--permission-mode`, a `children.agentModes` entry, an agent's frontmatter `permissionMode` or a mode inherited from an older parent session naming it is treated as `default`; the usual precedence still applies, so another scope or `--dangerously-skip-permissions` can win (for `defaultMode`, a project file cannot make [your own value](#project-files-can-only-tighten) looser). A child cannot prompt, so what `default` would ask about is blocked there; the parent session shows the warning; the block reason carries it only when the child itself resolves the old value (for example a mode inherited from an older parent, which shows none).
 - Allow rules now apply. The old mode ignored them; `default` does not, so a call that matches one runs without a prompt unless a deny or ask rule or the safety floor also matches. Check your `allow` lists for rules broader than you want.
 - A `productionSupport` key is ignored.
 
-Agent files are also read more fully than before: `permissionMode` now takes effect in files with CRLF line endings and when a ` # comment` follows the value. Both used to be ignored, so a `permissionMode: bypassPermissions` written that way starts to apply, with no warning. Check your agent files for it.
+Agent files are also read more fully than before: `permissionMode` now takes effect in files with CRLF line endings and when a ` # comment` follows the value. Both used to be ignored, so a `permissionMode: bypassPermissions` written that way in a user agent file starts to apply, with no warning. Check your agent files for it. In a project's agent file it [can only tighten](#project-files-can-only-tighten).
 
 ## Bundled defaults
 
@@ -188,23 +190,113 @@ Bash titles carry a risk annotation (⚠️ DANGEROUS recursive-delete-outside-p
 - **A matched *ask* rule hides the two persist options** (W2): a persisted allow cannot override an ask rule (`ask > allow` globally), so the dialog offers only `Allow now`, `Allow for this session` and `Deny`; the ask rule is never edited or removed.
 - **Headless (`pi -p`, no UI) fails closed** with an instructive reason naming the spec, the mode, and the unblock paths (add an allow rule / restart in bypass). Ask dialogs can never hang a headless run.
 
+## Permission files are protected
+
+An agent has to ask you before it changes its own permissions. This holds in every mode, bypass included.
+
+These calls prompt:
+
+- **Edit or write of a permission file**: `permissions.json` or `permissions.local.json` anywhere under a `.pi` folder, or `<agentDir>/permissions.json`. Links and other spellings of the path count too.
+- **Edit or write of an agent file that changes a mode**: the edit is tried in memory first. It prompts if any name the file answers to (`name`, `package.name`, an alias or the file name) then gets another mode, looser or stricter. So a new agent file with a `permissionMode` prompts, and so does a new file that hides another agent. An entry in `children.agentModes` does not hide such a change, and neither does a stricter mode of your own that would still [limit the project's](#project-files-can-only-tighten). An edit that cannot be applied exactly prompts too. Other edits of agent files, such as the prompt text, work as before.
+- **Edit or write of a file that hides agents**: a `.git`, `.pi` or `.agents` inside an agent folder (not in `.agents/skills`), or a file in one. pi-subagents then skips the agents beside it, so another agent of the same name could run instead.
+- **A bash or PowerShell command that names a permission file, an agent file or an agent folder**, even only to read it, because the check does not know what the command does with it. Use the read tool instead: `read`, `grep`, `find` and `ls` stay free. The name and the folder can also be two words: `cp x/permissions.json .pi`, `cd .pi && curl -O https://example.com/permissions.json`. A copy or move of a file only the shell knows into `.pi` or the agent dir (`cp "$SRC" .pi/`) prompts too. So does a command that is too complex to read.
+
+If an agent folder holds more than 1,000 folders, every command, edit and write prompts, and the prompt says why.
+
+Agent files are the `.md` files in `.pi/agents`, `.agents` (without `.agents/skills`), `<agentDir>/agents` and the `agents` folder of pi-subagents, and the files that links in those folders lead to.
+
+The prompt says what the call would change. It offers only `Allow now` and `Deny`. Nothing is remembered or saved: the next call asks again. No allow rule, earlier approval or `useDefaults` setting skips it. Deny rules and the safety floor still block first. Where nobody can be asked (a subagent, or no UI), the call is denied, and the reason tells the agent to bring it to you.
+
+Your own ways still work without a prompt: the save options of the ask dialog, and editing the files by hand.
+
+Some ordinary commands now prompt: `ls .pi/agents`, `git add .pi/agents/worker.md`, `git diff -- .pi/permissions.json`, `rg x .pi/agents`, `echo .pi/agents`, `ls -d .*` (it matches `.agents`), `ls .pi/*`, `yq '.agents' x.yml`, `cp docs/* .pi/`, `git add permissions.json .pi`, `fd permissions.json .pi`, and `cat "$DIR/permissions.json"` or `ls "$DIR/agents"`, where only the shell knows the folder. `curl "$API/agents"` looks the same and prompts too. After `cd "$DIR"`, `cat permissions.json` and `ls agents` prompt for the same reason. A commit message, or a search pattern such as `rg '.pi/agents' docs`, does not.
+
+The check has limits. It does not see:
+
+- **Scripts**: what `python x.py`, `npm run x` or `./x.sh` writes, and code in another program's argument (`node -e '…'`).
+- **MCP and extension tools that write files**: for example the `create` and `update` actions of pi-subagents, which write agent files.
+- **Whole-folder commands**: `rm -r .pi`, `mv .pi x`, `cp -r x/.pi .`, `git checkout .`, `git apply x.patch`, `tar -x`. They change the files without naming them.
+- **Programs that pick the file name themselves**: `cd .pi && gunzip permissions.json.gz`, `unzip x.zip -d .pi`, `cd .pi && curl -OJ "$URL"`, `rename`, and web addresses that spell the name another way (`%70ermissions.json`).
+- **Some names and folders in two words**: `cp -t .pi "$SRC"`, and in PowerShell `Rename-Item .pi\x.json permissions.json` or a folder from a variable (`Set-Location $d; Set-Content permissions.json`). In PowerShell also an agent file: `Set-Location .pi; Set-Content agents\w.md`.
+- **Searches that act**: `find . -name permissions.json -delete`, and names that reach `xargs` as input.
+- **Values only the shell knows** anywhere but at the start of a path: `cat .pi/$F`, `rm .pi/$A/$B/*.json`. In a folder only the shell knows, a glob counts only if it spells part of the name (`rm "$D"/perm*`) or comes after `.pi` or `.agents`: `rm "$D"/*.json` passes, and so does `cd "$D" && rm *.json`. Deeper below `.pi`, such a glob counts only where a permission file exists: `ls .pi/docs/*` passes. The other limits of [how bash is read](#how-the-floor-reads-a-bash-command) apply too.
+- **Links made in the same command or the same turn**: `ln -s .pi p && rm p/permissions.json`. Hard links to these files are not followed either.
+- **Other files of pi that hold code or settings**: pi's `settings.json`, extensions such as those in `.pi/extensions`, and this extension's own files. Agent file fields other than the mode are not checked either. An agent whose `extensions` list leaves this extension out runs without any rules (see [Known gaps](#known-gaps)).
+- **Agent folders of other profiles and linked agent folders of other projects**: their permission files are protected, those agent files are not. In a bash command, the folder of another profile as a word of its own counts only for copies and moves that spell the file's name.
+- **Other projects' agents when a user agent file changes**: modes are compared for this project and for your user agents alone, so a user file that takes over the name of an agent in another project can pass.
+- **A new `.pi` or `.agents` folder inside the project**: it makes that subfolder a project of its own, so agents started there can miss the outer project's agent files.
+- **Several edits of one agent file in the same turn**: each is checked against the file as it is when the check runs.
+
+## Project files can only tighten
+
+A project you open can make permission modes stricter, never looser. This holds for your session and for its subagents.
+
+**`defaultMode`** in the project's `.pi/permissions.json` or `.pi/permissions.local.json` is compared with yours: the `defaultMode` in your pi-user file, or the built-in `bypassPermissions` if that file sets none, sets an unknown one or cannot be read. From strict to loose, the modes are `default`, `acceptEdits`, `bypassPermissions`.
+
+- An equal or stricter value applies. If both project files have one, the local file wins, even if its value is the looser of the two.
+- A looser value, or one that is not a mode, is ignored with a warning. The other project file's value, or else yours, then applies.
+
+| Your `defaultMode` | Project says `default` | Project says `acceptEdits` | Project says `bypassPermissions` |
+|---|---|---|---|
+| `default` | `default` | ignored: `default` | ignored: `default` |
+| `acceptEdits` | `default` | `acceptEdits` | ignored: `acceptEdits` |
+| `bypassPermissions` or not set | `default` | `acceptEdits` | `bypassPermissions` |
+
+`--permission-mode`, `--dangerously-skip-permissions`, the `/permissions` picker and the cycle key are your own choice and can still set any mode.
+
+**Upgrade note:** a project `defaultMode` looser than yours stops working. To keep the looser mode, set `defaultMode` in your pi-user file, `<agentDir>/permissions.json` (by default `~/.pi/agent/permissions.json`). It then holds for every project that does not set a stricter one.
+
+### Subagents
+
+These project settings are limited:
+
+- **`children.agentModes`** in the project's `.pi/permissions.json` and `.pi/permissions.local.json`.
+- **`permissionMode` in project agent files**: the files in `.pi/agents` and `.agents` of the project, of the folder an agent is started in, and of their parent folders up to your home folder.
+
+Your own settings are the limit: the `children.agentModes` in your pi-user file, and `permissionMode` in your user agent files (`~/.agents`, `<agentDir>/agents`, and pi-subagents' own agents). For sessions inside your home folder, `~/.pi/agents` counts as well, but it only makes an agent stricter. If you set no mode for the agent, the limit is the mode of the session that starts it.
+
+The mode of a subagent is looked up twice: once with all files, and once with your own settings alone. The stricter result applies. For an agent started on its own, that gives:
+
+| Session | Your mode for `worker` | Project says | `worker` runs in |
+|---|---|---|---|
+| `default` | not set | `bypassPermissions` | ignored: `default` |
+| `bypassPermissions` | not set | `default` | `default` |
+| `bypassPermissions` | `default` | `bypassPermissions`, or a `worker` file without a mode | ignored: `default` |
+| `default` | `bypassPermissions` | not set | `bypassPermissions` |
+| `default` | `bypassPermissions` | `acceptEdits` | `acceptEdits` |
+
+In the last row, a project agent file is not enough if your mode is a `children.agentModes` entry: such an entry beats any agent file. The project then needs an entry of its own.
+
+- **A project cannot hide your setting.** Your entry still counts when the project's `children` block leaves it out. Your agent's mode still counts when a project agent file takes the agent's name through `name`, `package` or `aliases`, with or without a mode.
+- **A project agent that answers to several names** is limited by your modes for all of them. Say the project has an agent `x` with `aliases: reviewer`, and your own `reviewer` is set to `default`. Then `x` runs in `default`, also when it is started as `x`. If your own `reviewer` has no mode, `x` runs no looser than the session, even if you set a looser mode for `x`. To loosen `x`, set a mode for both names.
+- **Your mode for an agent's full name** also applies when it was started by a short name or an alias that a project file gives it, if this session did not see that start: a workflow inside a subagent, or a resumed run.
+- **A looser mode is ignored with a warning.** Your session shows it once. In a subagent, the block reason says it. An equal or stricter mode gives no warning.
+
+**Upgrade note for subagents:** project files that make a subagent looser today stop doing so. That includes `children.agentModes` entries such as `"worker": "bypassPermissions"` in `.pi/permissions.json`, and `permissionMode: bypassPermissions` in `.pi/agents/worker.md`. To keep the looser mode, move the setting to your pi-user file, `<agentDir>/permissions.json` (by default `~/.pi/agent/permissions.json`), or set `permissionMode` in a user agent file of that name. An entry in the pi-user file is enough to loosen an agent whose file stays in the project. A `children` block in the project still replaces yours, so remove that block or list the entry in both files.
+
+If a session starts in your home folder itself, `~/.pi/permissions.json` is its project file and can only tighten too. `<agentDir>/permissions.json` is yours everywhere.
+
+### What stays as it was
+
+This is about modes only. Allow rules in project files work as before: a call that matches one runs without a prompt in the prompting modes, unless a deny or ask rule, the safety floor or the [permission file check](#permission-files-are-protected) also matches.
+
 ## Child policy (pi-subagents)
 
 Children have no TUI, so they can never prompt. Policy (decision D8):
 
 - **Mode inheritance — snapshot at spawn.** The parent keeps its current mode and its per-agent modes in its own environment (`PI_PERMISSIONS_SPAWN_POLICY`), which every background child inherits, whatever started it: single `subagent`, `tasks`, `chain` or `subagent_workflow`. A `subagent` call also carries the mode in pi-subagents' `extensionBindings` (`pi-permissions/1` namespace). A workflow script can write that binding too, so the child takes the stricter of the two. The binding is an upper limit, whatever name the child knows itself by and whatever its own files say, also when it is resumed in a later session; start the agent again to apply a looser mode. It also names the mode of each agent the call starts. The child reads both once at startup.
-- **The limit for a `subagent` call.** For a single start it is the mode set for the name used in the call, looked up in the session's own directory, else the session's mode. A `cwd` on the call cannot drop that. For `tasks` and `chain` it is the session's mode: a looser pin there has no effect, a stricter one does. To run an agent looser than the session, start it on its own.
-- **Resolution order** (same resolver both sides), within that limit: config `children.agentModes[agent]` > agent-definition frontmatter `permissionMode` > inherited snapshot > **rules-on-bypass floor** (deny + safety floor + ask-as-fail-closed enforced, everything else allowed). When the parent's and the child's own config both have an entry, the strictest one counts. An entry for the name used in the call or the agent's full name can loosen; one for its short name or an alias may be meant for another agent, so it only tightens. An entry for an alias this extension cannot resolve (see Known gaps) changes only the limit of the call and the foreground check: call the agent by its real name and set the entry for that. The parent also hands down the mode of every agent it started, because a child can see other files than its parent did (a worktree, another project): the stricter of the two counts, and the parent's alone when the child finds no mode or file for its agent. Once the parent started an agent by an alias, an entry for that alias also counts for later children of that agent whose start it does not see. If agents of one name ran in several projects, or one agent was started by names with different modes, the strictest of those modes counts from then on. Set modes under the agent's full name to avoid that. Flags and `defaultMode` are ignored in children, except in a foreground child that loads this extension: it never runs looser than a session started in its directory would.
+- **The limit for a `subagent` call.** For a single start it is the mode set for the name used in the call, looked up in the session's own directory, else the session's mode. Only [your own settings](#subagents) can make it looser than the session's mode; a project's can make it stricter. A `cwd` on the call cannot drop that. For `tasks` and `chain` it is the session's mode: a looser pin there has no effect, a stricter one does. To run an agent looser than the session, start it on its own.
+- **Resolution order** (same resolver both sides), within that limit and [the one your own settings give](#subagents): config `children.agentModes[agent]` > agent-definition frontmatter `permissionMode` > inherited snapshot > **rules-on-bypass floor** (deny + safety floor + ask-as-fail-closed enforced, everything else allowed). When the parent's and the child's own config both have an entry, the strictest one counts. An entry of yours for the name used in the call or the agent's full name can loosen; one for its short name or an alias may be meant for another agent, so it only tightens. An entry for an alias this extension cannot resolve (see Known gaps) changes only the limit of the call and the foreground check: call the agent by its real name and set the entry for that. The parent also hands down the mode of every agent it started, because a child can see other files than its parent did (a worktree, another project): the stricter of the two counts, and the parent's alone when the child finds no mode or file for its agent. Once the parent started an agent by an alias, an entry for that alias also counts for later children of that agent whose start it does not see. If agents of one name ran in several projects, or one agent was started by names with different modes, the strictest of those modes counts from then on. Set modes under the agent's full name to avoid that. Flags and `defaultMode` are ignored in children, except in a foreground child that loads this extension: it never runs looser than a session started in its directory would.
 - **Which agent file counts** follows pi-subagents: a file needs `name` and `description`, an exact name beats an alias in a nearer directory, and the file's own name means nothing. A `permissionMode` in a file pi-subagents skips (no `name` or `description`), in a file only named like the agent, or in an agent folder of a parent directory up to the home directory still counts for starts made from that directory, but only to make the agent stricter.
-- **Looser pins for single starts** work through `children.agentModes` under the name you call, or through a file directly in an agent folder whose `name` or alias is that name. A looser pin in a file in a subfolder, or called by a packaged agent's full name (`team.worker`), has no effect on a single start: use `children.agentModes`. An alias this extension cannot resolve (see Known gaps) does not work here either: call the agent by its real name and set the entry for that.
+- **Looser pins for single starts** work through `children.agentModes` in your pi-user file under the name you call, or through a file directly in a user agent folder (`~/.agents`, `<agentDir>/agents`) whose `name` or alias is that name. In project files they [have no effect](#subagents). A project file directly in an agent folder that matches the name but sets no mode hides a looser pin in your agent file. It does not hide an entry in your pi-user file, but a project `children` block without that entry does. A looser pin in a file in a subfolder, or called by a packaged agent's full name (`team.worker`), has no effect on a single start: use `children.agentModes`. An alias this extension cannot resolve (see Known gaps) does not work here either: call the agent by its real name and set the entry for that.
 - **Your own `coder` agent and the built-in `worker`**: `coder` is also an alias of `worker`, so a strict `children.agentModes` entry for your own `coder` also limits `worker`, and adding a looser `worker` entry doesn't undo it. To limit only your own agent, leave out the `coder` entry and set `permissionMode` in your own `coder.md`. This works only for a `coder.md` in an agent folder (`.pi/agents`, `.agents`, `~/.agents` or `<agentDir>/agents`); `permissionMode` is not read in `subagents.agentScanDirs`, so keep the `coder` entry for a file there.
-- **Which agent a child is** comes from the `<active_agent>` tag pi-subagents puts at the start of the agent's system prompt. If it is missing, the child takes the strictest of the inherited mode, all `children.agentModes` entries and the modes of agents the parent started.
+- **Which agent a child is** comes from the `<active_agent>` tag pi-subagents puts at the start of the agent's system prompt. If it is missing, the child takes the strictest of the inherited mode, all `children.agentModes` entries (yours and the project's) and the modes of agents the parent started.
 - **Ask degrades to fail-closed**, with a reason directing the model to surface the request:
 
   > `Blocked by child permission policy: Bash(node --version) requires approval under the parent session's Default mode (subagent sessions cannot prompt). Surface this request to the parent session in your final result.`
 
   Deny rules block with the normal rule+source reason — in every child mode, including inherited bypass.
-- **Per-agent overrides keep workers usable** while the parent runs a prompting mode, for single starts and workflow children: pin `worker` to `bypassPermissions` via `children.agentModes` or frontmatter `permissionMode: bypassPermissions`; rules still apply (deny survives the override).
+- **Per-agent overrides keep workers usable** while the parent runs a prompting mode, for single starts and workflow children: pin `worker` to `bypassPermissions` via `children.agentModes` in your pi-user file, or via `permissionMode: bypassPermissions` in a user agent file; rules still apply (deny survives the override). The same in a project file is ignored with a warning.
 - **Parent-side `Agent(name)` gating**: the parent's hook evaluates the spawn itself — deny blocks the spawn, ask prompts the parent. A `tasks` or `chain` call is checked for every agent it names. Workflow children are checked one by one, when pi-subagents offers each start as a `subagent_launch` call; an `Agent` ask rule already answered on the `tasks` call doesn't prompt again there. Bare `Agent` rules govern the whole subagent tool (valid under any action, including allow); as deny or ask they also cover `subagent_workflow`. `Agent(name)` as an allow rule, or a session approval of one agent, covers single starts only; a `tasks` or `chain` call needs a bare `Agent` allow. An `Agent` allow rule covers neither `subagent_workflow` nor these launches, so in a prompting mode each child of a workflow, `tasks` or `chain` asks as `subagent_launch`, and is blocked without a UI. Allow `subagent_launch` to start them without asking; deny and ask rules still apply.
 - **Foreground children** (`async: false` in the call or agent file, or pi-subagents' `asyncByDefault: false`) run inside the parent process, where pi-subagents loads no permission extension. A spawn whose child should run stricter than bypass is therefore blocked when the call, the launch offer or those settings show that it runs there (exceptions in Known gaps), with a reason that says to run it in the background. A launch offer does not show whether the child comes from `tasks`, `chain` or a workflow, so after a `tasks` or `chain` call the foreground check also holds workflow children of the same agents to that call's limit, until another allowed `tasks` or `chain` call names that agent or the session's mode is changed; that call's limit then also applies to children of the earlier call that have not been offered yet.
 - **Workflows whose starts are not offered** (started inside a child, or in a session whose `--tools` list leaves out `subagent_launch`) are blocked while a deny or ask rule names an agent, because the agents they start cannot be checked. The same goes for a workflow child that resumes an earlier run without naming its agent.
@@ -231,18 +323,19 @@ Children have no TUI, so they can never prompt. Policy (decision D8):
 
 - **Children that never load this extension** run without modes, rules or floor: foreground children allowed to start in bypass, agents whose `extensions` list leaves it out (use the recipe above), external CLI and job runners, and children placed on another machine.
 - **Starts with no tool call behind them** (schedule ticks, auto-resume, `/prompt-workflow`, RPC) and `subagent_resume`: background children still get their mode (but see the next point), and `Agent(name)` rules and the foreground check do not apply.
-- **Resumed workflow children** carry no binding. After a restart, `/new` or the removal of their start directory, or when a nested run is resumed from the top session, they get the resuming session's mode and whatever their own directory pins. Use `children.agentModes` for agents that must stay strict.
+- **Resumed workflow children** carry no binding. After a restart, `/new` or the removal of their start directory, or when a nested run is resumed from the top session, they get the resuming session's mode or the one your own settings give, and any stricter one their own directory sets. Use `children.agentModes` in your pi-user file for agents that must stay strict.
 - **`subagent_refine`** starts the `reviewer` agent in the foreground itself, without an agent or mode check.
 - **Shell commands a spawn carries** (`gate`, `acceptance.verify`) and a script's `runs.host` commands are not matched against `Bash` rules. In a prompting mode, a workflow child with such commands asks like any other, unless `subagent_launch` is allowed or approved for the session; the prompt does not show the commands.
-- **Uncommitted agent files and worktrees**: an agent pinned only in an uncommitted file is not found from a worktree and runs in the inherited mode when this extension does not see its start (a workflow started inside a child, a schedule tick) or when the child that starts it runs in a worktree itself. Use `children.agentModes` for such agents. A looser pin in such a file is also lost when the worktree, the user's agent folders or an npm-installed pi-subagents hold another agent file of the same name without a mode: the child then runs in the session's mode.
-- **Agent files pi-subagents leaves out for other reasons** still count here: folders in `subagents.agentExcludeDirs`, and files it rejects as invalid (such as a removed field). Such a file can hide the `permissionMode` of the agent that really runs, if both share a name.
+- **Uncommitted agent files and worktrees**: an agent pinned only in an uncommitted project file is not found from a worktree and runs in the inherited mode when this extension does not see its start (a workflow started inside a child, a schedule tick) or when the child that starts it runs in a worktree itself. The same goes for an uncommitted file that gives an agent of its own the name of one of yours as an alias: in the worktree, nothing shows that your mode for that name should count. Use `children.agentModes` in your pi-user file, under the agent's full name, for such agents. Your own pi-user file and user agent files are found from every worktree.
+- **Agent files pi-subagents leaves out for other reasons** still count here: folders in `subagents.agentExcludeDirs`, and files it rejects as invalid (such as a removed field). Such a file can hide the `permissionMode` of the agent that really runs, if both share a name. A project's file cannot hide a stricter mode of yours.
 - **Children sharing one process** (a resumed run with an attached chain, a child reopened after an aborted compaction, or a foreground child that loads this extension) also share the modes handed to their own children: the strictest one counts, so an agent pinned looser can lose that pin there.
-- **`agentScope`** is not considered: when a project and a user agent share a name, the project file's `permissionMode` and `async` count.
+- **`agentScope`** is not considered: when a project and a user agent share a name, the project file's `async` counts, and the stricter of the two modes.
 - **A workflow script started inside a child** can run a foreground child (`async: false`) without the foreground check.
 - **Foreground workflow children the launch offer does not show**: a script can start one with a value for `async` that is not a boolean but counts as false (`async: 0`, `async: ""`), with `clarify: true`, or with `async: false` and `foregroundOnly: true` when pi-subagents' `forceTopLevelAsync` is on. The offer does not show `clarify`, `foregroundOnly` or an `async` that is not a boolean, so the child is taken for a background one and runs without modes, rules or floor.
 - **`Agent(name)` rules match the name used in the call**, not the agent's aliases.
-- **Frontmatter `permissionMode` and `async` in `subagents.agentScanDirs`** directories are not read, unless the directory is an agent folder of the session's directory or a parent of it (then a stricter mode counts); use `children.agentModes` for those agents. pi-subagents' own agent files are read where the agent is started, with the exception in the next point; a child reads them only from an npm install.
-- **Aliases must be on one line** (`aliases: helper, hand`). A YAML block list isn't recognised, so spawning by such an alias ignores that file's `permissionMode`. The same goes for aliases of agents whose files are not read: those in `agentScanDirs` or brought by another pi package, and pi-subagents' own agents when it is not installed from npm and `disableBuiltins` or `agentScanDirs` is set. Such a child still keeps to the call's limit. The child doesn't know a `children.agentModes` entry for such an alias; the entry changes only the limit of a single start and the foreground check. A stricter entry therefore works on a single start, but not for background children of `tasks`, `chain` and workflows. A looser one does not make the child looser by itself: it lets a looser mode in the agent's own file apply, and lets `async: false` through. Call the agent by its real name and set the entry for that. In the other direction, an agent from another pi package whose name is an alias of a pi-subagents agent is taken for that agent: a stricter entry for that agent also limits single starts of this one, and a looser one lets it through the foreground check.
+- **Frontmatter `permissionMode` and `async` in `subagents.agentScanDirs`** directories are not read, unless the directory is an agent folder of the session's directory or a parent of it (then a stricter mode counts); use `children.agentModes` for those agents, in your pi-user file if it should loosen. If a project agent takes the name of such an agent, only an entry for that name in your pi-user file limits it. pi-subagents' own agent files are read where the agent is started, with the exception in the next point; a child reads them only from an npm install.
+- **A project agent can take a built-in agent's alias** if this extension does not read its file, for example when its name is on the line after `name:`. Say you have the entry `worker: default`, and the project has such an agent named `coder`, which is also an alias of `worker`. If pi-subagents is installed from git, your entry does not limit that agent in `tasks`, `chain` and workflows. Add an entry for `coder` in your pi-user file. An alias of your own agents is not affected.
+- **Aliases must be on one line** (`aliases: helper, hand`). A YAML block list isn't recognised, so spawning by such an alias ignores that file's `permissionMode`. The same goes for aliases of agents whose files are not read: those in `agentScanDirs` or brought by another pi package, and pi-subagents' own agents when it is not installed from npm and `disableBuiltins` or `agentScanDirs` is set. If only the project's settings set it, a stricter entry of yours still counts where the agent is started. Such a child still keeps to the call's limit. The child doesn't know a `children.agentModes` entry for such an alias; the entry changes only the limit of a single start and the foreground check. A stricter entry therefore works on a single start, but not for background children of `tasks`, `chain` and workflows. A looser one does not make the child looser by itself: it lets a looser mode in a user agent file apply, and lets `async: false` through. Call the agent by its real name and set the entry for that. In the other direction, an agent from another pi package whose name is an alias of a pi-subagents agent is taken for that agent: a stricter entry for that agent also limits single starts of this one, and a looser one lets it through the foreground check. In a project with a `.pi` or `.agents` folder, or a `package.json` that names agents for pi-subagents, an agent whose file is not found and whose name is an alias of one of your agents gets that agent's mode if it is stricter. An agent with a package (`team.rev`) is also held to your mode for its short name (`rev`), unless you have an entry for the full name.
 - **Unknown mode values are skipped without a warning** in `children.agentModes` and `permissionMode`; the next source in the resolution order applies. Check the spelling of a mode that seems to have no effect.
 - **An agent file with no closing `---` still supplies its `permissionMode`**, although pi-subagents skips the file and may run another agent of the same name.
 
@@ -260,7 +353,7 @@ Two footer slots:
 - 🧭 Mode — active mode + origin (`set by --permission-mode flag` / config / hard default / cycling / picker)
 - 📜 Rules by source — the full rule table grouped by source file, with `(+N more source)` provenance on deduped rules
 - ⚠️ Invalid specs — every rejected spec with file + message + count
-- 👥 Children — agentModes overrides, inheritance channel state, floor, ask degradation
+- 👥 Children — agentModes overrides (as written: a project's looser entry is listed too, although it is ignored), inheritance channel state, floor, ask degradation
 - 🔁 Hot-reload — watched dirs, pending change, last load time
 
 ## Always-on safety floor

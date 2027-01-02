@@ -321,7 +321,7 @@ export function isCaseInsensitiveFs(p: string): boolean {
  * NFKD + case mapping over-folds; that only errs toward blocking. Lowering
  * first takes `ẞ` (U+1E9E) to `ß`, which then uppercases to `SS`.
  */
-const foldName = (p: string): string => p.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase();
+export const foldName = (p: string): string => p.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase();
 
 /** Is `target` the protected `entry` or beneath it (#16)? Lexical match, or
  * realpath match (`realTarget` is computed once per checked path). The entry is
@@ -578,7 +578,7 @@ function resolveShellTarget(target: string, cwd: string, home: string): string {
  * 20 ms, or a network wait), and any bash word may name one. */
 const AUTOMOUNT = process.platform === "darwin" ? /^(?:\/System\/Volumes\/Data)?\/(?:home|net|Network)\//i : /(?!)/;
 
-type Realpath = {
+export type Realpath = {
   of(absolute: string): string;
   /** The real path of a directory entry, left on the data volume (see parentOf),
    * or undefined when it does not exist. */
@@ -591,7 +591,7 @@ type Realpath = {
  * from the root, memoized, and stops at the first missing directory. Paths
  * beneath an automount root are compared as written. Like realpathLenient, it
  * returns data-volume paths as their normal path (#24). */
-function wordRealpath(): Realpath {
+export function wordRealpath(): Realpath {
   type Found = { real: string; raw?: string; exists: boolean };
   const known = new Map<string, Found>();
   const lookup = (p: string, realParent: string): Found => {
@@ -661,7 +661,7 @@ function realGlob(abs: string, realpath: Realpath): string | undefined {
 }
 
 /** Every absolute path (masked) that `path` may reach. */
-function candidates(path: string, cwd: string | undefined, realpath: Realpath): string[] {
+export function candidates(path: string, cwd: string | undefined, realpath: Realpath): string[] {
   const abs = absolutePath(path, cwd);
   const found = [abs, abs && realGlob(abs, realpath), kernelPath(path, cwd, realpath)];
   // macOS's bash 3.2 lets `.*` match `..` too.
@@ -771,7 +771,7 @@ function wordReason(
  * what follows a `:` is on another machine. */
 type WordRole = "path" | "text" | "listed" | "remote";
 
-const PRINTS = new Set(["echo", "printf"]);
+export const PRINTS = new Set(["echo", "printf"]);
 const LISTS = new Set(["ls", "eza", "du", "stat"]);
 const COPIES = new Set(["scp", "rsync", "sftp"]);
 const GREPS = new Set(["grep", "egrep", "fgrep", "rg"]);
@@ -847,7 +847,7 @@ function skippedNames(words: ShellWord[], start: number, name: string): number[]
 /** The role of each word of a command. A floor block cannot be overridden, so
  * words that only name a path (`--exclude=.ssh`, `grep .profile f`) must not
  * count. A word is `text` only where the command is known not to open it. */
-function wordRoles(words: ShellWord[]): (i: number) => WordRole {
+export function wordRoles(words: ShellWord[]): (i: number) => WordRole {
   const first = commandIndex(words);
   const at = programIndex(words);
   const command = at < 0 ? "" : commandName(words[at]!.text);
@@ -1032,6 +1032,17 @@ function usesMacAlias(abs: string, realpath: Realpath): boolean {
   return below !== undefined && ALIAS_NAMES.some((name) => globSegmentMatches(top!.toLowerCase(), name) || globSegmentMatches(top!, name));
 }
 
+/** What splits an argument that may hold a path. */
+export const PART_SEPARATOR = /[=:,;@<]/;
+
+/** `word` and the parts of it a program may read as a path, without options. */
+export function wordParts(word: string, separator: RegExp): string[] {
+  const parts = new Set(word.split(separator));
+  if (/^-[A-Za-z].*[./]/.test(word)) parts.add(word.slice(2));
+  parts.add(word);
+  return [...parts].filter((part) => !part.startsWith("-"));
+}
+
 /** The protected path `word` names or lies beneath, trying the whole word and
  * the parts a program may read as a path (`--file=P`, `-iP`, `@P`, `P:/mnt`). */
 function protectedWord(
@@ -1045,12 +1056,9 @@ function protectedWord(
   const literal = entries.find((e) => plainWord.includes(e.path));
   if (literal) return literal.path;
   // A web address is not split: what follows its `=` or `:` is not a local path.
-  const separator = /^https?:\/\//i.test(word) ? /(?!)/ : role === "remote" ? /[=,;@<]|:.*/s : /[=:,;@<]/;
-  const parts = new Set(word.split(separator));
-  if (/^-[A-Za-z].*[./]/.test(word)) parts.add(word.slice(2));
-  if (!word.startsWith("-")) parts.add(word);
-  for (const part of parts) {
-    if (part.startsWith("-") || (role === "text" && !part.startsWith("/"))) continue;
+  const separator = /^https?:\/\//i.test(word) ? /(?!)/ : role === "remote" ? /[=,;@<]|:.*/s : PART_SEPARATOR;
+  for (const part of wordParts(word, separator)) {
+    if (role === "text" && !part.startsWith("/")) continue;
     for (const abs of candidates(part, cwd, realpath)) {
       if (role !== "text" && usesMacAlias(abs, realpath)) return ALIAS;
       if (hasGlob(abs)) {
