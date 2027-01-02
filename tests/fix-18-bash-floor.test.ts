@@ -666,14 +666,20 @@ test("#18: in a substitution, `EOF)` ends a heredoc before a later lone EOF (RC-
   const starts = [
     "git commit -m \"$(cat <<'EOF'\nmsg\nEOF)\"", "git commit -m \"$(cat <<'EOF'\nmsg\nEOF )\"", "x=$(cat <<EOF\nmsg\nEOF)", "git commit -m \"$(cat <<-'EOF'\n\tmsg\n\tEOF)\"", "cat <(cat <<'EOF'\nmsg\nEOF)",
     "echo \"$(echo \"$(cat <<'EOF'\nmsg\nEOF)\")\"", "echo \"$( (cat <<'EOF'\nmsg\nEOF) )\"", "echo \"$(cat <<'EOF'\nmsg\nEOF\t | tr a b)\"", "echo \"$(cat <<'EOF'\nfoo (bar\nEOF)\"",
-    "x=\"$(cat <<'EOF'\nmsg\nEOF | sed 's/(a)/b/')\"",
+    ..."EOFx)~EOF | tr a b)~EOF | sed 's/(a)/b/')~EOF | tr ')' b)~EOF | tr '(' b)~EOF | tr \\) b)~EOF $(true))".split("~").map((end) => `x="$(cat <<'EOF'\nmsg\n${end}"`),
   ];
   blocks(starts.flatMap((c) => [c + later("cat ../.netrc"), MISE + c + later("cat ../.netrc"), c + later("bash <<'X'\ncat ../.netrc\nX")]), PROTECTED);
   blocks(starts.flatMap((c) => [c + later('rm -rf "$HOME"'), c + later("cd .. && rm -rf *")]), RM);
   blocks(starts.map((c) => c + later("rm -rf *")), RM, atHome);
   passes(starts.map((c) => c + later("npm test")));
+  blocks(["Ensure it works :)", "Ex)"].map((line) => `x="$(cat <<'E'\nmsg\n${line}"\ncat ../.netrc\ncat > n <<'E'\nx\nE`), PROTECTED);
+  // A `)` with its `(`, or in quotes, does not end it. Nor does it hide what follows.
+  blocks(["Ensure it isn't slow (see docs)", "Ensure it isn't slow :)", "E ')'"].map((line) => `x="$(cat <<'E'\nIt doesn't hang\n${line}\nE\n)"\ncat ../.netrc\necho 'done'`), PROTECTED);
+  passes([`git commit -m "$(cat <<'M'\nMerge (x)\nUpdate .zshrc docs\nM\n)"`], atHome);
+  // Bash 3.2 counts the "(a" too and reads on to the lone E, bash 5 stops at the smiley.
+  blocks([`x=$(cat <<'E'\n(a\nEnsure :)\nisn't\nE\n)\ncat ../.netrc\necho 'done'`], PROTECTED);
   // Elsewhere the heredoc goes on to the lone EOF.
-  passes([`git commit -m "$(cat <<'EOF'\nit's in ../.netrc\nEOFS\nEOF\n)"`, `cat > a.md <<'EOF'\nEOF) ends it\ncat ../.netrc\nEOF`, `(cat > a.md <<'EOF'\nEOF)\ncat ../.netrc\nEOF\n)`]);
+  passes([`git commit -m "$(cat <<'EOF'\nit's in ../.netrc\nEOF (see ../.netrc)\nEOFS\nEOF\n)"`, `cat > a.md <<'EOF'\nEOF) ends it\ncat ../.netrc\nEOF`, `(cat > a.md <<'EOF'\nEOF)\ncat ../.netrc\nEOF\n)`]);
 });
 
 test("#18: a heredoc printed into the code of `bash -c` or `eval` is code", () => {

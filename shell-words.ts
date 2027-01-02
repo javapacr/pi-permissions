@@ -135,6 +135,13 @@ export function programIndex(words: ShellWord[]): number {
 /** Every simple command in `command`, including those in substitutions,
  * subshells, `bash -c`/`eval` strings and heredocs fed to a shell. */
 export function readShell(command: string, home: string, cwd: string | undefined): SimpleCommand[] {
+  const ends = { atParen: true, used: false };
+  const out = readWith(ends, command, home, cwd);
+  // Bash 3.2 and 5 don't always agree on that end, so read it the other way too.
+  return ends.used ? out.concat(readWith({ atParen: false, used: false }, command, home, cwd)) : out;
+}
+
+function readWith(ends: Budget["ends"], command: string, home: string, cwd: string | undefined): SimpleCommand[] {
   const redefined = new Set(distrustsJumps(command) ? JUMPS.keys() : []);
   for (;;) {
     const known = redefined.size;
@@ -145,6 +152,7 @@ export function readShell(command: string, home: string, cwd: string | undefined
       folderChecks: MAX_FOLDER_CHECKS,
       redefined,
       shellFunctions: new Set(),
+      ends,
     }, 0).list(
       [cwd === undefined ? undefined : mask(cwd)],
     );
@@ -183,6 +191,8 @@ type Budget = {
   readonly redefined: Set<string>;
   /** Functions that run shell code. */
   readonly shellFunctions: Set<string>;
+  /** Whether {@link closesParen} ends a heredoc before its delimiter line, and whether it did. */
+  readonly ends: { readonly atParen: boolean; used: boolean };
 };
 
 /** How many {@link JUMPS} were read, how many of them may not run, and how many are
@@ -1240,9 +1250,9 @@ class Reader {
   private readCopied(word: ShellWord): void {
     for (const doc of this.inWord.get(word) ?? []) {
       const before = doc.before ?? "";
-      this.budget.steps -= before.length >> 5;
+      this.budget.steps -= before.length >> 3;
       this.step();
-      if (doc.copied && !endsInQuotes(before)) this.readHeredoc(doc, true);
+      if (doc.copied && !outsideQuotes(before).open) this.readHeredoc(doc, true);
     }
   }
 
@@ -1255,9 +1265,9 @@ class Reader {
     let at = start;
     let beforeParen: number | undefined;
     // In a substitution, `EOF)` ends the heredoc, also when a later line holds the delimiter
-    // alone. So does `EOF | sort)`: bash 3.2 ends the substitution at the `)`, and bash 5 the
-    // heredoc at any such line with a `)` in it.
-    const endsAtParen = (line: string): boolean => this.substitutions > 0 && line.startsWith(doc.delimiter) && line.includes(")", doc.delimiter.length);
+    // alone. So do `EOFx)` and `EOF | sort)`: bash 3.2 ends the substitution at the `)`, and
+    // bash 5 the heredoc.
+    const endsAtParen = (line: string): boolean => this.budget.ends.atParen && this.substitutions > 0 && line.startsWith(doc.delimiter) && closesParen(line.slice(doc.delimiter.length));
     while (at < s.length) {
       this.step();
       const newline = s.indexOf("\n", at);
@@ -1270,6 +1280,7 @@ class Reader {
         return;
       }
       if (endsAtParen(line)) {
+        this.budget.ends.used = true;
         doc.body = s.slice(start, at);
         this.readHeredoc(doc, doc.isCode);
         this.i = end - line.length + doc.delimiter.length;
@@ -1360,16 +1371,28 @@ class Reader {
   }
 }
 
-/** Does this piece of shell code stop inside quotes? */
-function endsInQuotes(code: string): boolean {
+/** Each character of `code` outside quotes, and whether it stops inside some. */
+function outsideQuotes(code: string): { chars: string; open: boolean } {
   let quote = "";
+  let chars = "";
   for (let i = 0; i < code.length; i++) {
     const c = code[i]!;
     if (c === "\\" && quote !== "'") i++;
     else if (quote !== "") quote = c === quote ? "" : quote;
     else if (c === "'" || c === '"') quote = c;
+    else chars += c;
   }
-  return quote !== "";
+  return { chars, open: quote !== "" };
+}
+
+/** Does this text have a `)` without its `(`, outside quotes? */
+function closesParen(text: string): boolean {
+  let depth = 0;
+  for (const c of text.includes(")") ? outsideQuotes(text).chars : "") {
+    if (c === "(") depth++;
+    else if (c === ")" && depth-- === 0) return true;
+  }
+  return false;
 }
 
 /** `xargs` and `parallel` turn their input into arguments. */
