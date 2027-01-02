@@ -48,6 +48,16 @@ In a subagent, which cannot prompt, "prompt" means the call is blocked.
 
 Every word is checked as a path, flags included, because BSD tools stop reading flags at the first operand. Relative words are resolved against the cwd and its realpath, since `..` differs between the two. The paths are not normalised as pi's tools do: bash keeps a leading `@`.
 
+A `Read` rule may itself name a file through a link (`Read(//etc/hosts)` on macOS), so the rules are also resolved (`resolveCompiledPath`). That works for the folders before the first glob only.
+
+### Work is bounded
+
+The command is agent input, and each path costs several lookups (about 4 ms). `isTooLongToCheck` counts before the first lookup, and past the limit the command prompts. The rules and the floor don't depend on that limit. Avoid regexes that are quadratic on long input.
+
+### Programs
+
+A listed program must be one the agent cannot replace, so its file may not be writable by the user's account: `acceptEdits` allows writes outside the work folder, and overwriting keeps the execute bit. Apple's `/usr/bin/git` is a stub that starts the git named in `xcrun_db`, a cache in the user's temp folder (`xcrun_verbose=1 /usr/bin/git --version` shows the lookup). It never runs free.
+
 Commands that go through folders are never free while a `Read` deny or ask rule exists: what they will meet is not known beforehand.
 
 ### git reads more than the command says
@@ -59,7 +69,11 @@ Each of these ran a program or printed a protected file before its check existed
 | Config keys that name a program | allowlist for the repository's config, list of risky keys for every other scope |
 | `GIT_*` variables | allowlist |
 | `post-index-change` hook, submodules | the command prompts when there is one |
-| A link in `.git`, such as `packed-refs` → a secret: git prints its lines in an error | no link in the git folder, except below `hooks` |
+| A folder with its own `.git` in place of an indexed file: git reads that `.git` | no indexed path may be a folder |
+| `mailmap.file`: git log prints the names in it | risky key for every scope outside the repository |
+| A section with an empty name, `[filter ""]` | the patterns accept empty names |
+| A command before git that waits (`tail -f x \| head -1; git status`) while the config changes | only git, `echo` and `pwd` may come before git |
+| A link in `.git`, such as `packed-refs` → a secret: git prints its lines in an error | only plain files and folders in the git folder, except below `hooks` |
 | `core.attributesFile` naming a secret: git quotes its lines in a warning | risky key for every scope outside the repository |
 | `objects/info/alternates`, `commondir`, a `gitdir:` file: `git log` prints another repository's history | the git folder must be the repository's own and borrow no objects |
 | Another call in the same message that writes the config first | git runs free only beside calls that read |
@@ -70,7 +84,7 @@ The order of the probes in `inspectRepository` matters: nothing the repository s
 
 ### Rules still win
 
-`withPartRules` adds the deny and ask rules of each part, as written and without quotes, in every mode. `rules/bash.ts` also finds rules inside chains. Both stay: this check does not depend on how that one reads a chain.
+`withPartRules` adds the deny and ask rules of each part, as written and without quotes, in every mode. It compares plain text (`plainCommandMatcher`): reading the part without its quotes as shell again would turn `grep 'a|curl x'` into a `curl` command. `rules/bash.ts` also finds rules inside chains. Both stay: this check does not depend on how that one reads a chain.
 
 Commands behind `rtk` or `mise exec --` are not on the list, although ask and deny rules look behind them.
 
