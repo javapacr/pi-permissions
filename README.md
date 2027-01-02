@@ -16,10 +16,10 @@ Cycle with **`ctrl+shift+m`** (or `/permissions`). Order: `default → acceptEdi
 | Mode | Status | Behavior |
 |---|---|---|
 | `default` | ⏵ | Reads free; every other tool prompts unless an allow rule matches |
-| `acceptEdits` | ⏵⏵ | Write/edit auto-allowed (minus deny/ask rules + safety floor); rest per `default` |
-| `bypassPermissions` | ⏭ | **Startup default.** Everything passes except deny/ask rules + safety floor |
+| `acceptEdits` | ⏵⏵ | Write/edit auto-allowed (minus deny/ask rules, safety floor and [permission files](#permission-files-are-protected)); rest per `default` |
+| `bypassPermissions` | ⏭ | **Startup default.** Everything passes except deny/ask rules, safety floor and [permission files](#permission-files-are-protected) |
 
-**Invariant: `deny > ask > mode baseline > allow`.** Deny rules and the always-on safety floor block in *every* mode, including bypass; ask rules prompt in *every* mode, including bypass. Allow rules are consulted only where they change the outcome.
+**Invariant: `deny > ask > mode baseline > allow`.** Deny rules and the always-on safety floor block in *every* mode, including bypass; ask rules prompt in *every* mode, including bypass. Allow rules are consulted only where they change the outcome. A call that may change the agent's own permissions [prompts in every mode too](#permission-files-are-protected); that check comes after deny and before ask.
 
 Composition matrix (as unit-pinned):
 
@@ -29,7 +29,7 @@ Composition matrix (as unit-pinned):
 | `default` | block | prompt | pass | prompt |
 | `acceptEdits` | block | prompt | pass | Edit/Write pass; else prompt |
 
-Free in every non-bypass baseline: read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`.
+Free in every non-bypass baseline (and never asked about by the [permission file check](#permission-files-are-protected)): read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`.
 
 ### Keyboard shortcut — why not Shift+Tab
 
@@ -187,6 +187,38 @@ Bash titles carry a risk annotation (⚠️ DANGEROUS recursive-delete-outside-p
 - **"Allow in project directory" persists an allow rule** to the committed `.pi/permissions.json`; **"Allow in global directory"** persists to `<agentDir>/permissions.json` (honors `PI_CODING_AGENT_DIR`, default `~/.pi/agent/permissions.json` — the loader's own pi-user path, so the rule reloads in every later session). Both are decision D5 (revised 2026-08-30 by user choice: the dialog may write the committed project config). Writes are atomic (tmp+rename) and effective from the next call with no restart. Persisted path specs use the `//` fs-root anchor (`Edit(//Users/you/project/src/foo.ts)`) so they re-match from any scope; `Write` approvals persist as `Edit` (the governing row). Unpersistable targets (WebFetch without a hostname — no narrower rule than whole-tool exists — plus whole-gateway `mcp` and registry-unresolved fallbacks) get a warning and session-only allow.
 - **A matched *ask* rule hides the two persist options** (W2): a persisted allow cannot override an ask rule (`ask > allow` globally), so the dialog offers only `Allow now`, `Allow for this session` and `Deny`; the ask rule is never edited or removed.
 - **Headless (`pi -p`, no UI) fails closed** with an instructive reason naming the spec, the mode, and the unblock paths (add an allow rule / restart in bypass). Ask dialogs can never hang a headless run.
+
+## Permission files are protected
+
+An agent has to ask you before it changes its own permissions. This holds in every mode, bypass included.
+
+These calls prompt:
+
+- **Edit or write of a permission file**: `permissions.json` or `permissions.local.json` anywhere under a `.pi` folder, or `<agentDir>/permissions.json`. Links and other spellings of the path count too.
+- **Edit or write of an agent file that changes a mode**: the edit is tried in memory first. It prompts if any name the file answers to (`name`, `package.name`, an alias or the file name) then gets another mode, looser or stricter. So a new agent file with a `permissionMode` prompts, and so does a new file that hides another agent. An entry in `children.agentModes` does not hide such a change. An edit that cannot be applied exactly prompts too. Other edits of agent files, such as the prompt text, work as before.
+- **A bash or PowerShell command that names a permission file, an agent file or an agent folder**, even only to read it, because the check does not know what the command does with it. Use the read tool instead: `read`, `grep`, `find` and `ls` stay free. A command that is too complex to read prompts as well.
+
+Agent files are the `.md` files in `.pi/agents`, `.agents` (without `.agents/skills`), `<agentDir>/agents` and the `agents` folder of pi-subagents, and the files that links in those folders lead to.
+
+The prompt says what the call would change. It offers only `Allow now` and `Deny`. Nothing is remembered or saved: the next call asks again. No allow rule, earlier approval or `useDefaults` setting skips it. Deny rules and the safety floor still block first. Where nobody can be asked (a subagent, or no UI), the call is denied, and the reason tells the agent to bring it to you.
+
+Your own ways still work without a prompt: the save options of the ask dialog, and editing the files by hand.
+
+Some ordinary commands now prompt: `ls .pi/agents`, `git add .pi/agents/worker.md`, `git diff -- .pi/permissions.json`, `rg x .pi/agents`, `ls -d .*` (it matches `.agents`), and `cat "$DIR/permissions.json"` or `ls "$DIR/agents"`, where only the shell knows the folder. After `cd "$DIR"`, `cat permissions.json` and `ls agents` prompt for the same reason. A commit message, or a search pattern such as `rg '.pi/agents' docs`, does not.
+
+The check has limits. It does not see:
+
+- **Scripts**: what `python x.py`, `npm run x` or `./x.sh` writes, and code in another program's argument (`node -e '…'`).
+- **MCP and extension tools that write files**: for example the `create` and `update` actions of pi-subagents, which write agent files.
+- **Whole-folder commands**: `rm -r .pi`, `mv .pi x`, `cp -r x/.pi .`, `git checkout .`, `git apply x.patch`, `tar -x`. They change the files without naming them.
+- **Searches that act**: `find . -name permissions.json -delete`, and names that reach `xargs` as input.
+- **Values only the shell knows** anywhere but at the start of a path: `cat .pi/$F`. The other limits of [how bash is read](#how-the-floor-reads-a-bash-command) apply too.
+- **Links made in the same command**: `ln -s .pi p && rm p/permissions.json`. Hard links to these files are not followed either.
+- **Other settings**: pi's `settings.json`, and agent file fields other than the mode. An agent whose `extensions` list leaves this extension out runs without any rules (see [Known gaps](#known-gaps)).
+- **Agent folders of other profiles and linked agent folders of other projects**: their permission files are protected, those agent files are not.
+- **Other projects' agents when a user agent file changes**: modes are compared for this project and for your user agents alone, so a user file that takes over the name of an agent in another project can pass.
+- **A new `.pi` or `.agents` folder inside the project**: it makes that subfolder a project of its own, so agents started there can miss the outer project's agent files.
+- **Several edits of one agent file in the same turn**: each is checked against the file as it is when the check runs.
 
 ## Child policy (pi-subagents)
 

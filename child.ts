@@ -23,7 +23,7 @@
  * override get the rules-on-bypass floor (the FS2 baseline).
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { getModeMeta, isValidMode, REMOVED_MODE, REMOVED_MODE_FALLBACK, REMOVED_MODE_MESSAGE } from "./modes.ts";
@@ -31,6 +31,7 @@ import type { PermissionMode } from "./modes.ts";
 import type { CanonicalTarget, ParsedRule } from "./types.ts";
 import { getPiAgentDir } from "./canonicalize.ts";
 import { askRuleReason } from "./ask.ts";
+import { realpathLenient } from "./safety.ts";
 
 /** pi-subagents' per-spawn extension-bindings channel (Step-0 verified). */
 export const EXTENSION_BINDINGS_ENV = "PI_SUBAGENT_EXTENSION_BINDINGS";
@@ -93,7 +94,22 @@ export interface AgentOverrideInput {
   builtinAgentsDir?: string | undefined;
   /** Shared by the lookups of one tool call, so each agent file is read once. */
   lookups?: Lookups | undefined;
+  /** Default: the files on disk. self-edit.ts shows an edit here before it is made; use separate `lookups` then. */
+  files?: AgentFiles;
 }
+
+/** How the lookups read agent files and folders. */
+export type AgentFiles = {
+  isDirectory(path: string): boolean;
+  list(dir: string): string[];
+  read(filePath: string): string;
+};
+
+export const FILES_ON_DISK: AgentFiles = {
+  isDirectory,
+  list: (dir) => readdirSync(dir),
+  read: (filePath) => readFileSync(filePath, "utf8"),
+};
 
 export type Lookups = Map<string, unknown>;
 
@@ -105,10 +121,10 @@ export function once<T>(lookups: Lookups | undefined, key: string, find: () => T
 }
 
 /** The frontmatter of an agent file; undefined when it is missing or unreadable. */
-export function readDefinition(filePath: string, lookups: Lookups | undefined): Record<string, string> | undefined {
+export function readDefinition(filePath: string, { lookups, files = FILES_ON_DISK }: Pick<AgentOverrideInput, "lookups" | "files">): Record<string, string> | undefined {
   return once(lookups, `file ${filePath}`, () => {
     try {
-      return parseFrontmatter(readFileSync(filePath, "utf8"));
+      return parseFrontmatter(files.read(filePath));
     } catch {
       return undefined;
     }
@@ -167,7 +183,7 @@ export function configAgentModes(children: Record<string, unknown> | undefined):
  * permissionMode only: pi-subagents keeps it in names and aliases, and those
  * must match the names it spawns.
  */
-function parseFrontmatter(content: string): Record<string, string> {
+export function parseFrontmatter(content: string): Record<string, string> {
   const text = content.replace(/\r\n/g, "\n");
   if (!text.startsWith("---")) return {};
   const end = text.indexOf("\n---", 3);
@@ -205,7 +221,7 @@ function normalizePackageName(value: string | undefined): string | undefined {
  * Undefined for a file pi-subagents skips: no `name`, no `description` or an
  * invalid package.
  */
-function definitionNames(fm: Record<string, string>): { full: string; local: string; aliases: string[] } | undefined {
+export function definitionNames(fm: Record<string, string>): { full: string; local: string; aliases: string[] } | undefined {
   const local = fm["name"];
   if (!local || !fm["description"]) return undefined;
   const packageName = normalizePackageName(fm["package"]);
@@ -241,13 +257,13 @@ function builtinsDecide(root: string | undefined, agentDir: string): boolean {
  * with a `.pi` or `.agents`, or the git root when a project's settings ask for
  * it. The home directory is user configuration, never a project.
  */
-function projectRoot(cwd: string, home: string): string | undefined {
+function projectRoot(cwd: string, home: string, files: AgentFiles): string | undefined {
   const parents: string[] = [];
   for (let dir = cwd; dir !== home; dir = dirname(dir)) {
     parents.push(dir);
     if (dirname(dir) === dir) break;
   }
-  const roots = parents.filter((dir) => isDirectory(join(dir, ".pi")) || isDirectory(join(dir, ".agents")));
+  const roots = parents.filter((dir) => files.isDirectory(join(dir, ".pi")) || files.isDirectory(join(dir, ".agents")));
   const policies = roots.map((root) => subagentSettings(join(root, ".pi", "settings.json"))?.projectRootResolution);
   const decides = policies.findIndex((policy) => policy === "nearest" || policy === "git-root");
   if (policies[decides] !== "git-root") return roots[0];
@@ -274,7 +290,8 @@ export function agentOverrideDirs(input: AgentOverrideInput): string[] {
 
   for (const extra of input.extraDirs ?? []) push(extra);
 
-  const root = projectRoot(input.cwd, home);
+  const files = input.files ?? FILES_ON_DISK;
+  const root = projectRoot(input.cwd, home, files);
   if (root) {
     push(join(root, ".pi", "agents"));
     push(join(root, ".agents"));
@@ -287,7 +304,7 @@ export function agentOverrideDirs(input: AgentOverrideInput): string[] {
     ? input.builtinAgentsDir
     : join(agentDir, "npm", "node_modules", "pi-subagents", "agents"));
 
-  return dirs.filter((d) => existsSync(d));
+  return dirs.filter((d) => files.isDirectory(d));
 }
 
 export function getPiAgentDirSafe(explicit: string | undefined): string {
@@ -299,24 +316,24 @@ export function getPiAgentDirSafe(explicit: string | undefined): string {
   }
 }
 
-const PRUNED_DIRS = [".git", "node_modules", ".pi", "sync-backups"];
+export const PRUNED_DIRS = [".git", "node_modules", ".pi", "sync-backups"];
 
 /**
  * Markdown files under an agent dir, nested ones included, as pi-subagents
  * finds them: without nested projects or repositories. A legacy `.agents` dir
  * also holds `skills/`, which are no agents.
  */
-function definitionFiles(dir: string, skipSkills = basename(dir) === ".agents", seen = new Set<string>()): string[] {
+function definitionFiles(dir: string, files: AgentFiles, skipSkills = basename(dir) === ".agents", seen = new Set<string>()): string[] {
   try {
-    const real = realpathSync(dir);
+    const real = realpathLenient(dir);
     if (seen.has(real)) return [];
     seen.add(real);
-    return readdirSync(dir).sort((a, b) => a.localeCompare(b)).flatMap((entry) => {
+    return files.list(dir).sort((a, b) => a.localeCompare(b)).flatMap((entry) => {
       const full = join(dir, entry);
-      if (!isDirectory(full)) return entry.endsWith(".md") && !entry.endsWith(".chain.md") ? [full] : [];
+      if (!files.isDirectory(full)) return entry.endsWith(".md") && !entry.endsWith(".chain.md") ? [full] : [];
       if (PRUNED_DIRS.includes(entry) || (skipSkills && entry.toLowerCase() === "skills")) return [];
       const nested = [".git", ".pi", ".agents"].some((marker) => existsSync(join(full, marker)));
-      return nested ? [] : definitionFiles(full, false, seen);
+      return nested ? [] : definitionFiles(full, files, false, seen);
     });
   } catch {
     return []; // unreadable dir
@@ -341,8 +358,8 @@ export function agentDefinition(
 ): { names: string[]; fields: Record<string, string>; filePath: string } | undefined {
   if (!input.agentName) return undefined;
   const wanted = input.agentName;
-  const found = once(input.lookups, `agents ${input.cwd}`, () => agentOverrideDirs(input).flatMap((dir) => definitionFiles(dir).reverse().flatMap((filePath) => {
-    const fields = readDefinition(filePath, input.lookups);
+  const found = once(input.lookups, `agents ${input.cwd}`, () => agentOverrideDirs(input).flatMap((dir) => definitionFiles(dir, input.files ?? FILES_ON_DISK).reverse().flatMap((filePath) => {
+    const fields = readDefinition(filePath, input);
     const names = fields && definitionNames(fields);
     return names ? [{ ...names, fields, filePath }] : [];
   })));

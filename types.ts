@@ -105,10 +105,12 @@ export type EvalResult = {
 	action: RuleAction | "none";
 	/** The rule that produced the decision (undefined for "none"). */
 	matchedRule?: ParsedRule;
-	/** Primary source file of matchedRule, or "safety" for a safety floor block. */
+	/** Primary source file of matchedRule, "safety" for a safety floor block, or "self-edit". */
 	source?: string;
 	/** Set when the safety hook blocked (FS3 wires the real floor; FS1 = pass-through). */
 	safetyReason?: string;
+	/** Set on an "ask" that no rule made: the call may change the agent's own permissions (self-edit.ts). */
+	selfEditReason?: string;
 };
 
 /** Config-scope identifiers (D3/D6/D11: bundled defaults + three pi scopes). */

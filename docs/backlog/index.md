@@ -12,7 +12,7 @@ One item per file (`item<N>.md`), numbered by priority (author order for item1�
 | [item6](item6.md) | PS safelist rollout: `kaf`/`aws` | closed — superseded (mode removed in #21) | S |
 | [item7](item7.md) | `protectedPaths`: extend, not replace | closed — superseded (union shipped in W4; config floor in W3) | S |
 | [item8](item8.md) | FS6 rollout execution (install ×2, retire zackify+bridge) | user-gated | M |
-| [item9](item9.md) | R5: config self-modification under acceptEdits | needs-design | L |
+| [item9](item9.md) | R5: config self-modification under acceptEdits | done (#40) | L |
 | [item10](item10.md) | Upstream pi-core filing: intercom `before_agent_start` bypass | optional | S |
 | [item11](item11.md) | Parked safety gaps (phase-2 bundle) | parked | M–L |
 | [item12](item12.md) | Script invocation caps (exfil-loop defense-in-depth) | ready | S |

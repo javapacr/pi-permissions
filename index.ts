@@ -14,7 +14,7 @@
  * (canonicalize → evaluate) composed with the 3-mode baselines, the always-on
  * safety floor, and the single ask dialog:
  *
- *   canonicalize → safety floor → deny → ask → mode baseline → allow
+ *   canonicalize → safety floor → deny → self-edit → ask → mode baseline → allow
  *
  * Invariant (D7 + backlog FS2): deny > ask > mode baseline > allow. Ask
  * prompts even in bypass. Allow rules are consulted only where they change
@@ -52,7 +52,8 @@ import { buildDefaultMcpRegistry, canonicalize, getPiAgentDir } from "./canonica
 import { evaluate } from "./evaluator.ts";
 import type { EvaluateOptions } from "./evaluator.ts";
 import { expandHome, makeSafetyFloor } from "./safety.ts";
-import { AskCache, resolveAsk, type RiskLists } from "./ask.ts";
+import { AskCache, onceReason, resolveAsk, type RiskLists } from "./ask.ts";
+import { selfEditReason } from "./self-edit.ts";
 import { BUNDLED_DEFAULTS_FILE } from "./defaults.ts";
 import {
   CHILD_AGENT_ENV,
@@ -521,6 +522,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     matchedRule: ParsedRule | undefined,
     ctx: UiContext,
     approvals: AskCache,
+    once?: string,
   ) => {
     const result = await resolveAsk({
       target,
@@ -528,6 +530,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       ctx,
       mode,
       cache: approvals,
+      once,
       home,
       riskLists: dangerLists,
       onDialogClosed: () => lookups.clear(),
@@ -649,6 +652,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   /** Ask rules, allow rules and the mode baseline for one target that no deny rule matched. */
   const settle = async (target: CanonicalTarget, verdict: EvalResult, ctx: UiContext, approvals = cache) => {
     const effective = isChild ? childMode : mode;
+    if (verdict.selfEditReason !== undefined) {
+      if (isChild) return { block: true as const, reason: onceReason(target, verdict.selfEditReason) };
+      return askDecision(target, undefined, ctx, approvals, verdict.selfEditReason);
+    }
     if (verdict.action === "ask") {
       // FS4 child baseline: every decision that would prompt in the parent
       // fail-closes with a surface-to-parent reason (children have no TUI).
@@ -694,7 +701,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
     const target = canonicalize(event.toolName, event.input, { cwd, home, registry });
     const { call, agents } = spawnTargets(target, event.input);
-    const verdict = evaluate(rules, call, evaluateOpts);
+    const checkSelfEdit = (each: CanonicalTarget) => selfEditReason(each, event.input, () => agentInput(undefined, cwd));
+    const verdict = evaluate(rules, call, { ...evaluateOpts, checkSelfEdit });
     const named = agents.map((agent) => ({ agent, verdict: evaluate(agentRules(rules, call), agent, evaluateOpts) }));
 
     const denied = [verdict, ...named.map((each) => each.verdict)].find(({ action }) => action === "deny");

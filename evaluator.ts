@@ -1,6 +1,6 @@
 /**
  * Evaluator (FS1): canonicalize → safety (stub pass-through in FS1; FS3
- * wires the real always-on floor) → deny → ask → allow, first-match within
+ * wires the real always-on floor) → deny → self-edit → ask → allow, first-match within
  * each action list (D7: deny anywhere beats allow anywhere; ask beats allow;
  * source order never affects the outcome — only which rule is reported).
  */
@@ -18,6 +18,8 @@ export type SafetyHook = (target: CanonicalTarget) => { blocked: boolean; reason
 
 export type EvaluateOptions = {
 	checkSafety?: SafetyHook;
+	/** Why the call may change the agent's own permissions (self-edit.ts). Asks before any ask or allow rule. */
+	checkSelfEdit?: (target: CanonicalTarget) => string | undefined;
 	/** PowerShell commands match case-insensitively (Claude parity). */
 	caseInsensitiveBash?: boolean;
 };
@@ -36,6 +38,10 @@ export function evaluate(
 	}
 
 	for (const action of ["deny", "ask", "allow"] as const) {
+		if (action === "ask") {
+			const selfEditReason = opts.checkSelfEdit?.(target);
+			if (selfEditReason !== undefined) return { action, source: "self-edit", selfEditReason };
+		}
 		for (const rule of rules) {
 			if (rule.action !== action) continue;
 			if (ruleMatches(rule, target, opts)) {
