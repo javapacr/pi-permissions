@@ -22,7 +22,7 @@ How modes, rules and the safety floor reach a subagent, whatever started it. Wha
 `requireInChildren` (`required.ts`) registers `guard.ts` for the session with pi-subagents. pi-subagents snapshots that list per launch, passes it on to nested and resumed children, and refuses a start when the file fails to load or its `session_start` throws.
 
 - pi-subagents is found by the files that registered its tools and commands, and the function is resolved from that package. A bare import does not resolve between two git installs.
-- `requireForAllRunners` is not set. It would refuse external runners and other machines. That decision is open in [#29](https://github.com/javapacr/pi-permissions/issues/29); the one place to set it is the `register` call in `required.ts`.
+- `requireForAllRunners` is not set. It would refuse external runners and children placed with `machine`. That decision is open in [#29](https://github.com/javapacr/pi-permissions/issues/29); the one place to set it is the `register` call in `required.ts`.
 - A failed registration becomes `Requirement.problem`. `unguarded` turns it into a block for starts that can run in the foreground.
 
 ### Two copies in one child
@@ -40,11 +40,22 @@ How modes, rules and the safety floor reach a subagent, whatever started it. Wha
 
 ### Whose policy counts
 
-Sessions in one process share the environment variable that holds the spawn policy. A child looks its parent up by session file (`sessionPolicy`), and falls back to the environment. Without a parent file (`--no-session`) it takes the strictest of what it finds.
+Two environment variables carry policies, so background runners inherit them:
+
+- `PI_PERMISSIONS_SPAWN_POLICY` holds one policy for a whole process. Top-level sessions and every `index.ts` copy publish there.
+- `PI_PERMISSIONS_SESSION_POLICIES` holds one policy per session, by session file. A child finds its own parent there by `parentSession` in its header (`findParentPolicy`).
+
+A foreground child's guard publishes only in the second, and only once it starts an agent. In the shared one its mode would limit its parent's other children: a resume, a schedule tick, or any later start in a runner process. For the guard the parent's own policy counts alone. For `index.ts` copies it only tightens what the shared one says, so they are never looser than before #29.
+
+Without session files (`--no-session`) a foreground child takes the strictest policy among the sessions that have none and started an agent.
 
 ### `Agent` rules in the child
 
-The policy carries the parent's `Agent` deny and ask rules, and `answered`: the agents whose start passed them. `refusingRule` decides. The guard throws in `session_start`, before the first prompt. Where the system prompt names several agents, `before_agent_start` settles the name and every tool call is blocked instead.
+The policy carries the parent's `Agent` deny and ask rules, and which starts passed them. `refusingRule` decides. The guard throws in `session_start`, before the first prompt. Where the system prompt names several agents, `before_agent_start` settles the name and every tool call is blocked instead.
+
+The child knows only its real name, and the call may have used another. `agentNamed` asks pi-subagents (`pi-subagents/preflight`) which agent a name stands for. If that fails too, `answeredUntraced` is set and ask rules no longer refuse, because the alternative is to refuse a start the user has just approved.
+
+`structured_output` is free in a child that only has the guard: it returns the child's result, and those children could call it before they were checked at all.
 
 ## How to Extend / Modify
 
@@ -73,6 +84,8 @@ The policy carries the parent's `Agent` deny and ask rules, and `answered`: the 
 
 - No start is looser than before.
 - A failure to register blocks foreground starts and is reported. It never passes silently.
+- A load order that lets pi-subagents resume a workflow first is reported (`lateWarning`). Pi offers no earlier event with a session id to register at.
+- A foreground child does not change what its parent's other children get.
 
 **Decisions**
 
