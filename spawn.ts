@@ -40,6 +40,10 @@ export type SpawnPolicy = {
   agentRules?: HandedRule[];
   /** Agents whose start passed those rules in the publisher, by the name used and the full name. */
   answered?: string[];
+  /** One of them was started by a name the publisher could not trace to an agent file: its real name is unknown. */
+  answeredUntraced?: boolean;
+  /** A workflow whose starts are not offered passed the rules on every agent. */
+  answeredWorkflow?: boolean;
   /** Set by a child: what it was itself handed, for siblings in the same runner. */
   upstream?: Handed | null;
 };
@@ -55,6 +59,12 @@ export function mergeNames(...maps: Array<Record<string, unknown> | undefined>):
   }
   return Object.fromEntries(merged);
 }
+
+export const answeredOf = ({ answered, answeredUntraced, answeredWorkflow }: Partial<Handed>): Partial<Handed> => ({
+  ...(answered ? { answered } : {}),
+  ...(answeredUntraced ? { answeredUntraced } : {}),
+  ...(answeredWorkflow ? { answeredWorkflow } : {}),
+});
 
 /** The `Agent` deny and ask rules, as a child gets them. */
 export function handedRules(rules: ParsedRule[]): HandedRule[] {
@@ -83,7 +93,8 @@ export function refusingRule(policy: Handed | undefined, agent: string | undefin
   // Without a name it might be any agent.
   const applies = (rule: HandedRule) => rule.agent === undefined || agent === undefined || names.includes(rule.agent);
   const rules = policy?.agentRules?.filter(applies) ?? [];
-  return rules.find(({ action }) => action === "deny") ?? (answered ? undefined : rules[0]);
+  const open = answered || policy?.answeredUntraced ? undefined : rules.find((rule) => rule.agent !== undefined || !policy?.answeredWorkflow);
+  return rules.find(({ action }) => action === "deny") ?? open;
 }
 
 export function refusedReason(rule: HandedRule, agent: string | undefined): string {
@@ -103,7 +114,11 @@ function validHanded(raw: Partial<Handed> | null | undefined): Handed | undefine
     spawnedModes: configAgentModes({ agentModes: raw.spawnedModes }),
     ...(raw.startedAs && typeof raw.startedAs === "object" ? { startedAs: mergeNames(raw.startedAs) } : {}),
     ...(raw.agentRules ? { agentRules: validRules(raw.agentRules) } : {}),
-    ...(Array.isArray(raw.answered) ? { answered: raw.answered.filter((name) => typeof name === "string") } : {}),
+    ...answeredOf({
+      ...(Array.isArray(raw.answered) ? { answered: raw.answered.filter((name) => typeof name === "string") } : {}),
+      answeredUntraced: raw.answeredUntraced === true,
+      answeredWorkflow: raw.answeredWorkflow === true,
+    }),
   };
 }
 
@@ -142,22 +157,55 @@ export function publishSpawnPolicy(policy: Omit<SpawnPolicy, "pid">, session?: s
   publishedPolicies().set(session, raw);
 }
 
-/**
- * What each session in this process hands to its children, by session file. The
- * environment holds one policy for all of them, and for a child of a child the
- * upstream one there is its grandparent's.
- */
-function sessionPolicies(): Map<string, Handed> {
-  const store = globalThis as { [key: symbol]: Map<string, Handed> | undefined };
-  return store[Symbol.for("pi-permissions.session-policies")] ??= new Map();
-}
-export function setSessionPolicy(file: string | undefined, policy: Handed | undefined): void {
-  if (file && policy) sessionPolicies().set(file, policy);
-  else if (file) sessionPolicies().delete(file);
-}
-export const sessionPolicy = (file: string | undefined): Handed | undefined => (file ? sessionPolicies().get(file) : undefined);
+/** The policies of single sessions, by session file, next to the one policy above that a whole process shares. */
+export const SESSION_POLICIES_ENV = "PI_PERMISSIONS_SESSION_POLICIES";
+/** Key of a session without a file (`--no-session`): its children cannot name it. */
+const FILELESS = "id:";
 
-/** Two policies for one child: whatever is stricter in either. */
+/**
+ * What each session hands to its children. Sessions in one process share the
+ * spawn policy variable, so a child of a foreground child would find there what
+ * its grandparent published; it looks its parent up here instead. A background
+ * child reads the entries from the environment it was started with.
+ */
+function sessionPolicies(): Record<string, Handed> {
+  const store = globalThis as { [key: symbol]: Record<string, Handed> | undefined };
+  const key = Symbol.for("pi-permissions.session-policies");
+  if (store[key]) return store[key];
+  let inherited: Record<string, Handed> = {};
+  try {
+    // Another pi started from a session's shell has no parent among these.
+    const raw = process.env.PI_SUBAGENT_CHILD === "1" ? JSON.parse(process.env[SESSION_POLICIES_ENV] ?? "{}") as Record<string, Partial<Handed>> : {};
+    inherited = Object.fromEntries(Object.entries(raw).flatMap(([name, each]) => {
+      const policy = validHanded(each);
+      return policy ? [[name, policy]] : [];
+    }));
+  } catch {
+    // unreadable: the shared policy still counts
+  }
+  return store[key] = inherited;
+}
+
+export type SessionRef = { id: string; file?: string | undefined };
+
+export function setSessionPolicy({ id, file }: SessionRef, policy: Handed | undefined): void {
+  const all = sessionPolicies();
+  const name = file ?? FILELESS + id;
+  if (policy) all[name] = policy;
+  else delete all[name];
+  if (Object.keys(all).length > 0) process.env[SESSION_POLICIES_ENV] = JSON.stringify(all);
+  else delete process.env[SESSION_POLICIES_ENV];
+}
+
+/** The policy of the session with this file; without a file the strictest of the sessions that have none. */
+export function sessionPolicy(file: string | undefined): Handed | undefined {
+  const all = sessionPolicies();
+  if (file) return all[file];
+  return Object.entries(all).filter(([name]) => name.startsWith(FILELESS)).map(([, policy]) => policy)
+    .reduce<Handed | undefined>((strictest, policy) => (strictest ? strictestPolicy(strictest, policy) : policy), undefined);
+}
+
+/** Two policies for one child: whatever is stricter in either. Approvals are `b`'s, its own parent's. */
 export function strictestPolicy(a: Handed, b: Handed): Handed {
   return {
     mode: strictestMode(a.mode, b.mode)!,
@@ -165,7 +213,7 @@ export function strictestPolicy(a: Handed, b: Handed): Handed {
     spawnedModes: strictestModes(a.spawnedModes, b.spawnedModes),
     startedAs: mergeNames(a.startedAs, b.startedAs),
     agentRules: mergeRules(a.agentRules, b.agentRules),
-    answered: (a.answered ?? []).filter((name) => b.answered?.includes(name)),
+    ...answeredOf(b),
   };
 }
 

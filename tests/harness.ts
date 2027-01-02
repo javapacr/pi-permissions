@@ -41,6 +41,8 @@ export type HarnessOptions = {
   tools?: string[];
   /** File pi reports as the source of those tools; default: a stand-in for pi-subagents. */
   toolsPath?: string;
+  /** Extension commands pi.getCommands() reports, in load order; `subagents` is pi-subagents'. */
+  commands?: string[];
   /** Boot the copy pi-subagents loads into every child (guard.ts). */
   required?: boolean;
   /** A child whose parent did not have this extension loaded into it. */
@@ -79,6 +81,7 @@ export function boot(opts: HarnessOptions = {}) {
     PI_SUBAGENT_EXTENSION_BINDINGS: process.env.PI_SUBAGENT_EXTENSION_BINDINGS,
     PI_SUBAGENT_CHILD_AGENT: process.env.PI_SUBAGENT_CHILD_AGENT,
     PI_PERMISSIONS_SPAWN_POLICY: process.env.PI_PERMISSIONS_SPAWN_POLICY,
+    PI_PERMISSIONS_SESSION_POLICIES: process.env.PI_PERMISSIONS_SESSION_POLICIES,
     ...Object.fromEntries(Object.keys(opts.env ?? {}).map((key) => [key, process.env[key]])),
   };
   process.env.HOME = home;
@@ -127,6 +130,7 @@ export function boot(opts: HarnessOptions = {}) {
     },
     getFlag: (name: string) => opts.flags?.[name],
     getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name, sourceInfo: { path: opts.toolsPath ?? SUBAGENTS } })),
+    getCommands: () => (opts.commands ?? []).map((name) => ({ name, source: "extension", sourceInfo: { path: name === "subagents" ? SUBAGENTS : "/other/index.ts" } })),
     registerCommand: (name: string, def: { handler: (args: any, ctx: any) => Promise<void> }) => {
       registrations.commands.push(name);
       commandHandlers.set(name, def.handler);

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { GUARD_FILE } from "../required.ts";
-import { SPAWN_POLICY_ENV, readSpawnPolicy } from "../spawn.ts";
+import { SESSION_POLICIES_ENV, SPAWN_POLICY_ENV, readSpawnPolicy } from "../spawn.ts";
 import { registerRequiredChildExtensions, registry } from "./fixtures/pi-subagents/required-child-extensions.ts";
 import { withHarness, type Harness, type HarnessOptions } from "./harness.ts";
 
@@ -131,6 +131,16 @@ test("#29 when the guard cannot be loaded, the user is told and starts that can 
   }
 });
 
+test("#29 another extension's subagent tool is left alone, a renamed copy of pi-subagents is not", async () => {
+  for (const [tools, blocked] of [[["subagent"], false], [["subagent", "subagent_workflow"], true]] as const) {
+    await withHarness({ tools: [...tools], toolsPath: "/nowhere/index.ts", flags: { "permission-mode": bypass } }, async (h) => {
+      await h.sessionStart();
+      assert.equal(h.notifications.length > 0, blocked);
+      assert.equal(await reasonOf(h, "subagent", foreground("free")) !== undefined, blocked);
+    });
+  }
+});
+
 test("#29 another extension's registration that includes the guard is enough", async () => {
   const both = registerRequiredChildExtensions({ sessionId: "both", extensions: [{ id: "other", path: import.meta.filename }, { id: "mine", path: GUARD_FILE }] });
   try {
@@ -180,7 +190,13 @@ test("#29 an agent of another package named like a built-in alias does not get t
   await withChild({ userConfig: loose, flags: { "permission-mode": "default" } }, "coder", async (child) => assert.match(await bash(child) ?? "", /Default mode/));
 });
 
-test("#29 a foreground child can return its structured result in every mode", async () => {
+test("#29 a child that only has the guard can return its structured result in every mode", async () => {
+  await withHarness({ child: true, required: true, userConfig: config({}, { children: { agentModes: { free: "default" } } }) }, async (h) => {
+    await h.sessionStart();
+    await h.agentStart({ customPrompt: tag("free") });
+    assert.equal(await reasonOf(h, "structured_output", { value: {} }), undefined, "in the background, extensions: []");
+    assert.match(await bash(h) ?? "", /Default mode/);
+  });
   await withChild({ flags: { "permission-mode": "default" } }, "free", async (child) => {
     assert.equal(await reasonOf(child, "structured_output", { value: {} }), undefined);
   });
@@ -221,7 +237,8 @@ test("#29 a child in the same process follows the session that started it, not a
   const modes = (agentModes: Record<string, string>) => config({ allow: ["subagent_workflow", "subagent"] }, { children: { agentModes } });
   const grandchild = async (agentModes: Record<string, string>, mode: string, session: { file?: string; parent?: string }, lead: { file?: string } = { file: "/s/lead" }) => {
     let blocked: boolean | undefined;
-    await withChild({ userConfig: modes(agentModes), flags: { "permission-mode": mode } }, "lead", async () => {
+    await withChild({ userConfig: modes(agentModes), flags: { "permission-mode": mode } }, "lead", async (leadChild) => {
+      assert.equal(await leadChild.toolCall("subagent_workflow", { script: "x" }), undefined);
       await withHarness({
         required: true, userConfig: modes({}), env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! }, systemPrompt: tag("free"), session,
       }, async (child) => {
@@ -236,7 +253,79 @@ test("#29 a child in the same process follows the session that started it, not a
   assert.equal(await grandchild({ lead: "default" }, bypass, byLead), true, "stricter lead");
   assert.equal(await grandchild({ lead: bypass }, "default", byLead), false, "looser lead");
   assert.equal(await grandchild({ lead: "default" }, bypass, { file: "/s/free", parent: "/s/parent" }), false, "the lead's sibling");
-  assert.equal(await grandchild({ lead: "default" }, bypass, {}, {}), true, "unknown parent: the strictest");
+  assert.equal(await grandchild({ lead: "default" }, bypass, {}, {}), true, "sessions without files: the strictest that started an agent");
+});
+
+test("#29 a foreground child leaves the other children of its parent alone", async () => {
+  const pinned = config({ allow: ["subagent"] }, { children: { agentModes: { strict: "default", loose: bypass } } });
+  for (const mode of [bypass, "default"]) {
+    await withChild({ userConfig: pinned, flags: { "permission-mode": mode } }, "strict", async (child) => {
+      const shared = process.env[SPAWN_POLICY_ENV];
+      await child.toolCall("subagent", { agent: "other", task: "t" });
+      assert.equal(process.env[SPAWN_POLICY_ENV], shared);
+      // What a resume or a schedule tick of the parent starts now.
+      const env = { [SPAWN_POLICY_ENV]: JSON.stringify({ ...JSON.parse(shared!), pid: 1 }) };
+      await withHarness({ child: true, userConfig: pinned, env }, async (other) => {
+        await other.sessionStart();
+        await other.agentStart({ customPrompt: tag("loose") });
+        assert.equal(await bash(other), undefined, mode);
+      });
+    });
+  }
+});
+
+test("#29 a lead in a runner process keeps its own mode after a stricter foreground child", async () => {
+  const pinned = config({}, { children: { agentModes: { strict: "default" } } });
+  await withHarness({ child: true, userConfig: pinned, session: { file: "/s/lead" } }, async (lead) => {
+    await lead.sessionStart();
+    await lead.agentStart({ customPrompt: tag("lead") });
+    await lead.toolCall("subagent_workflow", { script: "x" });
+    await withHarness({ child: true, required: true, userConfig: pinned, systemPrompt: tag("strict"), session: { file: "/s/strict", parent: "/s/lead" }, env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! } }, async (child) => {
+      await child.sessionStart();
+      await child.agentStart({ customPrompt: tag("strict") });
+      assert.match(await bash(child) ?? "", /Default mode/);
+    });
+    await lead.toolCall("subagent", { agent: "free", task: "t" });
+    assert.equal(readSpawnPolicy()?.mode, bypass);
+  });
+});
+
+test("#29 a background child finds the policy of the foreground child that started it", async () => {
+  const pinned = config({ allow: ["subagent_workflow"] }, { children: { agentModes: { strict: "default" } } });
+  await withChild({ userConfig: pinned }, "strict", async (child) => {
+    await child.toolCall("subagent_workflow", { script: "x" });
+    const handedOn = JSON.parse(process.env[SESSION_POLICIES_ENV]!);
+    assert.deepEqual(Object.keys(handedOn).sort(), ["/s/parent", "/s/strict"]);
+    assert.equal(handedOn["/s/strict"].mode, "default");
+  });
+  assert.equal(process.env[SESSION_POLICIES_ENV], undefined, "both sessions ended");
+});
+
+test("#29 a pi session started from another one's shell takes neither its Agent rules nor its approvals", async () => {
+  const env = { [SPAWN_POLICY_ENV]: JSON.stringify({ pid: 1, mode: bypass, agentModes: {}, answered: ["x"], agentRules: [{ action: "deny", agent: "w", spec: "Agent(w)", source: "/other" }] }) };
+  await withHarness({ env, userConfig: config({ ask: ["Agent(z)"] }) }, async (h) => {
+    await h.sessionStart();
+    assert.deepEqual(readSpawnPolicy()?.agentRules?.map(({ spec }) => spec), ["Agent(z)"]);
+    assert.equal(readSpawnPolicy()?.answered, undefined);
+  });
+});
+
+test("#29 the user hears when pi-subagents can resume a workflow before the guard is registered", async () => {
+  const warned = async (commands: string[], config?: Record<string, unknown>) => {
+    let text = "";
+    await withHarness({ commands }, async (h) => {
+      if (config) {
+        mkdirSync(join(h.agentDir, "extensions", "subagent"), { recursive: true });
+        writeFileSync(join(h.agentDir, "extensions", "subagent", "config.json"), JSON.stringify(config));
+      }
+      await h.sessionStart();
+      text = h.notifications.map(({ message }) => message).join("\n");
+    });
+    return text;
+  };
+  assert.match(await warned(["subagents", "permissions"]), /List pi-permissions before pi-subagents/);
+  assert.equal(await warned(["permissions", "subagents"]), "");
+  assert.equal(await warned(["subagents", "permissions"], { autoResume: false }), "");
 });
 
 // ------------------------------------------------------------ Agent rules
@@ -283,6 +372,44 @@ test("#29 an ask rule stops it too, until the agent's start was approved in this
     await h.cycleMode();
   };
   assert.match(await starts(rules("ask", "Agent(w)"), "w", thenMode) ?? "", /^refused: /, "a mode change takes approvals back");
+});
+
+test("#29 an approved start by a name the session cannot trace is not refused in the child", async () => {
+  const approve = (agent: string, tool = "subagent") => async (h: Harness) => {
+    h.choices.push("Allow now");
+    assert.equal(await h.toolCall(tool, tool === "subagent" ? { agent, task: "t" } : { script: "x" }), undefined);
+  };
+  // `sc` is an alias of `scanned` in a directory this extension does not read.
+  assert.equal(await starts(rules("ask", "Agent"), "scanned", approve("sc")), undefined, "untraced");
+  // The installed pi-subagents knows it.
+  assert.equal(await starts(rules("ask", "Agent"), "traced-real", approve("traced")), undefined);
+  assert.match(await starts(rules("ask", "Agent"), "unrelated", approve("traced")) ?? "", /^refused: /, "a traced start answers for its own agent only");
+  // An alias in a file it does read.
+  const aliased = async (h: Harness) => {
+    h.writeAgentDef("real.md", { name: "real", aliases: "short" });
+    await approve("short")(h);
+  };
+  assert.equal(await starts(rules("ask", "Agent"), "real", aliased), undefined);
+  assert.match(await starts(rules("ask", "Agent"), "unrelated", aliased) ?? "", /^refused: /);
+});
+
+test("#29 approving a workflow whose starts are not offered answers a rule on every agent", async () => {
+  const tools = ["subagent", "subagent_workflow"];
+  for (const [approved, expected] of [[true, undefined], [false, /^refused: /]] as const) {
+    let reason: string | undefined;
+    try {
+      await withChild({ tools, userConfig: rules("ask", "Agent"), before: async (h) => {
+        await h.sessionStart();
+        if (!approved) return;
+        h.choices.push("Allow now");
+        assert.equal(await h.toolCall("subagent_workflow", { script: "x" }), undefined);
+      } }, "w", async (c) => { reason = await bash(c); });
+    } catch (error) {
+      reason = `refused: ${(error as Error).message}`;
+    }
+    if (expected) assert.match(reason ?? "", expected);
+    else assert.equal(reason, undefined);
+  }
 });
 
 test("#29 a changed rule takes the approval back", async () => {

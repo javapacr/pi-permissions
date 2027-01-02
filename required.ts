@@ -7,11 +7,12 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { subagentsPackage } from "./child.ts";
+import { getPiAgentDirSafe, subagentsPackage } from "./child.ts";
+import { LAUNCH_TOOL, WORKFLOW_TOOL } from "./spawn.ts";
 
 export const GUARD_FILE = fileURLToPath(new URL("./guard.ts", import.meta.url));
 const ID = "pi-permissions";
@@ -21,7 +22,15 @@ type RequiredExtensions = {
   registerRequiredChildExtensions?: (input: { sessionId: string; extensions: Array<{ id: string; path: string }>; requireForAllRunners?: boolean }) => Registration;
 };
 /** `problem`: why children of this session may run without this extension. */
-export type Requirement = { registration?: Registration; problem?: string };
+export type Requirement = {
+  registration?: Registration;
+  problem?: string;
+  /** The real name of the agent pi-subagents starts for this one; undefined when it cannot tell. */
+  agentNamed?: (agent: string, cwd: string) => Promise<string | undefined>;
+};
+type Preflight = {
+  resolveSubagentLaunchContract?: (input: { agent: string; cwd: string }) => Promise<{ ok: boolean; contract?: { agent?: { name?: unknown } } }>;
+};
 
 /** Whether the registration another extension made for this session names this extension too. */
 function heldByAnother(sessionId: string): boolean {
@@ -31,35 +40,46 @@ function heldByAnother(sessionId: string): boolean {
 }
 
 /** The installed pi-subagents, by the files that registered its tools and commands; a `--tools` list can hide the tools. */
-function findSubagents(pi: ExtensionAPI): { dir: string | undefined; tool: boolean } {
+function findSubagents(pi: ExtensionAPI): { dir?: string; copied?: boolean } {
   const tools = pi.getAllTools?.() ?? [];
   const tool = tools.find(({ name }) => name === "subagent");
   const sources = [tool, ...tools, ...(pi.getCommands?.() ?? [])].map((each) => each?.sourceInfo?.path);
   for (const path of new Set(sources)) {
     const dir = subagentsPackage(path);
-    if (dir) return { dir, tool: tool !== undefined };
+    if (dir) return { dir };
   }
-  return { dir: undefined, tool: tool !== undefined };
+  return { copied: tools.some(({ name }) => name === LAUNCH_TOOL || name === WORKFLOW_TOOL) };
 }
 
 /** Empty when pi-subagents is not installed: then there are no children. */
 export async function requireInChildren(pi: ExtensionAPI, sessionId: string): Promise<Requirement> {
-  const { dir, tool } = findSubagents(pi);
-  if (!dir) return tool ? { problem: "the subagent tool does not come from a pi-subagents package it can find" } : {};
+  const { dir, copied } = findSubagents(pi);
+  // Another extension's `subagent` tool is not this one's business; a renamed copy of pi-subagents is.
+  if (!dir) return copied ? { problem: "its tools do not come from a package named pi-subagents" } : {};
+  // Resolved from its own package: a bare import finds nothing from another git install.
+  const load = async (name: string) => await import(pathToFileURL(createRequire(join(dir, "package.json")).resolve(`pi-subagents/${name}`)).href) as unknown;
+  const agentNamed = async (agent: string, cwd: string) => {
+    try {
+      const result = await (await load("preflight") as Preflight).resolveSubagentLaunchContract?.({ agent, cwd });
+      const name = result?.contract?.agent?.name;
+      return typeof name === "string" ? name : undefined;
+    } catch {
+      return undefined; // no such file in an older version
+    }
+  };
   let register: RequiredExtensions["registerRequiredChildExtensions"];
   try {
-    // Resolved from its own package: a bare import finds nothing from another git install.
-    const file = createRequire(join(dir, "package.json")).resolve("pi-subagents/required-child-extensions");
-    register = (await import(pathToFileURL(file).href) as RequiredExtensions).registerRequiredChildExtensions;
+    register = (await load("required-child-extensions") as RequiredExtensions).registerRequiredChildExtensions;
     if (typeof register !== "function") throw new Error("registerRequiredChildExtensions is missing");
   } catch (error) {
     return { problem: `the pi-subagents in ${dir} cannot load it there (${messageOf(error)}); update pi-subagents and restart pi` };
   }
   try {
-    return { registration: register({ sessionId, extensions: [{ id: ID, path: GUARD_FILE }] }) };
+    return { agentNamed, registration: register({ sessionId, extensions: [{ id: ID, path: GUARD_FILE }] }) };
   } catch (error) {
-    if (heldByAnother(sessionId)) return {};
+    if (heldByAnother(sessionId)) return { agentNamed };
     return {
+      agentNamed,
       problem: `it could not be registered for them (${messageOf(error)}). If another extension registers required child extensions, `
         + `add ${GUARD_FILE} to its list, load it before pi-permissions, and restart pi`,
     };
@@ -76,6 +96,27 @@ function running(copy: "index" | "guard"): Set<string> {
 export const markRunning = (copy: "index" | "guard", sessionId: string) => void running(copy).add(sessionId);
 export const unmarkRunning = (copy: "index" | "guard", sessionId: string) => void running(copy).delete(sessionId);
 export const isRunning = (copy: "index" | "guard", sessionId: string) => running(copy).has(sessionId);
+
+/**
+ * pi-subagents resumes interrupted workflows at session start. Loaded before
+ * this extension, it can start their foreground children before the guard is
+ * registered, when another extension in between is slow. Nothing shows that
+ * afterwards, so the order itself is reported.
+ */
+export function lateWarning(pi: ExtensionAPI): string | undefined {
+  const commands = pi.getCommands?.() ?? []; // in load order
+  const own = commands.findIndex(({ name, source }) => source === "extension" && /^permissions(:\d+)?$/.test(name));
+  const theirs = commands.findIndex(({ sourceInfo }) => subagentsPackage(sourceInfo?.path) !== undefined);
+  if (own === -1 || theirs === -1 || own < theirs) return undefined;
+  try {
+    const config = JSON.parse(readFileSync(join(getPiAgentDirSafe(undefined), "extensions", "subagent", "config.json"), "utf8")) as { autoResume?: unknown } | null;
+    if (config?.autoResume === false) return undefined;
+  } catch {
+    // no config: workflows are resumed
+  }
+  return "pi-permissions loads after pi-subagents, so a workflow resumed at startup can run a foreground subagent before the rules are in place. "
+    + "List pi-permissions before pi-subagents in packages.";
+}
 
 /** Session start warning for a {@link Requirement} with a problem. */
 export function unguardedWarning(problem: string): string {
