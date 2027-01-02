@@ -7,7 +7,7 @@
 
 import { execFile } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { canonicalize } from "./canonicalize.ts";
 import { isSelfContained } from "./readonly-gitdir.ts";
 import { PROGRAM_FORMAT, readOnlyCallParts } from "./readonly-parse.ts";
@@ -117,8 +117,6 @@ export type Repository = {
   top: string;
   /** The folder all work trees share. */
   common: string;
-  /** Folders whose files may be in the history git reads: every work tree, and the one that holds `common`. */
-  historyRoots: string[];
   usesLfs: boolean;
 };
 
@@ -163,15 +161,9 @@ export async function inspectRepository({ git, cwd, bases, env, timeoutMs = PROB
   const hook = (await run("rev-parse", "--git-path", "hooks/post-index-change")).replace(/\n$/, "");
   if (!hook || hook.includes("\n") || bases.some((base) => exists(resolve(base, hook)))) return undefined;
 
-  const worktrees = (await run("worktree", "list", "--porcelain", "-z"))
-    .split("\0")
-    .filter((field) => field.startsWith("worktree "))
-    .map((field) => field.slice("worktree ".length));
-  if (worktrees.length === 0) return undefined;
-
   const index = (await run("ls-files", "--stage", "-z", "--", ":/")).split("\0");
   // A submodule (mode 160000) has a config of its own.
   if (index.pop() !== "" || index.some((entry) => !/^(?!160000)\d{6} /.test(entry))) return undefined;
 
-  return { top, common, historyRoots: [top, dirname(common), ...worktrees], usesLfs: config.usesLfs };
+  return { top, common, usesLfs: config.usesLfs };
 }

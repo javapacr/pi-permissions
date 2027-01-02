@@ -61,9 +61,10 @@ Each of these ran a program or printed a protected file before its check existed
 | `post-index-change` hook, submodules | the command prompts when there is one |
 | A link in `.git`, such as `packed-refs` → a secret: git prints its lines in an error | no link in the git folder, except below `hooks` |
 | `core.attributesFile` naming a secret: git quotes its lines in a warning | risky key for every scope outside the repository |
-| `objects/info/alternates`, `commondir`, a `gitdir:` file: `git show` prints another repository's history | the git folder must be the repository's own and borrow no objects |
-| A protected file deleted from the repository but still in its history | history commands prompt when a protected path lies in any work tree |
+| `objects/info/alternates`, `commondir`, a `gitdir:` file: `git log` prints another repository's history | the git folder must be the repository's own and borrow no objects |
 | Another call in the same message that writes the config first | git runs free only beside calls that read |
+
+`git diff`, `git show` and the forms of `git log` that print file content are not on the list. Objects have no path, so a protected file in the history cannot always be recognised: its worktree may be removed, or it was committed under another name. Running them free is #56 and needs the user's decision. A new `git log` flag must not turn on a patch.
 
 The order of the probes in `inspectRepository` matters: nothing the repository supplies may run during a probe. The command is never rewritten to make it safe: that cannot switch off filter drivers and breaks commands wrapped by the sandbox.
 
@@ -75,7 +76,7 @@ Commands behind `rtk` or `mise exec --` are not on the list, although ask and de
 
 ## How to Extend / Modify
 
-- **New flag or command:** read its manual for macOS and GNU first. Ask whether it can write, run a program, follow links, read names from a file, or take the next word as its value. Add it to `readonly-parse.ts`, to `isRecursive` if it goes through folders, to the README table and to the tests. It loosens the rules, so the user decides.
+- **New flag or command:** read its manual for macOS and GNU first. Ask whether it can write, print file content from git's history, run a program, follow links, read names from a file, or take the next word as its value. Add it to `readonly-parse.ts`, to `isRecursive` if it goes through folders, to the README table and to the tests. It loosens the rules, so the user decides.
 - **New git version:** look for new config keys, hooks and variables that start a program. Add a test with a marker program that really fires.
 - **New check:** any exception must end in a prompt.
 

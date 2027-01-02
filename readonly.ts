@@ -39,8 +39,6 @@ export function withPartRules(rules: ParsedRule[], target: CanonicalTarget, rule
 export type ReadOnlyContext = SiblingContext & {
   rules: ParsedRule[];
   checkSafety?: SafetyHook;
-  /** Absolute paths, `~` already expanded. */
-  protectedPaths: string[];
 };
 
 export type ReadOnlyCall = {
@@ -162,17 +160,10 @@ function gitPathTexts(value: string): string[] {
 /** `roots`: the cwd and the repository top, in each of their spellings. */
 function mayReadGitPaths(part: ReadOnlyPart, cwdBases: string[], roots: string[], ctx: ReadOnlyContext): boolean {
   const bases = [...new Set(roots)];
-  const folders = part.isRecursive ? bases : cwdBases;
   return (
-    folders.every((folder) => mayRead(folder, part.isRecursive, ctx)) &&
-    part.args.every((word) => gitPathTexts(word.value).every((text) => mayReadWord(word, text, bases, part.isRecursive, ctx)))
+    cwdBases.every((base) => mayRead(base, false, ctx)) &&
+    part.args.every((word) => gitPathTexts(word.value).every((text) => mayReadWord(word, text, bases, false, ctx)))
   );
-}
-
-/** A protected file that was ever committed can be printed from the history, deleted or not. */
-function holdsProtectedPath(roots: string[], protectedPaths: string[]): boolean {
-  const folders = withRealpaths(roots);
-  return withRealpaths(protectedPaths).some((path) => folders.some((folder) => isInside(path, folder)));
 }
 
 type GitRun = {
@@ -187,15 +178,12 @@ type GitRun = {
 };
 
 async function allowsGit({ parts, toolCallId, path, git, cwdBases, tops }: GitRun, ctx: ReadOnlyContext): Promise<boolean> {
-  const hasRecursive = parts.some((part) => part.isRecursive);
-  if (hasRecursive && hasReadRule(ctx.rules)) return false;
   if (!hasOnlyReadingSiblings(toolCallId, ctx) || !hasOnlyHarmlessGitEnv(process.env)) return false;
   const repository = await inspectRepository({ git, cwd: ctx.cwd, bases: cwdBases, env: { ...process.env, PATH: path } });
   // git reads files there that no word of the command names.
   if (!repository || !mayRead(repository.common, true, ctx)) return false;
   const roots = [...cwdBases, ...tops, ...withRealpaths([repository.top])];
   if (!findProgram("git", path, roots) || (repository.usesLfs && !findProgram("git-lfs", path, roots))) return false;
-  if (hasRecursive && holdsProtectedPath([...repository.historyRoots, ...tops], ctx.protectedPaths)) return false;
   return parts.every((part) => mayReadGitPaths(part, cwdBases, roots, ctx));
 }
 

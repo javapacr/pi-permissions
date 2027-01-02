@@ -23,7 +23,7 @@ export type ReadOnlyPart = {
   text: string;
   /** The part as its unquoted words joined by single spaces. */
   joined: string;
-  /** Reads below a folder, or file contents out of git's history. */
+  /** Reads below a folder. */
   isRecursive: boolean;
 };
 
@@ -116,18 +116,20 @@ const COMMAND_FLAGS = new Map<string, FlagCheck>([
   ["find", (flag) => FIND_FLAGS.has(flag)],
 ]);
 
-/** git log, diff and show: no clusters, and `=value` only where the option takes one. */
-const HISTORY_FLAGS = matching(
-  /^-(p|w|n\d*|U\d*|\d+)$/,
-  /^--(patch|numstat|shortstat|name-only|name-status|oneline|graph|all|abbrev-commit|reverse|follow|first-parent|no-merges|merges|cached|staged|no-color)$/,
+/**
+ * No clusters, and `=value` only where the option takes one. Nothing here may
+ * print file content: a protected file in the history cannot always be
+ * recognised. git diff and git show are left out for the same reason.
+ */
+const LOG_FLAGS = matching(
+  /^-(w|n\d*|\d+)$/,
+  /^--(numstat|shortstat|name-only|name-status|oneline|graph|all|abbrev-commit|reverse|follow|first-parent|no-merges|merges|no-color)$/,
   /^--(stat|decorate|max-count|since|until|author|grep|format|pretty)(=.*)?$/s,
 );
 
 const GIT_FLAGS = new Map<string, FlagCheck>([
   ["status", matching(/^-(?=.)[sb]*(u(no|all|normal)?)?$/, /^--(short|branch)$/, /^--(porcelain|untracked-files)(=.*)?$/)],
-  ["log", HISTORY_FLAGS],
-  ["diff", HISTORY_FLAGS],
-  ["show", HISTORY_FLAGS],
+  ["log", LOG_FLAGS],
   ["rev-parse", matching(/^--(show-toplevel|git-dir)$/, /^--(short|abbrev-ref)(=.*)?$/)],
   ["ls-files", matching(/^-[mosc]$/, /^--(modified|others|cached|stage|exclude-standard)$/)],
 ]);
@@ -135,12 +137,10 @@ const GIT_FLAGS = new Map<string, FlagCheck>([
 /** A placeholder of a git format that starts a program: `%G…` runs gpg, `%(describe)` another git. */
 export const PROGRAM_FORMAT = /%[-+ ]?(G|\(describe)/;
 
-function isRecursive(name: string, subcommand: string | undefined, flags: string[]): boolean {
+function isRecursive(name: string, flags: string[]): boolean {
   if (name === "find" || name === "du") return true;
   if (name === "ls") return flags.some((flag) => !flag.startsWith("--") && flag.includes("R"));
-  if (name === "grep") return flags.some((flag) => !flag.startsWith("--") && flag.includes("r"));
-  if (subcommand === "diff" || subcommand === "show") return true;
-  return subcommand === "log" && flags.some((flag) => flag === "-p" || flag === "--patch" || flag.startsWith("-U"));
+  return name === "grep" && flags.some((flag) => !flag.startsWith("--") && flag.includes("r"));
 }
 
 function readOnlyPart({ words, text }: Segment): ReadOnlyPart | undefined {
@@ -161,7 +161,7 @@ function readOnlyPart({ words, text }: Segment): ReadOnlyPart | undefined {
     args,
     text,
     joined: words.map((word) => word.value).join(" "),
-    isRecursive: isRecursive(command.value, subcommand, flags),
+    isRecursive: isRecursive(command.value, flags),
   };
 }
 

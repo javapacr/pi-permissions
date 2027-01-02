@@ -168,7 +168,6 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let lastLoaded: LoadedConfig | undefined;
   let registry: McpRegistry | undefined;
   let evaluateOpts: EvaluateOptions = {};
-  let protectedFiles: string[] = [];
   let dangerLists: RiskLists = { blockPatterns: [], dangerLabels: [] };
   let childrenKeys: Record<string, unknown> | undefined;
   const watcher = new ConfigWatcher(deps.watchFn);
@@ -204,7 +203,6 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         loaded.floor.protectedPaths.map((path) => expandHome(path, home)),
       ),
     ];
-    protectedFiles = protectedPaths;
     const selfProtected = loaded.useDefaults.rules || loaded.useDefaults.floor;
     evaluateOpts = {
       checkSafety: makeSafetyFloor({
@@ -724,7 +722,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const blocked = await settle(call, verdict, ctx, cache, () =>
       runsReadOnly(
         { toolName: event.toolName, toolCallId: event.toolCallId, input: event.input, target: call },
-        { cwd, home, registry, rules, checkSafety: evaluateOpts.checkSafety, protectedPaths: protectedFiles, sessionManager: ctx.sessionManager },
+        { cwd, home, registry, rules, checkSafety: evaluateOpts.checkSafety, sessionManager: ctx.sessionManager },
       ));
     if (blocked) return blocked;
     for (const start of starts) spawned.set(JSON.stringify([start.agentName, start.cwd]), start);

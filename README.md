@@ -43,7 +43,9 @@ pi 0.84.3 binds `shift+tab` natively (`app.thinking.cycle`) and places it on the
 
 In `default` and `acceptEdits` mode these `bash` commands run without a prompt and without an allow rule. Background subagents can run them too.
 
-`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `find`, `du`, `stat`, `pwd`, `echo`, `which`, `git status`, `git log`, `git diff`, `git show`, `git rev-parse`, `git ls-files`
+`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `find`, `du`, `stat`, `pwd`, `echo`, `which`, `git status`, `git log`, `git rev-parse`, `git ls-files`
+
+`git diff` and `git show` always prompt, and so does every form of `git log` that can print file content, such as `-p`, `--patch` and `-U`. A protected file in git's history can't always be recognised ([#56](https://github.com/javapacr/pi-permissions/issues/56)).
 
 You can join them with `|`, `&&`, `||` and `;`. Every part must be on the list. The list cannot be extended; use an allow rule for other commands.
 
@@ -60,7 +62,7 @@ Any other flag prompts. Long flags and `find` flags must be written in full.
 | `grep` | `-r -n -i -l -L -c -v -w -x -E -F -P -o -h -H -q -s -I -e -m -A -B -C`; `--include=`, `--exclude=`, `--exclude-dir=`, `--color` |
 | `find` | `-name -iname -path -ipath -regex -type -maxdepth -mindepth -size -mtime -mmin -newer -empty -prune -print -print0 -o -a -not` |
 | `git status` | `-s -b -u --short --branch --porcelain --untracked-files` |
-| `git log`, `git diff`, `git show` | `-p -n -N -U -w --patch --stat --numstat --shortstat --name-only --name-status --oneline --graph --all --decorate --abbrev-commit --reverse --follow --first-parent --no-merges --merges --cached --staged --no-color --max-count --since --until --author --grep --format --pretty` |
+| `git log` | `-n -N -w --stat --numstat --shortstat --name-only --name-status --oneline --graph --all --decorate --abbrev-commit --reverse --follow --first-parent --no-merges --merges --no-color --max-count --since --until --author --grep --format --pretty` |
 | `git rev-parse` | `--short --abbrev-ref --show-toplevel --git-dir` |
 | `git ls-files` | `-m -o -s -c --modified --others --cached --stage --exclude-standard` |
 
@@ -72,7 +74,7 @@ Any other flag prompts. Long flags and `find` flags must be written in full.
 
 **The paths.** Every word counts as a path, also the search pattern of `grep` (not for `echo`, `which`, `pwd`). The current folder counts too. A command prompts when a word or the folder is under a protected path or a `Read` deny or ask rule, directly or through a link. It also prompts when `..` follows a name (`a/../b`). The floor still blocks what it blocked before.
 
-**Commands that go through folders** (`grep -r`, `find`, `du`, `ls -R`, `git diff`, `git show`, `git log -p`, `--patch` or `-U`) always prompt while any `Read` deny or ask rule exists. They also prompt on a folder that holds a protected path. The git ones prompt when a protected path lies inside any work tree of the repository or the folder that holds its `.git`, even a file that no longer exists: its history may still hold it.
+**Commands that go through folders** (`grep -r`, `find`, `du`, `ls -R`) always prompt while any `Read` deny or ask rule exists. They also prompt on a folder that holds a protected path.
 
 **The program.** The command prompts when it is not found in `PATH`, when an entry before it is relative or empty, or when it sits inside the current folder or the repository (`node_modules/.bin`). `grep` prompts while `GREP_OPTIONS` is set. Every command prompts while `BASH_ENV` or an exported bash function is set.
 
