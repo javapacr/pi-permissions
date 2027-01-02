@@ -364,6 +364,8 @@ export function agentDefinition(
 export type ResolveModeInput = AgentOverrideInput & {
   /** `children.agentModes` handed down by the parent (spawn policy). */
   policyModes?: Record<string, PermissionMode>;
+  /** Modes by agent name that only tighten (spawn policy). */
+  limits?: Record<string, PermissionMode> | undefined;
   /** In a child: the mode its parent recorded when it started this agent (spawn policy). */
   recorded?: PermissionMode | undefined;
   /** In a child: the parent's own mode; a record that differs from it came from a mode set for the agent. */
@@ -416,9 +418,11 @@ export function resolveChildMode(input: ResolveModeInput): PermissionMode {
   const frontmatter = validModeOrUndefined(definition?.fields["permissionMode"]);
   const own = configuredMode(input, used)
     ?? (frontmatter && currentMode(frontmatter, `permissionMode of agent ${input.agentName}`, input.onRemoved));
-  if (recorded && !own && !definition) return recorded;
+  const limit = strictestMode(...[input.agentName, ...(definition?.names ?? [])].map((name) =>
+    (name !== undefined && input.limits && Object.hasOwn(input.limits, name) ? input.limits[name] : undefined)));
+  if (recorded && !own && !definition) return strictestMode(recorded, limit)!;
   const mode = own ?? currentMode(input.inherited ?? "bypassPermissions", "mode inherited from the parent session", input.onRemoved);
-  return strictestMode(mode, byOtherName, input.recorded)!;
+  return strictestMode(mode, byOtherName, limit, input.recorded)!;
 }
 
 /** Reason when an ask-rule (or ask decision) fail-closes in a child. */

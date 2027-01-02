@@ -33,6 +33,8 @@ export type SpawnPolicy = {
   mode: PermissionMode;
   /** The publisher's `children.agentModes`. */
   agentModes: Record<string, PermissionMode>;
+  /** Agent modes that only the session which started the publisher has, not the process (strictestPolicy). They can only tighten: they override no agent's own file. */
+  limits?: Record<string, PermissionMode>;
   /** The mode of every agent the publisher itself started, by full name; see resolveChildMode. */
   spawnedModes?: Record<string, PermissionMode>;
   /** The short names and aliases it used for them, by full name. */
@@ -116,6 +118,7 @@ function validHanded(raw: Partial<Handed> | null | undefined): Handed | undefine
     mode,
     agentModes: configAgentModes({ agentModes: raw.agentModes }),
     spawnedModes: configAgentModes({ agentModes: raw.spawnedModes }),
+    ...(raw.limits ? { limits: configAgentModes({ agentModes: raw.limits }) } : {}),
     ...(raw.startedAs && typeof raw.startedAs === "object" ? { startedAs: mergeNames(raw.startedAs) } : {}),
     ...(raw.agentRules ? { agentRules: validRules(raw.agentRules) } : {}),
     ...answeredOf({
@@ -245,18 +248,17 @@ export function mergedPolicy(policies: Handed[]): Handed | undefined {
 }
 
 /**
- * Two policies for one child: `a` with whatever is stricter in `b`. An agent
- * mode that only `b` has and that is looser than `a`'s own mode is left out: it
- * would loosen what an agent gets under `a`. Approvals are `b`'s, its own parent's.
+ * Two policies as one, for what a child hands on: `a` with whatever is stricter
+ * in `b`. An agent mode of `b` beats the agent's own file and the session's mode,
+ * so it could loosen what an agent gets under `a`: it goes on as a limit. Which
+ * agents each started is for the child itself (setChildMode). Approvals are
+ * `b`'s, its own parent's.
  */
 export function strictestPolicy(a: Handed, b: Handed): Handed {
-  const tightening = (own: Handed["agentModes"] = {}, other: Handed["agentModes"] = {}) =>
-    Object.fromEntries(Object.entries(other).filter(([name, mode]) => Object.hasOwn(own, name) || strictestMode(mode, a.mode) === mode));
   return {
     mode: strictestMode(a.mode, b.mode)!,
-    agentModes: strictestModes(a.agentModes, tightening(a.agentModes, b.agentModes)),
-    spawnedModes: strictestModes(a.spawnedModes, tightening(a.spawnedModes, b.spawnedModes)),
-    startedAs: mergeNames(a.startedAs, b.startedAs),
+    agentModes: a.agentModes,
+    limits: strictestModes(a.limits, b.limits, b.agentModes),
     agentRules: mergeRules(a.agentRules, b.agentRules),
     ...answeredOf(b),
   };

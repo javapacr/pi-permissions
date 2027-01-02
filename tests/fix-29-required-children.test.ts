@@ -695,6 +695,7 @@ test("#29 a background child of a looser foreground lead is held as without the 
           // What it hands on is no looser either.
           assert.equal(readSpawnPolicy()?.mode === bypass, reason === undefined);
           assert.equal(readSpawnPolicy()?.agentModes?.x, undefined);
+          assert.equal(readSpawnPolicy()?.limits?.x, bypass);
           if (!own.userConfig) assert.deepEqual([readSpawnPolicy()?.agentModes?.w, readSpawnPolicy()?.spawnedModes?.w], [undefined, undefined]);
         });
       });
@@ -706,6 +707,22 @@ test("#29 a background child of a looser foreground lead is held as without the 
   // An entry of its own still counts, as before.
   const pinned = config({}, { children: { agentModes: { w: bypass } } });
   assert.equal(await child(undefined, { file: "/s/w", parent: "/s/lead" }, { userConfig: pinned }), undefined);
+});
+
+test("#29 a mode from the lead's own project loosens no agent further down", async () => {
+  const file = "---\nname: strict\ndescription: d\npermissionMode: default\n---\nBody.\n";
+  const scenario = (modes: Record<string, string>, form: "workflow" | "single", mode = bypass) => ({
+    base: { mode, files: { "code/proj/.pi/agents/strict.md": file }, call: { form, agent: "mid" } }, lead: bypass,
+    elsewhere: modes, call: { form: "single" as const, agent: "mid", cwd: "../code/proj", async: true },
+    grandchild: { form, agent: "strict", async: true }, before: false, saved: true,
+  });
+  for (const form of ["workflow", "single"] as const) {
+    for (const mode of [bypass, "acceptEdits"]) assert.equal(await leadOutcome(withHarness, scenario({ strict: mode }, form), true), 0, `${form} ${mode}`);
+  }
+  // A stricter one still reaches it, through the child in between.
+  const free = { ...scenario({ free: "default" }, "workflow"), grandchild: { form: "workflow" as const, agent: "free", async: true } };
+  assert.equal(await leadOutcome(withHarness, free, true), 0);
+  assert.equal(await leadOutcome(withHarness, { ...free, elsewhere: {} }, true), 2);
 });
 
 test("#29 a child keeps to a stricter lead even where the top session recorded it looser", async () => {
@@ -911,6 +928,22 @@ test("#29 a foreground child that lists pi-subagents as well publishes no policy
       await child.sessionStart();
       await new Promise((next) => setTimeout(next, 20));
       assert.equal(readSpawnPolicy()?.mode, "default");
+      await child.subagentsStarted();
+      assert.equal(registry().has(child.sessionId), false);
+    });
+  });
+  // Nor does it hold the children of a bypass session to default mode.
+  await withHarness({ session: { file: "/s/parent" } }, async (parent) => {
+    await parent.sessionStart();
+    await withHarness({ systemPrompt: tag("lister"), guarded: true, session: { file: "/s/lister", parent: "/s/parent" }, env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! } }, async (child) => {
+      await child.subagentsReady();
+      assert.equal(readSpawnPolicy()?.mode, bypass, "a sibling started meanwhile");
+      await child.subagentsRequest("spawn");
+      await child.sessionStart();
+      await child.subagentsStarted();
+      assert.equal(registry().has(child.sessionId), false, "pi-subagents hands the guard on itself");
+      await child.agentStart({ customPrompt: tag("lister") });
+      assert.equal(readSpawnPolicy()?.mode, bypass);
     });
   });
 });
@@ -957,7 +990,7 @@ test("#29 a guard that stands by closes its watchers, and another session's inde
 
 test("#29 random starts below a foreground lead run no looser than without the guard in it (RC-c08bc541f7b0)", async () => {
   let compared = 0;
-  for (const scenario of leadScenarios(29, 300)) {
+  for (const scenario of leadScenarios(29, 400)) {
     const before = await leadOutcome(withHarness, scenario, false);
     const now = await leadOutcome(withHarness, scenario, true);
     if (before >= 0) compared++;

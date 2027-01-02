@@ -151,8 +151,8 @@ const SUBAGENTS_READY = "subagents:rpc:v1:ready";
 const SUBAGENTS_STARTED = ["subagent:async-started", "subagent:slash:started", "prompt-template:subagent:started"];
 /** Another extension's request to it: a single background start has read the registration before it is announced. */
 const SUBAGENTS_REQUEST = "subagents:rpc:v1:request";
-/** The methods of that request which start no child. */
-const STARTLESS = ["ping", "status", "cost", "interrupt", "stop"];
+/** The methods of that request which start a single child; what `manage` starts is a workflow, which has its own event. */
+const STARTING_METHODS = ["spawn", "resume"];
 /** pi-subagents' own tools for a child's result and for a question to its supervisor. Before the guard, children that only have it needed no approval for them. */
 const CHILD_TOOLS = ["structured_output", "contact_supervisor"];
 /** How long after a rule file changed the policy for starts without a tool call is renewed. */
@@ -196,7 +196,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   // workflow script can also write, and the parent's spawn policy, which it
   // cannot. The stricter one counts, and nothing in the child loosens the binding.
   const spawnPolicy = readSpawnPolicy();
-  let handed = handedPolicy(spawnPolicy);
+  const processPolicy = handedPolicy(spawnPolicy);
+  let handed = processPolicy;
   /** The policies `handed` is merged from. The mode is resolved under each, and the strictest result counts. */
   let policies: Handed[] = handed ? [handed] : [];
   const bindingMode = readInheritedMode();
@@ -360,7 +361,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   /** `starting`: before session_start, the policy all children share stays strict; the guard goes by the session's own. */
   const publishParentPolicy = (starting = false) => {
     const policy = { mode, agentModes: configAgentModes(childrenKeys), ...startedAgents(), ...agentPolicy() };
-    publishSpawnPolicy(starting ? { mode: "default", agentModes: {}, ...agentPolicy() } : policy, session);
+    // Where another session's policy was there first, this may be one of its children: session_start knows.
+    if (!starting) publishSpawnPolicy(policy, session);
+    else if (spawnPolicy?.pid !== process.pid) publishSpawnPolicy({ mode: "default", agentModes: {}, ...agentPolicy() }, session);
     setSessionPolicy(self, policy);
   };
 
@@ -408,7 +411,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       return Object.hasOwn(modes, childAgentName) ? modes[childAgentName] : undefined;
     };
     const modeUnder = (policy: Handed | undefined) => {
-      const strictest = childAgentName ? undefined : mine(strictestModes(configAgentModes(childrenKeys), policy?.agentModes, policy?.spawnedModes));
+      const strictest = childAgentName ? undefined : mine(strictestModes(configAgentModes(childrenKeys), policy?.agentModes, policy?.spawnedModes, policy?.limits));
       const pins = strictest && currentMode(strictest, "strictest mode in children.agentModes or of a started agent", onRemoved);
       return resolveChildMode({
         agentName: childAgentName,
@@ -416,6 +419,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         cwd,
         children: childrenKeys,
         policyModes: policy?.agentModes,
+        limits: policy?.limits,
         recorded: childAgentName ? mine(policy?.spawnedModes) : undefined,
         parentMode: policy?.mode,
         startedAs: childAgentName && policy?.startedAs && Object.hasOwn(policy.startedAs, childAgentName) ? policy.startedAs[childAgentName] : undefined,
@@ -444,7 +448,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const publishChildPolicy = () => {
     handsOn = true;
     const started = startedAgents();
-    setSessionPolicy(self, { mode: childMode, agentModes: strictestModes(configAgentModes(childrenKeys), handed?.agentModes), ...started, ...agentPolicy() });
+    setSessionPolicy(self, { mode: childMode, agentModes: strictestModes(configAgentModes(childrenKeys), handed?.agentModes), ...started, ...(handed?.limits ? { limits: handed.limits } : {}), ...agentPolicy() });
     // The guard's children find that one. In the shared one it would limit its parent's other children.
     if (required) return;
     const current = readSpawnPolicy();
@@ -455,13 +459,15 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const agentModes = strictestModes(configAgentModes(childrenKeys), handed?.agentModes, foreign?.agentModes);
     const recorded = strictestModes(started.spawnedModes, foreign?.spawnedModes);
     const startedAs = mergeNames(started.startedAs, foreign?.startedAs);
+    const limits = strictestModes(handed?.limits, foreign?.limits);
     publishSpawnPolicy({
       mode: shared,
       agentModes: foreign ? capped(agentModes) : agentModes,
       spawnedModes: foreign ? capped(recorded) : recorded,
       ...(Object.keys(startedAs).length > 0 ? { startedAs } : {}),
+      ...(Object.keys(limits).length > 0 ? { limits } : {}),
       ...agentPolicy(foreign),
-      upstream: handed ?? null,
+      upstream: processPolicy ?? null,
     }, session);
     published = process.env[SPAWN_POLICY_ENV];
   };
@@ -616,7 +622,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       });
     }
     pi.events?.on(SUBAGENTS_REQUEST, (data) => {
-      if (!STARTLESS.includes(String((data as { method?: unknown } | undefined)?.method))) return onStart();
+      if (STARTING_METHODS.includes(String((data as { method?: unknown } | undefined)?.method))) return onStart();
     });
   }
 
@@ -626,8 +632,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     let onTime = false;
     if (!isChild && (spawnPolicy?.pid === process.pid || duringShutdown) && mentionsActiveAgent(systemPrompt)) {
       isChild = true;
-      announced = undefined; // its own pi-subagents, if the agent lists that as well
-      if (duringShutdown && session) withdrawSpawnPolicy(session); // published at load, for a session of its own
+      // Its own pi-subagents, if the agent lists that as well: pi-subagents hands the guard on itself.
+      announced = undefined;
+      for (const own of [claimed, requirement.registration]) own?.dispose();
+      claimed = undefined;
+      requirement = {};
+      if (session) withdrawSpawnPolicy(session); // what it published for a session of its own
     }
     if (!isChild) {
       onTime = announced?.id === sessionId(ctx);
@@ -857,7 +867,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     agentName,
     cwd,
     children: childrenKeys,
-    ...(isChild && handed ? { policyModes: handed.agentModes } : {}),
+    ...(isChild && handed ? { policyModes: handed.agentModes, limits: handed.limits } : {}),
     inherited: isChild ? childMode : mode,
     home,
     agentDir: getPiAgentDir(),
