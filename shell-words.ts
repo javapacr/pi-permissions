@@ -191,7 +191,7 @@ type Budget = {
   readonly redefined: Set<string>;
   /** Functions that run shell code. */
   readonly shellFunctions: Set<string>;
-  /** Whether {@link closesParen} ends a heredoc before its delimiter line, and whether it did. */
+  /** Whether `EOF)` ends a heredoc in a substitution before its delimiter line, and whether it did. */
   readonly ends: { readonly atParen: boolean; used: boolean };
 };
 
@@ -1252,7 +1252,7 @@ class Reader {
       const before = doc.before ?? "";
       this.budget.steps -= before.length >> 3;
       this.step();
-      if (doc.copied && !outsideQuotes(before).open) this.readHeredoc(doc, true);
+      if (doc.copied && !endsInQuotes(before)) this.readHeredoc(doc, true);
     }
   }
 
@@ -1264,10 +1264,6 @@ class Reader {
     const start = this.i;
     let at = start;
     let beforeParen: number | undefined;
-    // In a substitution, `EOF)` ends the heredoc, also when a later line holds the delimiter
-    // alone. So do `EOFx)` and `EOF | sort)`: bash 3.2 ends the substitution at the `)`, and
-    // bash 5 the heredoc.
-    const endsAtParen = (line: string): boolean => this.budget.ends.atParen && this.substitutions > 0 && line.startsWith(doc.delimiter) && closesParen(line.slice(doc.delimiter.length));
     while (at < s.length) {
       this.step();
       const newline = s.indexOf("\n", at);
@@ -1279,7 +1275,8 @@ class Reader {
         this.i = Math.min(end + 1, s.length);
         return;
       }
-      if (endsAtParen(line)) {
+      // In a substitution, `EOF)` ends the heredoc, also when a later line holds the delimiter alone.
+      if (this.substitutions > 0 && this.budget.ends.atParen && line.startsWith(doc.delimiter) && this.parenAt(line, doc.delimiter.length)) {
         this.budget.ends.used = true;
         doc.body = s.slice(start, at);
         this.readHeredoc(doc, doc.isCode);
@@ -1299,6 +1296,14 @@ class Reader {
     // No closing delimiter: keep reading the rest as commands (fail-closed).
     this.unclosed.add(key);
     if (this.unclosed.size > MAX_OPEN_HEREDOCS) throw new TooComplexError("too many unclosed heredocs");
+  }
+
+  /** Is a `)` next in `line` after `from`, past blanks? */
+  private parenAt(line: string, from: number): boolean {
+    let at = from;
+    while (line[at] === " " || line[at] === "\t") at++;
+    this.budget.steps -= (at - from) >> 3;
+    return line[at] === ")";
   }
 
   /** Read a heredoc body, if it was passed already. Fed to a shell it is code; otherwise
@@ -1371,28 +1376,16 @@ class Reader {
   }
 }
 
-/** Each character of `code` outside quotes, and whether it stops inside some. */
-function outsideQuotes(code: string): { chars: string; open: boolean } {
+/** Does this piece of shell code stop inside quotes? */
+function endsInQuotes(code: string): boolean {
   let quote = "";
-  let chars = "";
   for (let i = 0; i < code.length; i++) {
     const c = code[i]!;
     if (c === "\\" && quote !== "'") i++;
     else if (quote !== "") quote = c === quote ? "" : quote;
     else if (c === "'" || c === '"') quote = c;
-    else chars += c;
   }
-  return { chars, open: quote !== "" };
-}
-
-/** Does this text have a `)` without its `(`, outside quotes? */
-function closesParen(text: string): boolean {
-  let depth = 0;
-  for (const c of text.includes(")") ? outsideQuotes(text).chars : "") {
-    if (c === "(") depth++;
-    else if (c === ")" && depth-- === 0) return true;
-  }
-  return false;
+  return quote !== "";
 }
 
 /** `xargs` and `parallel` turn their input into arguments. */
