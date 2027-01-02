@@ -78,7 +78,7 @@ export function ruleMatches(rule: ParsedRule, target: CanonicalTarget, opts?: Ev
 			return target.family === "websearch" && toolEq(rule.tool, target.tool);
 
 		case "agent":
-			return matchAgentRule(rule.agentName, target);
+			return matchAgentRule(rule.agentName, target, rule.action);
 
 		case "mcp":
 			return matchMcpRule({ server: rule.mcpServer!, tool: rule.mcpTool }, target);

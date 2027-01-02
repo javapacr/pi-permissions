@@ -353,7 +353,10 @@ Date: 2026-08-28 (system clock) · Charge: `~/.pi/tmp/fs4-charge.md`
     child-side (post-decode) → idempotent double-resolution, and the
     override still applies when the parent session doesn't run this
     extension at all.
-  - `frontmatterAgentMode`: light agent-definition scan (project
+  - `frontmatterAgentMode` (removed in #23: `agentDefinition` in child.ts
+    picks the file pi-subagents runs, git-root policy included; the lookup
+    described here lives on in earlier-pins.ts, where it can only tighten):
+    light agent-definition scan (project
     `.pi/agents`/`.agents` nearest-first walk up to home, then user
     `~/.agents` + `<agentDir>/agents`, then the shared npm-store
     pi-subagents `agents/` dir). Matches filename stem, frontmatter
@@ -484,13 +487,14 @@ to the same array — handler-order caveat in judgment call 4.
 
 ## Known limitations (FS4 scope)
 
-- **workflowScript children get no injection**: `runs.run` spawns don't
+- **workflowScript children get no injection** (superseded by #23, see spawn.ts): `runs.run` spawns don't
   pass through the `subagent` tool call our hook sees; workflow authors
   can pass `extensionBindings` explicitly per spawn (pi-subagents API
   supports it). Documented; parking lot if it matters.
 - **No live mode tracking** (D8 ships snapshot-at-spawn; parking lot).
 - Frontmatter scan approximates pi-subagents' project-root resolution
-  (nearest-wins default mirrored; `git-root` policy mode not).
+  (nearest-wins default mirrored; `git-root` policy mode not). Superseded by
+  #23: `projectRoot` in child.ts mirrors both.
 - Built-in agent dir scan relies on the shared npm-store layout
   (`<agentDir>/npm/node_modules/pi-subagents/agents`); a
   differently-installed pi-subagents just means no builtin override.
@@ -826,3 +830,39 @@ Kept for later context injection: pi-core (0.84.4) consumes `before_agent_start`
 custom messages only in `AgentSession.prompt()`. pi-intercom idle delivery goes
 through `sendCustomMessage(..., {triggerTurn:true})` and never emits the event;
 `turn_start` (turnIndex 0) with `pi.sendMessage` reaches those turns.
+
+# #23 build notes (tasks, chain and workflow spawns)
+
+- Reproduced live on pi-subagents 0.91.0, pi 1.12.0: with a bypass parent, an agent pinned to
+  `default` and one denied by `Agent(name)` both ran bash through `tasks` and `subagent_workflow`.
+- Two assumptions had gone stale: pi-subagents no longer sets `PI_SUBAGENT_CHILD_AGENT`, and
+  `tasks` now runs as a workflow whose children start through `subagent_launch`.
+- Why the environment and not a binding: a script can overwrite `extensionBindings` per child, and
+  pi-subagents throws when a workflow with a binding resumes a child. The background runner copies
+  `process.env`, minus the bindings variable.
+- `upstream` in the policy exists because a runner process can host several children: a child
+  publishes its own mode for its children, and a sibling loading later must not inherit that.
+- The agent's name is read in `before_agent_start` from `systemPromptOptions`, append part first:
+  in append mode `customPrompt` is the project's SYSTEM.md.
+- Live check on the first version (92e56a9; PR #31's proof comments hold the later runs): `tasks` and `subagent_workflow` children pinned to `default` were blocked
+  (also with a bypass binding forged by the script), the `Agent(name)`-denied and the foreground child did
+  not start, and unpinned children ran.
+- `agentModes` and `spawnedModes` are separate in the policy: the first is config; the second holds the resolved
+  mode of every agent this session itself started, pinned or not, and can only tighten what the child finds for
+  itself. Merging them, recording pinned agents only, or passing records on to grandchildren each let a child
+  run looser than its parent's view. Records are looked up again at every publish, so edited agent files count.
+- The binding of a `subagent` call also carries the resolved mode of each agent it names (`agents`), as an
+  upper bound. pi-subagents keeps it for a resume, also after a restart or `/new`, when no record is left.
+- A `tasks`, `chain` or `subagent_launch` call is judged twice: the call itself, exactly as before #23, and each
+  agent it starts, against `Agent` deny and ask rules only. Judging it by agent alone let allow rules and
+  session approvals for an agent skip prompts that were there before.
+- Known limit (#35): an approved `tasks` call that dies before its launches leaves its approvals until the next
+  mode change or a reload that changes a deny or ask rule; a later workflow child with the same agent and task text then skips an `Agent` ask rule.
+- Agent files are read once per tool call (`lookups`). The cache is emptied after a dialog closes: a file tightened
+  while the prompt was open must count for the start, as it did before the cache.
+- pi-subagents' own agents folder comes from the package that registered the `subagent` tool, so an alias resolves in
+  any install. Only the starting session looks there. A child that also did would find an unpinned file of its name in
+  a worktree and lose a looser mode its parent recorded.
+- Sessions sharing one process register what they publish on `globalThis`, so a foreground child that ends can hand
+  the variable back to the latest session still running, its parent's later changes included. Children in a runner
+  process don't: a sibling loading later needs the `upstream` of whatever was published.

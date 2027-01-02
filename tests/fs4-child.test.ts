@@ -2,11 +2,12 @@
  * FS4 acceptance — child mode inheritance (D8) + degradation matrix.
  *
  * Unit: binding decode edge cases, override precedence (config agentModes >
- * agent frontmatter permissionMode > inherited snapshot > bypass floor),
+ * agent frontmatter permissionMode > parent's mode > bypass floor; a binding
+ * caps them all),
  * agent-file matching. Factory: the full inherited-mode × tool matrix via
  * the harness (every prompt-decision path terminates fail-closed, zero
  * dialogs), ask-rule fail-close, allow-rule consultation,
- * and per-agent overrides beating the inherited snapshot.
+ * and per-agent overrides beating the parent's mode.
  */
 
 import assert from "node:assert/strict";
@@ -16,7 +17,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   BINDINGS_NAMESPACE,
-  frontmatterAgentMode,
   readInheritedMode,
   resolveChildMode,
 } from "../child.ts";
@@ -24,6 +24,8 @@ import { withHarness, type Harness } from "./harness.ts";
 
 const bash = (command: string) => ({ command });
 const binding = (mode: string) => JSON.stringify({ [BINDINGS_NAMESPACE]: { mode } });
+/** The mode of the parent session, as its environment hands it down. */
+const policy = (mode: string) => JSON.stringify({ pid: 1, mode, agentModes: {} });
 
 const ALL_MODES = ["default", "acceptEdits", "bypassPermissions"] as const;
 
@@ -51,8 +53,8 @@ test("resolveChildMode: config agentModes beats frontmatter beats inherited", ()
   const dirA = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   const dirB = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   try {
-    writeFileSync(join(dirA, "worker.md"), `---\nname: worker\npermissionMode: acceptEdits\n---\n`);
-    writeFileSync(join(dirB, "worker.md"), `---\nname: worker\npermissionMode: default\n---\n`);
+    writeFileSync(join(dirA, "worker.md"), `---\nname: worker\ndescription: d\npermissionMode: acceptEdits\n---\n`);
+    writeFileSync(join(dirB, "worker.md"), `---\nname: worker\ndescription: d\npermissionMode: default\n---\n`);
     const base = { agentName: "worker", cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4", extraDirs: [dirA, dirB] };
     assert.equal(resolveChildMode({ ...base, inherited: "default" }), "acceptEdits", "frontmatter beats inherited");
     assert.equal(
@@ -71,7 +73,8 @@ test("resolveChildMode: config agentModes beats frontmatter beats inherited", ()
   }
 });
 
-test("frontmatterAgentMode: shadowed lower-precedence definition cannot leak its mode (first MATCH terminates)", () => {
+// Without a mode in the agent file these fall through to the bypass floor; no file here sets bypass.
+test("agent file mode: shadowed lower-precedence definition cannot leak its mode (first MATCH terminates)", () => {
   const dirX = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   const dirY = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   try {
@@ -79,44 +82,44 @@ test("frontmatterAgentMode: shadowed lower-precedence definition cannot leak its
     writeFileSync(join(dirY, "worker.md"), `---\nname: worker\ndescription: user-level worker\npermissionMode: default\n---\n`);
     const base = { cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4" };
     assert.equal(
-      frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dirX, dirY] }),
-      undefined,
+      resolveChildMode({ ...base, agentName: "worker", extraDirs: [dirX, dirY] }),
+      "bypassPermissions",
       "project match without a mode shadows the user definition (pi-subagents name resolution)",
     );
     // control: reversed order → the user-level mode DOES apply
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dirY, dirX] }), "default");
+    assert.equal(resolveChildMode({ ...base, agentName: "worker", extraDirs: [dirY, dirX] }), "default");
   } finally {
     rmSync(dirX, { recursive: true, force: true });
     rmSync(dirY, { recursive: true, force: true });
   }
 });
 
-test("frontmatterAgentMode: YAML-quoted permissionMode values parse", () => {
+test("agent file mode: YAML-quoted permissionMode values parse", () => {
   const dir = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   try {
-    writeFileSync(join(dir, "worker.md"), `---\nname: worker\npermissionMode: "acceptEdits"\n---\n`);
+    writeFileSync(join(dir, "worker.md"), `---\nname: worker\ndescription: d\npermissionMode: "acceptEdits"\n---\n`);
     const base = { cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4" };
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dir] }), "acceptEdits");
+    assert.equal(resolveChildMode({ ...base, agentName: "worker", extraDirs: [dir] }), "acceptEdits");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("frontmatterAgentMode: filename, frontmatter name, and alias matching; invalid values ignored; first dir wins", () => {
+test("agent file mode: frontmatter name and alias matching, not the file name; invalid values ignored; first dir wins", () => {
   const dirA = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   const dirB = mkdtempSync(join(tmpdir(), "piperm-ag-"));
   try {
-    writeFileSync(join(dirA, "impl.md"), `---\nname: builder\naliases: worker, coder\npermissionMode: acceptEdits\n---\n`);
-    writeFileSync(join(dirA, "broken.md"), `---\nname: broken\npermissionMode: not-a-mode\n---\n`);
-    writeFileSync(join(dirB, "builder.md"), `---\nname: builder\npermissionMode: default\n---\n`);
+    writeFileSync(join(dirA, "impl.md"), `---\nname: builder\ndescription: d\naliases: worker, coder\npermissionMode: acceptEdits\n---\n`);
+    writeFileSync(join(dirA, "broken.md"), `---\nname: broken\ndescription: d\npermissionMode: not-a-mode\n---\n`);
+    writeFileSync(join(dirB, "builder.md"), `---\nname: builder\ndescription: d\npermissionMode: default\n---\n`);
     const base = { cwd: "/nonexistent-fs4", home: "/nonexistent-fs4", agentDir: "/nonexistent-fs4" };
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "impl", extraDirs: [dirA] }), "acceptEdits", "filename-stem match (impl.md)");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "ghost", extraDirs: [dirA] }), undefined, "absent agent → no match anywhere");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "builder", extraDirs: [dirA] }), "acceptEdits", "frontmatter name match");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "worker", extraDirs: [dirA] }), "acceptEdits", "alias match");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "coder", extraDirs: [dirA] }), "acceptEdits", "second alias match");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "broken", extraDirs: [dirA] }), undefined, "invalid mode value ignored");
-    assert.equal(frontmatterAgentMode({ ...base, agentName: "builder", extraDirs: [dirA, dirB] }), "acceptEdits", "first dir wins over later");
+    assert.equal(resolveChildMode({ ...base, agentName: "impl", extraDirs: [dirA] }), "bypassPermissions", "the file name is not a name");
+    assert.equal(resolveChildMode({ ...base, agentName: "ghost", extraDirs: [dirA] }), "bypassPermissions", "absent agent → no match anywhere");
+    assert.equal(resolveChildMode({ ...base, agentName: "builder", extraDirs: [dirA] }), "acceptEdits", "frontmatter name match");
+    assert.equal(resolveChildMode({ ...base, agentName: "worker", extraDirs: [dirA] }), "acceptEdits", "alias match");
+    assert.equal(resolveChildMode({ ...base, agentName: "coder", extraDirs: [dirA] }), "acceptEdits", "second alias match");
+    assert.equal(resolveChildMode({ ...base, agentName: "broken", extraDirs: [dirA] }), "bypassPermissions", "invalid mode value ignored");
+    assert.equal(resolveChildMode({ ...base, agentName: "builder", extraDirs: [dirA, dirB] }), "acceptEdits", "first dir wins over later");
   } finally {
     rmSync(dirA, { recursive: true, force: true });
     rmSync(dirB, { recursive: true, force: true });
@@ -242,7 +245,7 @@ test("CHILD: config agentModes override beats inherited snapshot (default parent
   await withHarness({
     child: true,
     env: {
-      PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"),
+      PI_PERMISSIONS_SPAWN_POLICY: policy("default"),
       PI_SUBAGENT_CHILD_AGENT: "worker",
     },
     projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
@@ -257,7 +260,7 @@ test("CHILD: frontmatter permissionMode beats inherited snapshot (default parent
   await withHarness({
     child: true,
     env: {
-      PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"),
+      PI_PERMISSIONS_SPAWN_POLICY: policy("default"),
       PI_SUBAGENT_CHILD_AGENT: "worker",
     },
   }, async (h) => {
@@ -265,6 +268,17 @@ test("CHILD: frontmatter permissionMode beats inherited snapshot (default parent
     await h.sessionStart();
     assert.equal(await h.toolCall("write", { path: `${h.cwd}/x.txt`, content: "x" }), undefined, "acceptEdits override frees write");
     assert.equal((await h.toolCall("bash", bash("curl x"))).block, true, "bash still fail-closes under acceptEdits override");
+  });
+});
+
+test("CHILD: no override loosens a binding", async () => {
+  await withHarness({
+    child: true,
+    env: { PI_SUBAGENT_EXTENSION_BINDINGS: binding("default"), PI_SUBAGENT_CHILD_AGENT: "worker" },
+    projectConfig: { children: { agentModes: { worker: "bypassPermissions" } } },
+  }, async (h) => {
+    await h.sessionStart();
+    assert.equal((await h.toolCall("bash", bash("curl x"))).block, true);
   });
 });
 

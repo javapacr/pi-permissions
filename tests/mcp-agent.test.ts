@@ -39,12 +39,12 @@ test("mcp rules only match mcp-family targets", () => {
 });
 
 test("agent rules (artifact §3, Agent row)", () => {
-	assert.equal(matchAgentRule("worker", agentTarget("worker")), true);
-	assert.equal(matchAgentRule("worker", agentTarget("reviewer")), false);
-	assert.equal(matchAgentRule(undefined, agentTarget("worker")), true); // bare Agent = any
-	assert.equal(matchAgentRule(undefined, agentTarget(undefined)), true);
-	assert.equal(matchAgentRule("worker", agentTarget(undefined)), false);
+	assert.equal(matchAgentRule("worker", agentTarget("worker"), "deny"), true);
+	assert.equal(matchAgentRule("worker", agentTarget("reviewer"), "deny"), false);
+	assert.equal(matchAgentRule(undefined, agentTarget("worker"), "deny"), true); // bare Agent = any
+	assert.equal(matchAgentRule(undefined, agentTarget(undefined), "deny"), true);
+	assert.equal(matchAgentRule("worker", agentTarget(undefined), "deny"), false);
 	// Agent rules do not match non-agent targets.
 	const read: CanonicalTarget = { spec: "Read(/x)", family: "path", tool: "Read", piTool: "read", path: "/x" };
-	assert.equal(matchAgentRule(undefined, read), false);
+	assert.equal(matchAgentRule(undefined, read, "deny"), false);
 });

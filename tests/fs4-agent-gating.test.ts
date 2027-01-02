@@ -52,7 +52,7 @@ test("AGENT ask rule prompts in the parent (UI present); Allow frees + injects, 
     assert.equal(await h.toolCall("subagent", input), undefined);
     assert.equal(h.dialogs.length, 1);
     assert.match(h.dialogs[0]!.title, /Agent\(worker\)/);
-    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "bypassPermissions" } });
+    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "bypassPermissions", agents: { worker: "bypassPermissions" } } });
 
     h.choices.push("Deny");
     const deniedInput = spawn("worker");
@@ -70,7 +70,7 @@ test("AGENT allow rule frees the spawn and injects the parent's CURRENT mode (de
     const input = spawn("worker");
     assert.equal(await h.toolCall("subagent", input), undefined);
     assert.equal(h.dialogs.length, 0, "allow rule consulted in default — no prompt");
-    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } });
+    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default", agents: { worker: "default" } } });
   });
 });
 
@@ -79,7 +79,7 @@ test("AGENT bypass parent, no rule: spawn passes silently with bypass binding", 
     await h.sessionStart();
     const input = spawn("worker");
     assert.equal(await h.toolCall("subagent", input), undefined);
-    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "bypassPermissions" } });
+    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "bypassPermissions", agents: { worker: "bypassPermissions" } } });
     assert.equal(h.dialogs.length, 0);
   });
 });
@@ -92,7 +92,7 @@ test("AGENT default parent, no rule: baseline prompts; approve injects default",
     assert.equal(await h.toolCall("subagent", input), undefined);
     assert.equal(h.dialogs.length, 1);
     assert.match(h.dialogs[0]!.title, /Agent\(worker\)/);
-    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default" } });
+    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "default", agents: { worker: "default" } } });
   });
 });
 
@@ -119,7 +119,7 @@ test("INJECTION preserves foreign namespaces; overwrites our own (model cannot p
     assert.equal(await h.toolCall("subagent", input), undefined);
     assert.deepEqual(input.extensionBindings, {
       "other-ext/1": { pinned: true },
-      [BINDINGS_NAMESPACE]: { mode: "bypassPermissions" }, // parent IS in bypass here — equal by coincidence; assert identity below
+      [BINDINGS_NAMESPACE]: { mode: "bypassPermissions", agents: { worker: "bypassPermissions" } }, // parent IS in bypass here — equal by coincidence; assert identity below
     });
     // Non-coincidence proof: in default mode the pre-set bypass must NOT survive
   });
@@ -127,12 +127,12 @@ test("INJECTION preserves foreign namespaces; overwrites our own (model cannot p
     await h.sessionStart();
     h.choices.push("Allow now");
     const input = spawn("worker", {
-      extensionBindings: { "other-ext/1": { pinned: true }, [BINDINGS_NAMESPACE]: { mode: "bypassPermissions" } },
+      extensionBindings: { "other-ext/1": { pinned: true }, [BINDINGS_NAMESPACE]: { mode: "bypassPermissions", agents: { worker: "bypassPermissions" } } },
     });
     assert.equal(await h.toolCall("subagent", input), undefined);
     assert.deepEqual(input.extensionBindings, {
       "other-ext/1": { pinned: true },
-      [BINDINGS_NAMESPACE]: { mode: "default" }, // parent's real mode overwrote the model's self-grant
+      [BINDINGS_NAMESPACE]: { mode: "default", agents: { worker: "default" } }, // parent's real mode overwrote the model's self-grant
     });
   });
 });
@@ -155,7 +155,7 @@ test("AGENT per-agent override resolved parent-side: config agentModes worker→
     h.choices.push("Allow now"); // default parent still prompts for the spawn itself
     const input = spawn("worker");
     assert.equal(await h.toolCall("subagent", input), undefined);
-    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "bypassPermissions" } }, "child gets the override, not the parent mode");
+    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "bypassPermissions", agents: { worker: "bypassPermissions" } } }, "child gets the override, not the parent mode");
   });
 });
 
@@ -168,7 +168,7 @@ test("AGENT frontmatter permissionMode resolved parent-side (project .pi/agents)
     h.choices.push("Allow now");
     const input = spawn("worker");
     assert.equal(await h.toolCall("subagent", input), undefined);
-    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "acceptEdits" } });
+    assert.deepEqual(input.extensionBindings, { [BINDINGS_NAMESPACE]: { mode: "acceptEdits", agents: { worker: "acceptEdits" } } });
   });
 });
 

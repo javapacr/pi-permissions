@@ -5,7 +5,7 @@
  * pi builtins -> Claude names: bash→Bash, powershell→PowerShell,
  * read/grep/find/ls→Read (Claude folds Grep/Glob/LSP reads into Read),
  * edit→Edit, write→Write, web_fetch→WebFetch, web_search→WebSearch,
- * subagent→Agent. Tools with no Claude analog stay as-is (whole-tool rules).
+ * subagent and subagent_launch→Agent. Tools with no Claude analog stay as-is (whole-tool rules).
  *
  * MCP — two surfaces, one canonical name (`mcp__server__tool`):
  * - Direct tools: wire names are `<sanitized-server>_<tool>` (adapter
@@ -53,6 +53,7 @@ export const PI_TO_CLAUDE: Record<string, string> = {
 	web_fetch: "WebFetch",
 	web_search: "WebSearch",
 	subagent: "Agent",
+	subagent_launch: "Agent",
 };
 
 /**
