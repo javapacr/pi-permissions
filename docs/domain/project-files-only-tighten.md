@@ -45,7 +45,7 @@ Both the full and the user-only lookup run, and the stricter result wins.
 
 A project agent file can answer to the name of one of the user's agents, through `name`, `package` or `aliases`. A child cannot tell by which name it was started. So when the full and the user-only lookup find different files, `userMode` takes the strictest of the user's modes for all names of the project file that are the user's, and for the name used.
 
-When the full lookup finds no file and the project has an agent folder or a `.pi/settings.json`, the name, and what follows a package in it, is also tried as a short name or alias of the user's agents (`unreadAgentMode`): pi-subagents may read a project file that this extension cannot (README, Known gaps).
+When the full lookup finds no file and the project can bring agents (a `.pi` or `.agents` folder, or a `package.json` that names some: `mayHoldUnreadAgent`), the name, and what follows a package in it, is also tried as a short name or alias of the user's agents (`unreadAgentMode`): pi-subagents may read a project file that this extension cannot (README, Known gaps).
 
 ### A single start looser than the session
 
@@ -103,6 +103,6 @@ Only modes are limited. Allow rules in project files work as before. Gaps in fin
 **Invariants**
 
 - With a project's settings, no mode is looser than without them.
-  One accepted case: the user loosened an agent's full name, the project defines that agent, and a workflow inside a subagent starts it by its short name or alias. It runs in the mode the user set for the full name.
+  One accepted case: the user loosened an agent by its full name, a project file gives that agent a short name or alias, and it is started by that name where the session does not see the start (a workflow inside a subagent, a resumed run). It runs in the mode the user set for the full name. Without the project, no agent has that short name.
 - A project cannot hide a user setting by replacing `children` or by taking an agent's name.
 - The user's pi-user file and user agent files can still loosen.

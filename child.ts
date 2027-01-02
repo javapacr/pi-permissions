@@ -458,11 +458,19 @@ function userMode(input: ResolveModeInput): PermissionMode {
   }))!;
 }
 
-/** Whether the project can bring an agent that only pi-subagents reads: in a form we do not parse, or through its settings. */
+/**
+ * Whether the project can bring an agent that only pi-subagents reads: in a
+ * form we do not parse, through its settings or packages, or through its own
+ * package.json, which counts without a `.pi` folder too.
+ */
 function mayHoldUnreadAgent({ cwd, home = homedir(), files = FILES_ON_DISK }: AgentOverrideInput): boolean {
-  const root = projectRoot(cwd, home, files);
-  if (!root) return false;
-  return files.isDirectory(join(root, ".pi", "agents")) || files.isDirectory(join(root, ".agents")) || existsSync(join(root, ".pi", "settings.json"));
+  if (projectRoot(cwd, home, files)) return true;
+  try {
+    const manifest = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")) as { "pi-subagents"?: unknown; pi?: { subagents?: unknown } } | null;
+    return Boolean(manifest?.["pi-subagents"] ?? manifest?.pi?.subagents);
+  } catch {
+    return false; // none, or pi-subagents cannot read it either
+  }
 }
 
 /**

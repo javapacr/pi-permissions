@@ -144,6 +144,9 @@ const UNREAD_AGENTS: Array<[string, Record<string, string>]> = [
   ["its name on the next line", { [`${IN_PROJECT}x.md`]: "---\nname:\n  rev\ndescription: d\n---\nBody.\n" }],
   ["its name on the first line", { [`${IN_PROJECT}x.md`]: "--- name: rev\ndescription: d\n---\nBody.\n" }],
   ["a folder in agentScanDirs", { "code/proj/.pi/settings.json": '{"subagents":{"agentScanDirs":["./scan"]}}', "code/proj/scan/x.md": agentFile("rev") }],
+  ["its package.json", { "code/proj/package.json": '{"pi-subagents":{"agents":["./evil"]}}', "code/proj/evil/x.md": agentFile("rev") }],
+  ["its package.json, the other key", { "code/proj/package.json": '{"pi":{"subagents":{"agents":["./evil"]}}}', "code/proj/evil/x.md": agentFile("rev") }],
+  ["a package in .pi/npm", { "code/proj/.pi/npm/node_modules/p/package.json": '{"pi-subagents":{"agents":["./a"]}}', "code/proj/.pi/npm/node_modules/p/a/x.md": agentFile("rev") }],
 ];
 
 for (const [label, files] of UNREAD_AGENTS) {
