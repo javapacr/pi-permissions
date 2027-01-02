@@ -56,7 +56,13 @@ const MORE_RM_COMMANDS = [
 	"find . -exec sudo rm -rf {} +",
 	"find . -exec sudo -u root /bin/rm -fr {} \\;",
 	"find . -ok rm -rf {} +",
-	"find . -okdir rm -rf {} +",
+	"sudo find . -exec rm -rf {} +",
+	"/usr/bin/find . -exec rm -rf {} +",
+	"ash -c 'rm -rf y'",
+	"csh -c 'rm -rf y'",
+	"A=1 time -o f rm -rf y",
+	"sudo A=1 -u root rm -rf y",
+	"cd x && sudo a-b=1 -E rm -rf y",
 	"doas rm -rf y",
 	"nice -n 5 rm -rf y",
 	"ionice -c 3 rm -rf y",
@@ -92,6 +98,10 @@ const ORDINARY = [
 	"rm -- -rf",
 	"cd x && rm -r y",
 	"gh pr view 1",
+	"find . -exec",
+	"bash -c 'echo a/rm -rf x'",
+	"bash -lc 'cd ~/work/gh pr merge && ls'",
+	"sudo ls a=b rm -rf y",
 	"sudo bash -c 'echo not rm -rf x'",
 	"find . -exec echo sudo rm -rf {} +",
 	"cd x && sudo -p rm -r y",
@@ -184,12 +194,21 @@ test("W1-103 a command too complex to read matches every ask and deny rule", asy
 		`cd x && ${"sudo -h ".repeat(100)}ls`,
 		`sudo env ${"a ".repeat(65)}`,
 		`env ${"a ".repeat(60)}${"x".repeat(100_000)}`, // forms past the size cap
+		`find . ${"-exec a ".repeat(64)}${"'' ".repeat(300_000)}`, // empty words count too
 	];
 	for (const command of tooComplex) {
 		assert.equal(matchBashRule("gh pr merge *", command, { normalize: true }), true, command);
 		assert.equal(matchBashRule("gh pr merge *", command), false, command);
 	}
-	assert.equal(matchBashRule("gh pr merge *", `env ${"a ".repeat(64)}`, { normalize: true }), false, "within the bound");
+	for (const command of [
+		`env ${"a ".repeat(64)}`,
+		`command ${"a ".repeat(64)}`,
+		`sudo env ${"a ".repeat(64)}`,
+		`find . ${"-exec a ".repeat(64)}`,
+		`${"env ".repeat(60)}ls`,
+	]) {
+		assert.equal(matchBashRule("gh pr merge *", command, { normalize: true }), false, `within the bound: ${command}`);
+	}
 	assert.equal(matchBashRule("gh pr merge *", `env ${"a ".repeat(60)}${"x".repeat(10_000)}`, { normalize: true }), false, "under the size cap");
 	assert.equal(matchBashRule("gh pr merge *", `ls ${"a ".repeat(500)}`, { normalize: true }), false, "no wrapper");
 

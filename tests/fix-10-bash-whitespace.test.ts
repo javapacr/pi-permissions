@@ -218,6 +218,9 @@ test("#10: documented limits stay unmatched", () => {
 		"echo build | xargs rm", // xargs input
 		"echo 'rm -rf build' | sh", // code piped into a shell
 		"ssh host 'rm -rf build'", // a wrapper not on the list
+		"flock f -c 'cd x && rm -rf build'", // a code string given to flock
+		"a[0]=1 rm -rf build", // rare prefixes
+		"{fd}>f rm -rf build",
 	]) {
 		assert.equal(evaluate(r, bash(command)).action, "none", JSON.stringify(command));
 	}

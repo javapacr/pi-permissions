@@ -344,6 +344,8 @@ function sudoCommandIndices(
 			pending.push(next);
 		} else {
 			found.push(i);
+			// sudo takes assignments and options in any order: `sudo A=1 -u root rm`.
+			if (/^[^\\/=][^=]*=/.test(tok)) pending.push(i + 1);
 		}
 	}
 	return { found, fallbackFrom };

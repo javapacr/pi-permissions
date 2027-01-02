@@ -13,7 +13,7 @@ import { peeledStarts } from "./bash.ts";
 /** Words after a wrapper (or `-exec`s of one find) that are each read as a command start. */
 const MAX_LATER_WORDS = 64;
 
-/** Total length of all forms built for one command line; bounds the time and memory they take. */
+/** Total length of all forms built for one command line, before their blanks collapse; bounds the time and memory they take. */
 const MAX_FORM_CHARS = 4_000_000;
 
 /** Commands that run a command given in their arguments. `sudo` is `peeledStarts`' job. */
@@ -102,20 +102,23 @@ function addStarts(forms: Forms, args: string[], isWrapperSkipped: boolean): boo
 
 /**
  * The head as written, as its file name and as that in lowercase, each also
- * with `rm` flags merged. False past {@link MAX_FORM_CHARS}.
+ * with `rm` flags merged. A quoted script (`cd ~/repos/curl && make`) after
+ * `bash -c` is not a path, so it keeps only its own text. False past
+ * {@link MAX_FORM_CHARS}.
  */
 function addCommand(forms: Forms, [head, ...rest]: string[]): boolean {
 	const name = commandName(head!);
 	const argLists = [rest];
 	const merged = name === "rm" ? mergeRmFlags(rest) : undefined;
 	if (merged !== undefined) argLists.push(merged);
-	for (const written of new Set([head!, basename(head!), name])) {
+	const isScript = /^[^\s/]+\s[^]*\//.test(head!);
+	for (const written of isScript ? [head!] : new Set([head!, basename(head!), name])) {
 		for (const list of argLists) {
 			// Rules do not match across line breaks, which a quoted word may hold.
-			const form = [written, ...list].join(" ").replace(/\s+/g, " ").trim();
+			const form = [written, ...list].join(" ");
 			forms.chars += form.length;
 			if (forms.chars > MAX_FORM_CHARS) return false;
-			forms.texts.add(form);
+			forms.texts.add(form.replace(/\s+/g, " ").trim());
 		}
 	}
 	return true;
