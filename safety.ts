@@ -321,7 +321,7 @@ export function isCaseInsensitiveFs(p: string): boolean {
  * NFKD + case mapping over-folds; that only errs toward blocking. Lowering
  * first takes `ẞ` (U+1E9E) to `ß`, which then uppercases to `SS`.
  */
-const foldName = (p: string): string => p.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase();
+export const foldName = (p: string): string => p.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase();
 
 /** Is `target` the protected `entry` or beneath it (#16)? Lexical match, or
  * realpath match (`realTarget` is computed once per checked path). The entry is
@@ -577,6 +577,9 @@ function resolveShellTarget(target: string, cwd: string, home: string): string {
 /** macOS automount roots: each lookup beneath one asks the automounter (about
  * 20 ms, or a network wait), and any bash word may name one. */
 const AUTOMOUNT = process.platform === "darwin" ? /^(?:\/System\/Volumes\/Data)?\/(?:home|net|Network)\//i : /(?!)/;
+
+/** Whether looking up `path` (absolute, normalized) would ask the macOS automounter. */
+export const isAutomountPath = (path: string): boolean => AUTOMOUNT.test(path);
 
 type Realpath = {
   of(absolute: string): string;

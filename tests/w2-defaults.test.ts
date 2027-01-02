@@ -188,7 +188,7 @@ test("W2-08 ask-rule dialog offers three options; a non-ask prompt keeps five", 
   });
   await withHarness({ flags: { "permission-mode": "default" }, userConfig: OPT_OUT }, async (h) => {
     await h.sessionStart();
-    await h.toolCall("bash", bash("echo hi"));
+    await h.toolCall("bash", bash("npm test"));
     assert.deepEqual(h.dialogs[0]!.options, [
       "Allow now", "Allow for this session", "Allow in project directory",
       "Allow in global directory", "Deny",

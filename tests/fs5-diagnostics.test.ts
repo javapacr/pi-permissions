@@ -96,7 +96,7 @@ test("DIAG: mode section shows active mode, origin, cycle key, description", () 
   assert.ok(lines[0]!.includes("Accept Edits"));
   assert.ok(lines[1]!.includes(MODE_ORIGIN_LABELS.shortcut));
   assert.equal(lines[2], "Cycle order: default → acceptEdits → bypass (ctrl+shift+m)");
-  assert.ok(lines[3]!.includes("Allow write/edit silently"));
+  assert.ok(lines[3]!.includes("Allow write/edit, reads and read-only commands"));
 });
 
 test("DIAG: children section — inheritance channel, current inheritance, agentModes", () => {

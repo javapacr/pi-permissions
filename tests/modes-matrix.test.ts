@@ -64,7 +64,7 @@ test("MATRIX default | no rule | reads free, bash/edit/webfetch/mcp prompt", asy
     assert.equal(await h.toolCall("todo", { todos: [] }), undefined); // free-by-nature
     assert.equal(h.dialogs.length, 0, "reads + todo must not prompt");
 
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(await h.toolCall("edit", { path: `${h.cwd}/a.ts` }), undefined);
     assert.equal(await h.toolCall("web_fetch", { url: "https://example.com/x" }), undefined);
     assert.match(h.dialogs[2]!.title, /WebFetch\(domain:example\.com\)/);
@@ -76,10 +76,10 @@ test("MATRIX default | no rule | reads free, bash/edit/webfetch/mcp prompt", asy
 test("MATRIX default | allow rule | consult: allow passes without prompt", async () => {
   await withHarness({
     flags: { "permission-mode": "default" },
-    projectConfig: { permissions: { allow: ["Bash(echo *)", "Edit(src/**)"] } },
+    projectConfig: { permissions: { allow: ["Bash(npm *)", "Edit(src/**)"] } },
   }, async (h) => {
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(await h.toolCall("edit", { path: `${h.cwd}/src/a.ts` }), undefined);
     assert.equal(h.dialogs.length, 0);
   });
@@ -193,7 +193,7 @@ test("FLAGS defaultMode config key honored when no flag given", async () => {
     await h.sessionStart();
     assert.equal(h.statuses.at(-1)?.text, "⏵⏵ Accept Edits");
     assert.equal(await h.toolCall("edit", { path: `${h.cwd}/a.ts` }), undefined);
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined); // prompts (queued allow)
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined); // prompts (queued allow)
     assert.equal(h.dialogs.length, 1);
   });
 });
@@ -321,7 +321,7 @@ test("MCP direct tools: mcp__server__* allow rule passes in default", async () =
 test("/permissions dialog applies the selected mode", async () => {
   await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
     await h.sessionStart();
-    h.choices.push("Accept Edits — Allow write/edit silently; confirm the rest");
+    h.choices.push("Accept Edits — Allow write/edit, reads and read-only commands; confirm the rest");
     await h.permissionsCommand();
     assert.equal(h.statuses.at(-1)?.text, "⏵⏵ Accept Edits");
   });

@@ -456,12 +456,12 @@ test("W1-104 every command a rule caught before is still caught", () => {
 });
 
 test("W1-105 allow rules match no more than before", async () => {
-	const commands = ["/bin/ls x", "env ls x", "bash -c 'ls x'", "cd y && ls x", "LS x", "\\ls x"];
-	for (const command of commands) assert.equal(matchBashRule("ls *", command), false, command);
-	const userConfig = { ...NO_SEEDS, permissions: { allow: ["Bash(ls *)"] } };
+	const commands = ["/bin/mkdir x", "env mkdir x", "bash -c 'mkdir x'", "cd y && mkdir x", "MKDIR x", "\\mkdir x"];
+	for (const command of commands) assert.equal(matchBashRule("mkdir *", command), false, command);
+	const userConfig = { ...NO_SEEDS, permissions: { allow: ["Bash(mkdir *)"] } };
 	await withHarness({ flags: { "permission-mode": "default" }, userConfig }, async (h) => {
 		await h.sessionStart();
-		assert.equal(await h.toolCall("bash", bash("ls x")), undefined);
+		assert.equal(await h.toolCall("bash", bash("mkdir x")), undefined);
 		assert.equal(h.dialogs.length, 0, "the plain command stays allowed");
 		await assertPrompts(h, commands);
 	});

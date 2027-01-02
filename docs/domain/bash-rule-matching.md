@@ -4,6 +4,7 @@ parent: null
 type: domain
 related:
   - safety-floor-bash-checks
+  - read-only-commands
 last-reviewed: 2027-01-02
 ---
 
@@ -67,7 +68,7 @@ For steps 2 and 3, whitespace runs in the rule collapse to one space, as they do
 - **`rm` flags.** An extra form puts the recursive and force flags in front as one `-rf`, `-r` or `-f`. So one rule written with `-rf` covers the other spellings. Only the head of a form gets this and the file name, so `Bash(sudo rm -rf *)` misses `sudo rm -fr y`; `Bash(rm -rf *)` catches it.
 - **Quoted script exception.** The last word after a wrapper may be a script (`bash -c 'cd ~/repos/curl && make'`). It holds a space before its first `/`, so it is not a path. It keeps only its own text, or `curl *` would match it.
 
-Forms are built from unquoted words, so a rule that spells quotes does not match them.
+Forms are built from unquoted words, so a rule that spells quotes does not match them. In a command made only of read-only commands, `withPartRules` also matches each part as written and without quotes, as plain text: see [read-only-commands](read-only-commands.md).
 
 PowerShell rules use the same path, with the command read as bash. That adds matches, but reads other quoting wrongly: a backtick escape can make quoted text match, and commands in most script blocks or behind a backslash path are missed. The safety floor does not use the reader for PowerShell.
 
@@ -120,6 +121,7 @@ What is and is not caught is listed in the "Match limits" part of [README: Bundl
 ## Related Domains
 
 - [safety-floor-bash-checks](safety-floor-bash-checks.md): the floor, which owns the shell reader
+- [read-only-commands](read-only-commands.md): `withPartRules`, the check of each part of a read-only command
 - [README: Bundled defaults](../../README.md#bundled-defaults): match limits for users
 
 ## Source Files

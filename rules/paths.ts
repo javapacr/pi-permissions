@@ -23,6 +23,7 @@
  * matches) is phase 2 — not implemented in FS1.
  */
 
+import { join } from "node:path";
 import type { CompiledPath, RuleAction } from "../types.ts";
 
 export type PathCompileContext = {
@@ -143,6 +144,41 @@ function compileSegment(segment: string): RegExp | "**" {
 		}
 	}
 	return new RegExp(`^${out}$`);
+}
+
+const literalMatcher = (segment: string): RegExp => new RegExp(`^${segment.replace(/[\\^$.|+()*?{}[\]]/g, "\\$&")}$`);
+
+const isLiteral = ({ matchers, segments }: CompiledPath, i: number): boolean => {
+	const matcher = matchers[i]!;
+	return matcher !== "**" && matcher.source === literalMatcher(segments[i]!).source;
+};
+
+/** `compiled` for paths passed through `fold`, which makes spellings of one name equal. */
+export function foldCompiledPath(compiled: CompiledPath, fold: (name: string) => string): CompiledPath {
+	const segments = compiled.segments.map(fold);
+	const matchers = segments.map((segment, i) => (isLiteral(compiled, i) ? literalMatcher(segment) : compileSegment(segment)));
+	return { ...compiled, segments, matchers };
+}
+
+/**
+ * The places a deny or ask pattern names through links: its folders before the
+ * first glob, resolved by `realpath` (#39). A pattern that matches at any depth
+ * is read from each of `bases`; links in other folders are not seen.
+ */
+export function resolveCompiledPath(compiled: CompiledPath, bases: string[], realpath: (path: string) => string): CompiledPath[] {
+	const firstGlob = compiled.matchers.findIndex((_, i) => !isLiteral(compiled, i));
+	const literalCount = firstGlob < 0 ? compiled.segments.length : firstGlob;
+	if (literalCount === 0) return [];
+	return (compiled.anyDepth ? bases : ["/"]).map((base) => {
+		const real = toSegments(realpath(join(base, ...compiled.segments.slice(0, literalCount))));
+		return {
+			segments: [...real, ...compiled.segments.slice(literalCount)],
+			// A real folder's name may look like a glob.
+			matchers: [...real.map(literalMatcher), ...compiled.matchers.slice(literalCount)],
+			anyDepth: false,
+			matchRoot: compiled.matchRoot,
+		};
+	});
 }
 
 /**

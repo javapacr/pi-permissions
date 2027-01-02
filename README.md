@@ -15,7 +15,7 @@ Cycle with **`ctrl+shift+m`** (or `/permissions`). Order: `default → acceptEdi
 
 | Mode | Status | Behavior |
 |---|---|---|
-| `default` | ⏵ | Reads free; every other tool prompts unless an allow rule matches |
+| `default` | ⏵ | Reads and [read-only commands](#read-only-commands) free; everything else prompts unless an allow rule matches |
 | `acceptEdits` | ⏵⏵ | Write/edit auto-allowed (minus deny/ask rules + safety floor); rest per `default` |
 | `bypassPermissions` | ⏭ | **Startup default.** Everything passes except deny/ask rules + safety floor |
 
@@ -29,7 +29,7 @@ Composition matrix (as unit-pinned):
 | `default` | block | prompt | pass | prompt |
 | `acceptEdits` | block | prompt | pass | Edit/Write pass; else prompt |
 
-Free in every non-bypass baseline: read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`.
+Free in every non-bypass baseline: read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`. So are the `bash` commands under [Read-only commands](#read-only-commands).
 
 ### Keyboard shortcut — why not Shift+Tab
 
@@ -38,6 +38,76 @@ pi 0.84.3 binds `shift+tab` natively (`app.thinking.cycle`) and places it on the
 ### Mode resolution at startup
 
 `--dangerously-skip-permissions` (forces bypass) > `--permission-mode <mode>` flag > `defaultMode` config key > hard default `bypassPermissions` (both flags are checked in that order; when both are passed, bypass wins). There is **no persistence across restarts** — a deliberate choice (predictable sessions; pin with `defaultMode` when wanted). Changing mode clears the session ask-cache.
+
+## Read-only commands
+
+In `default` and `acceptEdits` mode these `bash` commands run without a prompt and without an allow rule. Background subagents can run them too.
+
+`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `find`, `du`, `stat`, `pwd`, `echo`, `which`, `git status`, `git log`, `git rev-parse`, `git ls-files`
+
+`git diff` and `git show` are not on the list and prompt unless an allow rule matches. So does every form of `git log` that can print file content, such as `-p`, `--patch` and `-U`. A protected file in git's history can't always be recognised ([#56](https://github.com/javapacr/pi-permissions/issues/56)).
+
+You can join them with `|`, `&&`, `||` and `;`. Every part must be on the list. A git command runs free only when every part before it is `echo` or `pwd`: `git log | head` does, `ls; git status` and `git status; git log` prompt. Any other command could hold git back until its config has changed. The list cannot be extended; use an allow rule for other commands.
+
+### Flags
+
+Any other flag prompts. Long flags and `find` flags must be written in full.
+
+| Command | Flags |
+|---|---|
+| `cat`, `head`, `tail`, `stat`, `pwd`, `echo`, `which` | any |
+| `ls` | any short flag except `-L`; `--color` |
+| `wc` | `-l -w -c -m -L` |
+| `du` | `-s -h -a -c -k -m -d` |
+| `grep` | `-r -n -i -l -L -c -v -w -x -E -F -P -o -h -H -q -s -I -e -m -A -B -C`; `--include=`, `--exclude=`, `--exclude-dir=`, `--color` |
+| `find` | `-name -iname -path -ipath -regex -type -maxdepth -mindepth -size -mtime -mmin -newer -empty -prune -print -print0 -o -a -not` |
+| `git status` | `-s -b -u --short --branch --porcelain --untracked-files` |
+| `git log` | `-n -N -w --stat --numstat --shortstat --name-only --name-status --oneline --graph --all --decorate --abbrev-commit --reverse --follow --first-parent --no-merges --merges --no-color --max-count --since --until --author --grep --format --pretty` |
+| `git rev-parse` | `--short --abbrev-ref --show-toplevel --git-dir` |
+| `git ls-files` | `-m -o -s -c --modified --others --cached --stage --exclude-standard` |
+
+`--` is fine. Short flags of `ls`, `wc`, `du`, `grep` and `git status` can be joined (`-la`, `-rn`, `-sb`). In `-N`, the `N` is a number (`-5`). A word that starts with `-` counts as a flag wherever it stands, so `find . -mtime -1` prompts.
+
+### When they still prompt
+
+**The text.** The command word must be written plainly: no path, no quotes, no `VAR=` before it. A word is plain or quoted as a whole: `'…'`, or `"…"` without `$`, backtick or `\`. A word that mixes the two prompts: `--include='*.ts'` does, `'--include=*.ts'` runs free. These prompt: `$`, backtick, `\ < > & ( ) { } # * ? [ ]` outside quotes, a newline, other control characters, non-ASCII outside quotes, an empty part (`ls;`), and `~` anywhere but at the start of a word as `~` or `~/`. So redirects, substitutions, globs and `cd` prompt. Only a `bash` call with no input besides `command` and `timeout` runs free.
+
+**The paths.** Every word counts as a path, also the search pattern of `grep` (not for `echo`, `which`, `pwd`). The current folder counts too. A command prompts when a word or the folder is under a protected path or a `Read` deny or ask rule, directly or through a link. A link in the rule counts too: `Read(~/vault/**)` covers the folder that `~/vault` links to (see Limits). Upper and lower case count as the same, so `Read(.env)` also covers `.ENV`. A command also prompts when `..` follows a name (`a/../b`), and on macOS when a word is under `/home`, `/net` or `/Network`, where each lookup is slow. The floor still blocks what it blocked before.
+
+**Commands that go through folders** (`grep -r`, `find`, `du`, `ls -R`) always prompt while any `Read` deny or ask rule exists. They also prompt on a folder that holds a protected path.
+
+**The length.** A command prompts when its parts, its words and, for git, the texts after a `:` add up to more than 100, or its words and texts hold more than 16,384 characters or about 1,000 `/`. The words of `echo`, `which` and `pwd` don't count. Deny rules, ask rules and the floor still check all of it.
+
+**The program.** The command prompts when it is not found in `PATH`, when an entry before it is relative or empty, when it sits inside the current folder or the repository (`node_modules/.bin`), or when your account can write to its file, wherever it is (a script in `~/bin`; on Linux, everything when pi runs as root). It also prompts when it is a link to a program of another name, such as a mise shim or a busybox tool, because that program decides what runs. Apple's `/usr/bin/git` prompts as well: it starts the git named in a cache file that your account can write to. Put another git first in `PATH`, such as Homebrew's or `/Library/Developer/CommandLineTools/usr/bin`. `grep` prompts while `GREP_OPTIONS` is set. Every command prompts while `BASH_ENV` or an exported bash function is set.
+
+**Rules.** Deny and ask rules are also checked against each part, as written and without its quotes. `cat '.env'` matches `Bash(cat .env)`. Quoted text stays text: `grep 'a|curl x'` does not match `Bash(curl *)`. This holds in every mode.
+
+**Git.** A git command also prompts when:
+
+- another tool call in the same assistant message is not a read tool, `todo`, `ask_user_question` or a read-only command;
+- it is not in a work tree, or the folder only looks like a repository;
+- `.git` is a link, or git's folder is not the repository's own: the common folder must be named `.git`, and the git folder must be that folder or the one of a linked worktree that points back here (so `commondir` elsewhere, `--separate-git-dir`, submodule checkouts and worktrees of a bare repository not named `.git` prompt);
+- git's folder holds a link or a pipe (other than in `hooks`), more than 50,000 files and folders, or `objects/info/alternates` or `http-alternates`;
+- git's folder is under a protected path or a `Read` deny or ask rule;
+- the repository's config has a key outside the usual ones of a clone (`core` basics, `remote`, `branch`, `user`, `pull.rebase`, `push.default`, `worktrunk`); worktrees with relative paths add such a key (`extensions.relativeWorktrees`), so git prompts in that repository;
+- your own, the system's or the command line's config sets a key that starts a program, writes a file or prints another one: `core.fsmonitor` unless false, `core.attributesFile`, `mailmap.*`, `core.alternateRefsCommand`, `diff.external`, diff drivers, filters other than the standard git-lfs ones, `lfs.extension.*`, `lfs.customtransfer.*`, `lfs.standalonetransferagent`, `hook.*`, `trace2.*`, `log.showSignature`, a `%G` or `%(describe` pretty format, `diff.submodule`, `status.submoduleSummary`, `log.diffMerges=remerge`, a promisor remote;
+- a `post-index-change` hook exists, the repository has a submodule, or a folder stands where the index has a file;
+- a `GIT_*` variable is set that could start a program, write or move the repository;
+- a format holds `%G`, which runs gpg, or `%(describe`, which starts another git;
+- any check fails, or one of its git calls takes more than 5 seconds.
+
+### Limits
+
+- A program that your global git config names by a path relative to the repository is the repository's file. The keys listed above prompt anyway; others, such as `core.pager` when git writes to a terminal, do not.
+- A subagent can change `.git/config` while a git command of the parent runs.
+- Something else, such as a parallel subagent, can change the config between the check and the moment git starts. That gap is short, but an open prompt for another call of the same message makes it longer.
+- A link in a `Read` rule is followed only before the rule's first `*`, `?` or `[`. A rule that matches at any depth (`Read(.env)`) is followed only from the current folder and the top of the repository. Links elsewhere are not seen: if `sub/.env` links to `config/real`, add a rule for `config/real`.
+- A `Bash` rule covers only the command it names, not other ways to read the same file. Under a `Bash(cat .env)` deny, `head .env`, `cat -n .env`, `cat ./.env`, `cat -- .env`, `cat .env a.txt` and `grep KEY .env` run free. To protect the file, add `Read(.env)`.
+- With RTK installed, its hook runs first and `git status` becomes `rtk git status`, which prompts.
+- git refreshes its index (`.git/index`, `.git/sharedindex.*`) as it does for any `git status`.
+- A hard link to a protected file or another repository's file is not seen.
+- The check assumes `bash`. Another shell set as pi's shell, or a `shellCommandPrefix` setting, can run something else.
+- An extension such as pi-mise also rewrites commands. If it runs first, the rewritten command is checked and prompts. If it runs after this one, what it adds is not checked.
 
 ## Rule grammar
 
@@ -170,7 +240,7 @@ Normalising is bounded: a line, or the whole command read as one line, that need
 
 Allow rules get none of this: they match only the raw command, so this can only make deny and ask match more, never widen an allow. A trailing ` *` or `:*` boundary is a space or tab, never a line break, so `Bash(ls *)` allows `ls -la` but not `ls\ncurl … | sh`.
 
-Still not caught: a command that RTK runs under another name (`cat f` becomes `rtk read f`, `npx eslint` becomes `rtk lint`, `python3 -m pytest` becomes `rtk pytest`), so with RTK installed a `cat *` rule misses most `cat` commands (see [Sandbox original-command contract](#sandbox-original-command-contract-pi-claude-sandbox)); a command name or flags taken from a variable or another command's output (`$CMD`, `x=rm; $x -rf y`, `$(command -v curl) URL`), a command name written as a glob (`/bin/r?`), what a script file runs, arguments that reach `xargs` as input, code piped into a shell (`echo … | sh`), wrappers not listed above (`ssh`, `parallel`), other spellings of another command's options (`git push origin --force`, `gh -R x pr merge`), code strings given to `env -S`, `flock -c`, `rtk run -c`, `mise x -c` or the `--shell` option of `rtk err`, `rtk test` and `rtk summary` unless they start the way the rule does, and for `rtk` and `mise` also when the code is attached to its option or the option is combined with another (`--command=…`, `-c'…'`, `-qc`), input read by `source`, a quoted path with a space in its first folder as the last word after a wrapper (`… | xargs 'a b/rm'`), a command after `time` with an option that takes a value, where the shell runs the `time` program (`echo a | time -o f rm -rf y`), words after `command -v` when the command redefines `command`, and rare prefixes (`a[0]=1 …`, `{fd}>f …`). Inside a chain, a rule does not match if it contains quotes, variables, redirects, `|`, or a prefix such as `A=1` or `time` (write `~` rather than `$HOME`). `PowerShell` rules are matched the same way, with the command read as bash: most commands in script blocks (`ForEach-Object { … }`, `try { … }`) and commands written with a backslash path (`C:\bin\x`) are missed, and a backtick escape can make quoted text match. The safety floor still applies (risk R4).
+Still not caught: a command that RTK runs under another name (`cat f` becomes `rtk read f`, `npx eslint` becomes `rtk lint`, `python3 -m pytest` becomes `rtk pytest`), so with RTK installed a `cat *` rule misses most `cat` commands (see [Sandbox original-command contract](#sandbox-original-command-contract-pi-claude-sandbox)); a command name or flags taken from a variable or another command's output (`$CMD`, `x=rm; $x -rf y`, `$(command -v curl) URL`), a command name written as a glob (`/bin/r?`), what a script file runs, arguments that reach `xargs` as input, code piped into a shell (`echo … | sh`), wrappers not listed above (`ssh`, `parallel`), other spellings of another command's options (`git push origin --force`, `gh -R x pr merge`), code strings given to `env -S`, `flock -c`, `rtk run -c`, `mise x -c` or the `--shell` option of `rtk err`, `rtk test` and `rtk summary` unless they start the way the rule does, and for `rtk` and `mise` also when the code is attached to its option or the option is combined with another (`--command=…`, `-c'…'`, `-qc`), input read by `source`, a quoted path with a space in its first folder as the last word after a wrapper (`… | xargs 'a b/rm'`), a command after `time` with an option that takes a value, where the shell runs the `time` program (`echo a | time -o f rm -rf y`), words after `command -v` when the command redefines `command`, and rare prefixes (`a[0]=1 …`, `{fd}>f …`). Inside a chain, a rule does not match if it contains quotes, variables, redirects, `|`, or a prefix such as `A=1` or `time` (write `~` rather than `$HOME`). Quotes do match in a chain made only of [read-only commands](#read-only-commands), where each part is also checked as written. `PowerShell` rules are matched the same way, with the command read as bash: most commands in script blocks (`ForEach-Object { … }`, `try { … }`) and commands written with a backslash path (`C:\bin\x`) are missed, and a backtick escape can make quoted text match. The safety floor still applies (risk R4).
 
 ## Ask UX — one prompt, session memory
 
