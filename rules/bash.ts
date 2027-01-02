@@ -8,9 +8,12 @@
  *   `Bash(ls *)` does NOT match `lsof`.
  * - `Bash(ls*)` (star glued to the word) matches `lsof` too — pure prefix.
  * - No `*` = exact full-string match.
- * - Wrapper stripping + piecewise compound approval are phase 2 (parking lot);
- *   FS1 matches the full command text.
+ * - Allow rules match the full command text; wrapper stripping and piecewise
+ *   compound approval for them are phase 2 (parking lot).
  */
+
+import { commandName } from "../shell-words.ts";
+import { wordForms } from "./bash-words.ts";
 
 /** Translate a Claude bash glob into an anchored RegExp. */
 export function bashGlobToRegex(glob: string): RegExp {
@@ -33,12 +36,60 @@ function escapeGlob(glob: string): string {
 	return glob.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
 }
 
+function globRegex(glob: string, caseInsensitive: boolean): RegExp {
+	const regex = bashGlobToRegex(glob);
+	return caseInsensitive ? new RegExp(regex.source, "i") : regex;
+}
+
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+
+/**
+ * Matches what {@link globRegex} matches, without its backtracking: a regex with
+ * several `.*` takes seconds on the many long forms of a wrapped command. `glob`
+ * holds no line break; for a case-insensitive rule, `glob` and the text are
+ * already {@link foldCase}d.
+ */
+function linearGlobMatcher(glob: string): (text: string) => boolean {
+	const boundary = glob.length > 2 ? /^(.*)(?::\*| \*)$/.exec(glob)?.[1] : undefined;
+	const globs = boundary === undefined ? [glob] : [boundary, `${boundary} *`, `${boundary}\t*`];
+	const literals = globs.map((g) => g.split("*"));
+	// Neither `.` nor the glob matches a line break, so the text must be one line.
+	return (text) => !LINE_BREAK.test(text) && literals.some((parts) => matchesLiterals(parts, text));
+}
+
+/** True when `text` is `parts` in order with anything between them. */
+function matchesLiterals(parts: string[], text: string): boolean {
+	const first = parts[0]!;
+	if (parts.length === 1) return text === first;
+	const last = parts[parts.length - 1]!;
+	const end = text.length - last.length;
+	if (!text.startsWith(first) || !text.endsWith(last)) return false;
+	let at = first.length;
+	// The earliest place for each part leaves the most room for the next.
+	for (const part of parts.slice(1, -1)) {
+		const found = text.indexOf(part, at);
+		if (found < 0) return false;
+		at = found + part.length;
+	}
+	return at <= end;
+}
+
+/** Case folding as the regex `i` flag does it: one UTF-16 unit at a time, never from non-ASCII to ASCII. */
+function foldCase(text: string): string {
+	return text.replace(/[a-z]+|[^\0-\x7f]/g, (part) => {
+		const upper = part.toUpperCase();
+		const isAscii = part.charCodeAt(0) < 128;
+		return isAscii || (upper.length === 1 && upper.charCodeAt(0) >= 128) ? upper : part;
+	});
+}
+
 /**
  * True when `command` matches the Claude bash glob `pattern`.
  *
  * `normalize` (deny/ask rules only — #10): also try every normalised form from
  * {@link bashMatchCandidates}, so a rule matches through newlines, whitespace
- * runs, a leading `sudo` and leading `VAR=val` assignments. It only ever adds
+ * runs, a leading `sudo` and leading `VAR=val` assignments, then every form from
+ * {@link wordForms}, so it matches inside chains and wrappers. It only ever adds
  * forms to the raw command, so it can make a rule match more, never less; allow
  * rules must NOT pass it (that would widen an allow — fail-open). A command too
  * convoluted to normalise within the bound matches (fail-closed).
@@ -49,20 +100,22 @@ export function matchBashRule(
 	opts?: { caseInsensitive?: boolean; normalize?: boolean },
 ): boolean {
 	if (pattern === "*") return true;
-	const flags = opts?.caseInsensitive ? "i" : undefined;
-	const regex = flags
-		? new RegExp(bashGlobToRegex(pattern).source, flags)
-		: bashGlobToRegex(pattern);
-	if (regex.test(command.trim())) return true;
-	if (!opts?.normalize) return false;
+	const caseInsensitive = opts?.caseInsensitive === true;
+	const text = command.trim();
+	if (!opts?.normalize) return globRegex(pattern, caseInsensitive).test(text);
+	const matcher = (glob: string) => linearGlobMatcher(caseInsensitive ? foldCase(glob) : glob);
+	const isRawMatch = LINE_BREAK.test(pattern)
+		? globRegex(pattern, caseInsensitive).test(text)
+		: matcher(pattern)(caseInsensitive ? foldedCommand(text) : text);
+	if (isRawMatch) return true;
 	const normalised = normaliseCached(command);
 	if (normalised.overflow) return true;
-	// Forms carry single spaces only, so a pattern written with a tab or a
-	// double space is also tried with its whitespace runs collapsed.
-	const collapsedPattern = pattern.replace(/\s+/g, " ");
-	const regexes = [regex];
-	if (collapsedPattern !== pattern) regexes.push(new RegExp(bashGlobToRegex(collapsedPattern).source, flags));
-	return normalised.forms.some((form) => regexes.some((r) => r.test(form)));
+	// Forms carry single spaces only, so the pattern's whitespace runs collapse too.
+	const matches = matcher(pattern.replace(/\s+/g, " "));
+	const anyMatches = (forms: string[]) => (caseInsensitive ? foldedOnce(forms) : forms).some(matches);
+	if (anyMatches(normalised.forms)) return true;
+	const words = wordFormsCached(command);
+	return words === undefined || anyMatches(words);
 }
 
 /**
@@ -97,6 +150,30 @@ function normaliseCached(command: string): Normalised {
 	return result;
 }
 
+/** Folded copies of the memoised forms, so a long command is folded once rather than once per rule. */
+const foldedForms = new WeakMap<string[], string[]>();
+
+function foldedOnce(forms: string[]): string[] {
+	let folded = foldedForms.get(forms);
+	if (folded === undefined) foldedForms.set(forms, (folded = forms.map(foldCase)));
+	return folded;
+}
+
+/** The same for the raw command. */
+let foldMemo: { text: string; folded: string } | undefined;
+
+function foldedCommand(text: string): string {
+	if (foldMemo?.text !== text) foldMemo = { text, folded: foldCase(text) };
+	return foldMemo.folded;
+}
+
+let wordMemo: { command: string; forms: string[] | undefined } | undefined;
+
+function wordFormsCached(command: string): string[] | undefined {
+	if (wordMemo?.command !== command) wordMemo = { command, forms: wordForms(command) };
+	return wordMemo.forms;
+}
+
 /**
  * Normalised forms of `command` that deny/ask rules also match against (#10):
  *
@@ -108,9 +185,8 @@ function normaliseCached(command: string): Normalised {
  *    option flags are peeled repeatedly; every reachable command start is a
  *    form. An ambiguous sudo flag (`-h`) yields both readings.
  *
- * Not handled (documented limits): `&&`/`;`/`|` chaining, absolute paths such
- * as `/bin/rm`, other wrappers (`env`, `xargs`, `bash -c`), and flag
- * reordering (`rm -fr`, `rm -r -f`).
+ * Chaining, wrappers, absolute paths and `rm` flag order are left to
+ * {@link wordForms}.
  */
 export function bashMatchCandidates(command: string): string[] {
 	return normalise(command).forms;
@@ -148,6 +224,20 @@ function normalise(command: string): Normalised {
 		}
 	}
 	return { forms: [...forms], overflow: false };
+}
+
+/**
+ * Indices of the words that may start a command once `VAR=val` and `sudo …`
+ * prefixes are peeled off `words`, which are already split and unquoted; `sudo`
+ * also counts by path. `undefined` past {@link MAX_STARTS_PER_LINE}.
+ */
+export function peeledStarts(words: string[]): number[] | undefined {
+	const tokens = words.map((word, start) => ({
+		start,
+		text: !ENV_ASSIGNMENT.test(word) && commandName(word) === "sudo" ? "sudo" : word,
+	}));
+	// `fallbackFrom` is for words whose bounds are unsure; these are exact.
+	return commandStarts(tokens)?.starts;
 }
 
 type Token = { start: number; text: string };
@@ -265,8 +355,8 @@ function commandStarts(tokens: Token[]): { starts: number[]; fallbackFrom?: numb
 /**
  * Token indices where the command after a `sudo` may begin, walking its
  * options from `from`. `walked` is shared across every sudo on the line, so a
- * token index is walked once in total. `fallbackFrom` is set when an option or
- * its possible argument is a word the tokenizer cannot bound ({@link COMPLEX_WORD}).
+ * token index is walked once in total. `fallbackFrom` is the earliest option that
+ * is, or may take, a word the tokenizer cannot bound ({@link COMPLEX_WORD}).
  */
 function sudoCommandIndices(
 	tokens: Token[],
@@ -282,8 +372,10 @@ function sudoCommandIndices(
 		const tok = tokens[i]?.text;
 		if (tok === undefined || walked.has(i)) continue;
 		walked.add(i);
-		if (tok.startsWith("-") && fallbackFrom === undefined && (complex(tok) || complex(tokens[i + 1]?.text))) {
-			fallbackFrom = tokens[i]!.start;
+		if (tok.startsWith("-") && (complex(tok) || complex(tokens[i + 1]?.text))) {
+			// The walk is not in order, and words before the earliest one must not be missed.
+			const { start } = tokens[i]!;
+			fallbackFrom = Math.min(fallbackFrom ?? start, start);
 		}
 		if (tok === "--") {
 			found.push(i + 1);
@@ -317,6 +409,8 @@ function sudoCommandIndices(
 			pending.push(next);
 		} else {
 			found.push(i);
+			// sudo takes assignments and options in any order: `sudo A=1 -u root rm`.
+			if (/^[^\\/=][^=]*=/.test(tok)) pending.push(i + 1);
 		}
 	}
 	return { found, fallbackFrom };

@@ -173,7 +173,7 @@ test("#10: the bundled seed ask rules catch the issue's escapes", () => {
 	}
 });
 
-test("#10: lines inside heredocs and multi-line strings match too (accepted fail-closed false positive)", () => {
+test("#10: lines inside heredocs and multi-line strings match too (fail-closed false positive, a known limit)", () => {
 	const r = rules(["Bash(rm -rf *)", "ask"]);
 	assert.equal(evaluate(r, bash("cat <<EOF\nrm -rf build\nEOF")).action, "ask");
 	assert.equal(evaluate(r, bash('git commit -m "note\nrm -rf build"')).action, "ask");
@@ -185,7 +185,7 @@ test("#10: rules written against the prefix itself still match", () => {
 	assert.equal(evaluate(rules(["Bash(FOO=1 make *)", "ask"]), bash("FOO=1  make build")).action, "ask");
 });
 
-test("#10: documented limits stay unmatched", () => {
+test("#10: former limits (chains, wrappers, paths, quoting, flag order) now match", () => {
 	const r = rules(["Bash(rm -rf *)", "deny"]);
 	for (const command of [
 		"cd x && rm -rf build",
@@ -204,6 +204,24 @@ test("#10: documented limits stay unmatched", () => {
 		"\\rm -rf build", // quoted or escaped command words
 		"'rm' -rf build",
 	]) {
+		assert.equal(evaluate(r, bash(command)).action, "deny", JSON.stringify(command));
+	}
+});
+
+test("#10: documented limits stay unmatched", () => {
+	const r = rules(["Bash(rm -rf *)", "deny"]);
+	for (const command of [
+		"x=rm; $x -rf build", // command from a variable
+		"$CLEAN build",
+		"/bin/r? -rf build", // command name written as a glob
+		"sh clean.sh", // script file
+		"echo build | xargs rm", // xargs input
+		"echo 'rm -rf build' | sh", // code piped into a shell
+		"ssh host 'rm -rf build'", // a wrapper not on the list
+		"flock f -c 'cd x && rm -rf build'", // a code string given to flock
+		"a[0]=1 rm -rf build", // rare prefixes
+		"{fd}>f rm -rf build",
+	]) {
 		assert.equal(evaluate(r, bash(command)).action, "none", JSON.stringify(command));
 	}
 });
@@ -218,7 +236,7 @@ test("#10: normalising stays fast on adversarial input (no ReDoS, no branch blow
 	assert.equal(matchBashRule("rm -rf *", `${"A=1 ".repeat(32000)}rm -rf x`, { normalize: true }), true);
 	assert.equal(matchBashRule("rm -rf *", `FOO="${"\\\"".repeat(5000)}`, { normalize: true }), false);
 	assert.equal(matchBashRule("rm -rf *", `sudo ${"-h a ".repeat(150000)}ls`, { normalize: true }), true); // overflow, not a stack overflow
-	assert.equal(matchBashRule("rm -rf *", `FOO=$(${"(".repeat(50000)} ls`, { normalize: true }), false); // unclosed substitution: fallback finds `ls`
+	assert.equal(matchBashRule("rm -rf *", `FOO=$(${"(".repeat(50000)} ls`, { normalize: true }), true); // nested too deeply to read
 	assert.equal(matchBashRule("rm -rf *", `FOO=$(date) ${"a ".repeat(100000)}`, { normalize: true }), true); // fallback past the bound overflows
 	assert.ok(Date.now() - start < 1000, `took ${Date.now() - start}ms`);
 });
@@ -238,6 +256,13 @@ test("#10: PowerShell deny rules normalise too, case-insensitively", () => {
 	const target = canonicalize("powershell", { command: "FOO=1  remove-item x" }, CTX);
 	if (target.family === "bash") assert.equal(evaluate(r, target).action, "deny");
 	else assert.fail(`no PowerShell bash-family target: ${JSON.stringify(target)}`);
+});
+
+test("#10: PowerShell deny rules match inside a chain", () => {
+	const r = rules(["PowerShell(Remove-Item *)", "deny"]);
+	const action = (command: string) => evaluate(r, canonicalize("powershell", { command }, CTX)).action;
+	assert.equal(action("cd x; remove-item y"), "deny");
+	assert.equal(action("Get-ChildItem | % { $_.Name }"), "none");
 });
 
 test("#10: matchBashRule keeps raw semantics unless normalise is requested", () => {

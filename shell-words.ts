@@ -66,7 +66,7 @@ const STEPS_PER_CHAR = 16;
 const MAX_BRACE_CHARS = 1 << 18;
 
 /** Commands whose arguments are themselves shell code. */
-const SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "trap", "watch"]);
+export const SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "trap", "watch"]);
 /** The ones that take code after `-c`. Not `fish`, where `eval (cat)` runs the input. */
 const DASH_C_SHELLS = new Set(["sh", "ash", "bash", "zsh", "dash", "ksh", "su"]);
 /** How many words after a shell are looked at for `-c` and its code. */
