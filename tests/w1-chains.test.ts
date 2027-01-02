@@ -186,6 +186,10 @@ test("W1-101 command -v and -V only look names up, so the names are not commands
 		"command time -v curl x",
 		"command -p time -v curl x",
 		"A=1 time -o command -v curl x",
+		"A=1 time -v curl x",
+		"command -- -v curl x",
+		"command --verbose curl x",
+		"builtin -v curl x",
 		// Matched on main, and still are.
 		"curl x; command -v jq",
 		"command -v jq\ncurl x",

@@ -59,6 +59,7 @@ For steps 2 and 3, whitespace runs in the rule collapse to one space, as they do
   - after each `-exec`, `-execdir`, `-ok` and `-okdir` of `find`;
   - at every later word after a wrapper (`WRAPPERS`). Nobody parses each wrapper's options. Trying every word costs false positives but does not miss the command behind an unknown option.
 - After `time`, `command` or `builtin`, which `commandIndex` has already skipped, every word is a start too. Not after `command -v` or `command -V` (`isLookup`): they run nothing, so the command adds no forms. Code in its arguments is still read, because `readShell` lists that as commands of its own. A command that redefines `command` as a function or alias can hide one this way, as it can with any other name ([#49](https://github.com/javapacr/pi-permissions/issues/49)).
+- **A looked-up name that is then run.** `$(command -v curl) URL` and `c=$(command -v curl) && $c URL` run `curl`, but a `curl *` rule does not catch them. Counting lookups inside `$(…)` would make ordinary checks such as `[ -x "$(command -v curl)" ]` prompt. This is a known miss and open in [#49](https://github.com/javapacr/pi-permissions/issues/49).
 - **Head.** The command word is tried as written, as its file name, and as its file name in lowercase (`/bin/rm`, `RM`). The written one stays, so rules with a path or capitals still match.
 - **`rm` flags.** An extra form puts the recursive and force flags in front as one `-rf`, `-r` or `-f`. So one rule written with `-rf` covers the other spellings. Only the head of a form gets this and the file name, so `Bash(sudo rm -rf *)` misses `sudo rm -fr y`; `Bash(rm -rf *)` catches it.
 - **Quoted script exception.** The last word after a wrapper may be a script (`bash -c 'cd ~/repos/curl && make'`). It holds a space before its first `/`, so it is not a path. It keeps only its own text, or `curl *` would match it.
@@ -73,7 +74,7 @@ The command is agent input, so the work is bounded. Past a bound, **every** ask 
 
 | Bound | Limits |
 |---|---|
-| `MAX_STARTS_PER_LINE` | `sudo` and `VAR=val` command starts in one line |
+| `MAX_STARTS_PER_LINE` | `sudo` and `VAR=val` command starts in one line, and the later words tried after a prefix whose value holds a substitution (`FOO=$(date) npx eslint` with 70 files) |
 | `MAX_LATER_WORDS` | words after a wrapper, and `-exec`s in one `find` |
 | `MAX_FORM_CHARS` | total length of all word forms, repeats included |
 | `TooComplexError` | the shell reader's own bounds, such as nesting depth |
