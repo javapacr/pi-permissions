@@ -64,7 +64,7 @@ test("MATRIX default | no rule | reads free, bash/edit/webfetch/mcp prompt", asy
     assert.equal(await h.toolCall("todo", { todos: [] }), undefined); // free-by-nature
     assert.equal(h.dialogs.length, 0, "reads + todo must not prompt");
 
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(await h.toolCall("edit", { path: `${h.cwd}/a.ts` }), undefined);
     assert.equal(await h.toolCall("web_fetch", { url: "https://example.com/x" }), undefined);
     assert.match(h.dialogs[2]!.title, /WebFetch\(domain:example\.com\)/);
@@ -193,7 +193,7 @@ test("FLAGS defaultMode config key honored when no flag given", async () => {
     await h.sessionStart();
     assert.equal(h.statuses.at(-1)?.text, "⏵⏵ Accept Edits");
     assert.equal(await h.toolCall("edit", { path: `${h.cwd}/a.ts` }), undefined);
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined); // prompts (queued allow)
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined); // prompts (queued allow)
     assert.equal(h.dialogs.length, 1);
   });
 });

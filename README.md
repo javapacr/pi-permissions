@@ -15,7 +15,7 @@ Cycle with **`ctrl+shift+m`** (or `/permissions`). Order: `default → acceptEdi
 
 | Mode | Status | Behavior |
 |---|---|---|
-| `default` | ⏵ | Reads free; every other tool prompts unless an allow rule matches |
+| `default` | ⏵ | Reads and [read-only commands](#read-only-commands) free; everything else prompts unless an allow rule matches |
 | `acceptEdits` | ⏵⏵ | Write/edit auto-allowed (minus deny/ask rules + safety floor); rest per `default` |
 | `bypassPermissions` | ⏭ | **Startup default.** Everything passes except deny/ask rules + safety floor |
 
@@ -29,7 +29,7 @@ Composition matrix (as unit-pinned):
 | `default` | block | prompt | pass | prompt |
 | `acceptEdits` | block | prompt | pass | Edit/Write pass; else prompt |
 
-Free in every non-bypass baseline: read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`.
+Free in every non-bypass baseline: read-class tools (`read`, `grep`, `find`, `ls` — all canonicalize to `Read`) plus `todo` and `ask_user_question`. So are the `bash` commands under [Read-only commands](#read-only-commands).
 
 ### Keyboard shortcut — why not Shift+Tab
 
@@ -38,6 +38,64 @@ pi 0.84.3 binds `shift+tab` natively (`app.thinking.cycle`) and places it on the
 ### Mode resolution at startup
 
 `--dangerously-skip-permissions` (forces bypass) > `--permission-mode <mode>` flag > `defaultMode` config key > hard default `bypassPermissions` (both flags are checked in that order; when both are passed, bypass wins). There is **no persistence across restarts** — a deliberate choice (predictable sessions; pin with `defaultMode` when wanted). Changing mode clears the session ask-cache.
+
+## Read-only commands
+
+In `default` and `acceptEdits` mode these `bash` commands run without a prompt and without an allow rule. Background subagents can run them too.
+
+`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `find`, `du`, `stat`, `pwd`, `echo`, `which`, `git status`, `git log`, `git diff`, `git show`, `git rev-parse`, `git ls-files`
+
+You can join them with `|`, `&&`, `||` and `;`. Every part must be on the list. The list cannot be extended; use an allow rule for other commands.
+
+### Flags
+
+Any other flag prompts. Long flags and `find` flags must be written in full.
+
+| Command | Flags |
+|---|---|
+| `cat`, `head`, `tail`, `stat`, `pwd`, `echo`, `which` | any |
+| `ls` | any short flag except `-L`; `--color` |
+| `wc` | `-l -w -c -m -L` |
+| `du` | `-s -h -a -c -k -m -d` |
+| `grep` | `-r -n -i -l -L -c -v -w -x -E -F -P -o -h -H -q -s -I -e -m -A -B -C`; `--include=`, `--exclude=`, `--exclude-dir=`, `--color` |
+| `find` | `-name -iname -path -ipath -regex -type -maxdepth -mindepth -size -mtime -mmin -newer -empty -prune -print -print0 -o -a -not` |
+| `git status` | `-s -b -u --short --branch --porcelain --untracked-files` |
+| `git log`, `git diff`, `git show` | `-p -n -N -U -w --patch --stat --numstat --shortstat --name-only --name-status --oneline --graph --all --decorate --abbrev-commit --reverse --follow --first-parent --no-merges --merges --cached --staged --no-color --max-count --since --until --author --grep --format --pretty` |
+| `git rev-parse` | `--short --abbrev-ref --show-toplevel --git-dir` |
+| `git ls-files` | `-m -o -s -c --modified --others --cached --stage --exclude-standard` |
+
+`--` is fine. Short flags of `ls`, `wc`, `du`, `grep` and `git status` can be joined (`-la`, `-rn`, `-sb`). In `-N`, the `N` is a number (`-5`). A word that starts with `-` counts as a flag wherever it stands, so `find . -mtime -1` prompts.
+
+### When they still prompt
+
+**The text.** The command word must be written plainly: no path, no quotes, no `VAR=` before it. A word is plain or quoted as a whole: `'…'`, or `"…"` without `$`, backtick or `\`. A word that mixes the two prompts: `--include='*.ts'` does, `'--include=*.ts'` runs free. These prompt: `$`, backtick, `\ < > & ( ) { } # * ? [ ]` outside quotes, a newline, other control characters, non-ASCII outside quotes, an empty part (`ls;`), and `~` anywhere but at the start of a word as `~` or `~/`. So redirects, substitutions, globs and `cd` prompt. Only a `bash` call with no input besides `command` and `timeout` runs free.
+
+**The paths.** Every word counts as a path, also the search pattern of `grep` (not for `echo`, `which`, `pwd`). The current folder counts too. A command prompts when a word or the folder is under a protected path or a `Read` deny or ask rule, directly or through a link. It also prompts when `..` follows a name (`a/../b`). The floor still blocks what it blocked before.
+
+**Commands that go through folders** (`grep -r`, `find`, `du`, `ls -R`, `git diff`, `git show`, `git log -p`, `--patch` or `-U`) always prompt while any `Read` deny or ask rule exists. They also prompt on a folder that holds a protected path. The git ones prompt when a protected path lies inside the repository, even a file that no longer exists: its history may still hold it.
+
+**The program.** The command prompts when it is not found in `PATH`, when an entry before it is relative or empty, or when it sits inside the current folder or the repository (`node_modules/.bin`). `grep` prompts while `GREP_OPTIONS` is set. Every command prompts while `BASH_ENV` or an exported bash function is set.
+
+**Rules.** Deny and ask rules are also checked against each part, as written and without its quotes. `cat '.env'` matches `Bash(cat .env)`. This holds in every mode.
+
+**Git.** A git command also prompts when:
+
+- another tool call in the same assistant message is not a read tool, `todo`, `ask_user_question` or a read-only command;
+- it is not in a work tree, or the folder only looks like a repository;
+- the repository's config has a key outside the usual ones of a clone (`core` basics, `remote`, `branch`, `user`, `pull.rebase`, `push.default`, `worktrunk`);
+- your own, the system's or the command line's config sets a key that starts a program or writes a file: a path in `core.fsmonitor`, `core.alternateRefsCommand`, `diff.external`, diff drivers, filters other than the standard git-lfs ones, `hook.*`, `trace2.*`, `log.showSignature`, a `%G` pretty format, `diff.submodule`, `status.submoduleSummary`, `log.diffMerges=remerge`, a promisor remote;
+- a `post-index-change` hook exists, or the repository has a submodule;
+- a `GIT_*` variable is set that could start a program, write or move the repository;
+- a format holds `%G`, which runs gpg;
+- any check fails or takes more than 5 seconds.
+
+### Limits
+
+- A program that your global git config names by a path relative to the repository is the repository's file. The keys listed above prompt anyway; others, such as `core.pager` when git writes to a terminal, do not.
+- A subagent can change `.git/config` while a git command of the parent runs.
+- Something still running in the background can change the config between the check and the command.
+- The check assumes `bash`. Another shell set as pi's shell, or a `shellCommandPrefix` setting, can run something else.
+- An extension that rewrites the command without the sandbox stamp (such as pi-mise) is not seen.
 
 ## Rule grammar
 

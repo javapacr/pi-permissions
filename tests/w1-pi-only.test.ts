@@ -44,7 +44,7 @@ test("W1-01 Claude allow rule does not skip the prompt in default mode", async (
   await withHarness({ flags: { "permission-mode": "default" } }, async (h) => {
     seedClaudeAbs(h);
     await h.sessionStart();
-    await h.toolCall("bash", { command: "echo allowed x" });
+    await h.toolCall("bash", { command: "echo allowed $x" });
     assert.equal(h.dialogs.length, 1, "allow rule in a Claude file must not suppress the dialog");
   });
 });

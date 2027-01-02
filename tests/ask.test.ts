@@ -28,8 +28,8 @@ test("OPTION Allow now: passes this call only — next identical call prompts ag
   await withHarness({ flags: DEFAULT }, async (h) => {
     h.choices.push("Allow now", "Deny");
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
-    const verdict = await h.toolCall("bash", bash("echo hi"));
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
+    const verdict = await h.toolCall("bash", bash("npm test"));
     assert.equal(verdict?.block, true);
     assert.equal(h.dialogs.length, 2);
   });
@@ -39,13 +39,13 @@ test("OPTION Allow for this session: subsequent identical call passes without pr
   await withHarness({ flags: DEFAULT }, async (h) => {
     h.choices.push("Allow for this session");
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(h.dialogs.length, 1);
     // A different command still prompts (exact-target key for baseline prompts).
     h.choices.push("Deny");
-    const verdict = await h.toolCall("bash", bash("echo bye"));
+    const verdict = await h.toolCall("bash", bash("npm run build"));
     assert.equal(verdict?.block, true);
     assert.equal(h.dialogs.length, 2);
   });
@@ -55,8 +55,8 @@ test("OPTION Allow in project directory: passes, persists to .pi/permissions.jso
   await withHarness({ flags: DEFAULT }, async (h) => {
     h.choices.push("Allow in project directory");
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
-    assert.deepEqual(readProjectAllow(h), ["Bash(echo hi)"]);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
+    assert.deepEqual(readProjectAllow(h), ["Bash(npm test)"]);
     assert.equal(existsSync(join(h.cwd, ".pi", "permissions.json.tmp")), false, "no tmp residue");
     assert.equal(
       existsSync(join(h.cwd, ".pi", "permissions.local.json")),
@@ -65,12 +65,12 @@ test("OPTION Allow in project directory: passes, persists to .pi/permissions.jso
     );
 
     // Same session: cached, no new dialog.
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(h.dialogs.length, 1);
 
     // Next session: rule loaded from disk, cache empty — must pass silently.
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(h.dialogs.length, 1, "persisted allow must survive the reload");
   });
 });
@@ -79,11 +79,11 @@ test("OPTION Allow in global directory: passes, persists to <agentDir>/permissio
   await withHarness({ flags: DEFAULT }, async (h) => {
     h.choices.push("Allow in global directory");
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     const file = join(h.agentDir, "permissions.json");
     assert.ok(existsSync(file), "agent-dir permissions.json must exist");
     const parsed = JSON.parse(readFileSync(file, "utf-8"));
-    assert.deepEqual(parsed.permissions.allow, ["Bash(echo hi)"]);
+    assert.deepEqual(parsed.permissions.allow, ["Bash(npm test)"]);
     assert.equal(
       existsSync(join(h.cwd, ".pi", "permissions.json")),
       false,
@@ -92,7 +92,7 @@ test("OPTION Allow in global directory: passes, persists to <agentDir>/permissio
 
     // Next session: rule loaded from the pi-user scope, cache empty — silent pass.
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(h.dialogs.length, 1, "persisted allow must survive the reload");
   });
 });
@@ -101,10 +101,10 @@ test("OPTION Deny: blocks this call; next call prompts again", async () => {
   await withHarness({ flags: DEFAULT }, async (h) => {
     h.choices.push("Deny", "Allow now");
     await h.sessionStart();
-    const verdict = await h.toolCall("bash", bash("echo hi"));
+    const verdict = await h.toolCall("bash", bash("npm test"));
     assert.equal(verdict?.block, true);
-    assert.match(verdict!.reason, /User denied Bash\(echo hi\)/);
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.match(verdict!.reason, /User denied Bash\(npm test\)/);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(h.dialogs.length, 2);
   });
 });
@@ -113,11 +113,11 @@ test("OPTION esc/unknown → deny-once (conservative default)", async () => {
   await withHarness({ flags: DEFAULT }, async (h) => {
     h.choices.push("esc"); // harness returns unknown strings verbatim → default branch
     await h.sessionStart();
-    const verdict = await h.toolCall("bash", bash("echo hi"));
+    const verdict = await h.toolCall("bash", bash("npm test"));
     assert.equal(verdict?.block, true);
     assert.match(verdict!.reason, /User denied/);
     h.choices.push("Allow now");
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
   });
 });
 
@@ -154,9 +154,9 @@ test("CACHE session cache clears on mode change", async () => {
   await withHarness({ flags: DEFAULT }, async (h) => {
     h.choices.push("Allow for this session", "Deny");
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     await h.cycleMode(); // default → acceptEdits
-    const verdict = await h.toolCall("bash", bash("echo hi"));
+    const verdict = await h.toolCall("bash", bash("npm test"));
     assert.equal(verdict?.block, true, "session allows must reset on mode change");
     assert.equal(h.dialogs.length, 2);
   });
@@ -165,10 +165,10 @@ test("CACHE session cache clears on mode change", async () => {
 test("HEADLESS default-mode bash fails closed with the instructive reason", async () => {
   await withHarness({ flags: DEFAULT }, async (h) => {
     await h.sessionStart();
-    const verdict = await h.toolCall("bash", bash("echo hi"), false);
+    const verdict = await h.toolCall("bash", bash("npm test"), false);
     assert.equal(verdict?.block, true);
-    assert.match(verdict!.reason, /Permission required: Bash\(echo hi\) \(mode default, no UI available to ask\)/);
-    assert.match(verdict!.reason, /\{"permissions":\{"allow":\["Bash\(echo hi\)"\]\}\}/);
+    assert.match(verdict!.reason, /Permission required: Bash\(npm test\) \(mode default, no UI available to ask\)/);
+    assert.match(verdict!.reason, /\{"permissions":\{"allow":\["Bash\(npm test\)"\]\}\}/);
     assert.match(verdict!.reason, /\.pi\/permissions\.json/);
     assert.match(verdict!.reason, /--permission-mode bypassPermissions/);
     assert.equal(h.dialogs.length, 0);

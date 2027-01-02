@@ -17,6 +17,7 @@ import extension from "../index.ts";
 export type Dialog = { title: string; options: string[] };
 export type Notification = { message: string; type?: string };
 export type Status = { key: string; text: string | undefined };
+export type SiblingCall = { name: string; arguments: Record<string, unknown> };
 
 export type HarnessOptions = {
   /** JSON written to <cwd>/.pi/permissions.json (pi-project scope). */
@@ -129,7 +130,10 @@ export function boot(opts: HarnessOptions = {}) {
     },
   };
 
-  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, getSystemPrompt: () => opts.systemPrompt ?? "" });
+  /** The content of the assistant message that holds the current tool call. */
+  let turn: unknown[] = [];
+  const sessionManager = { getBranch: () => [{ type: "message", message: { role: "assistant", content: turn } }] };
+  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager, getSystemPrompt: () => opts.systemPrompt ?? "" });
 
   let booted: Promise<void> | undefined;
   const ensureBooted = () => (booted ??= extension(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));
@@ -166,9 +170,16 @@ export function boot(opts: HarnessOptions = {}) {
       writeFileSync(join(dir, file), `---\n${lines.join("\n")}\n---\n\nAgent body.\n`);
     },
 
-    toolCall: async (toolName: string, input: Record<string, unknown>, hasUI = true) => {
+    /** `siblings`: the other calls of the same assistant message. */
+    toolCall: async (toolName: string, input: Record<string, unknown>, hasUI = true, siblings: SiblingCall[] = []) => {
       await ensureBooted();
-      return handlers.get("tool_call")!({ toolName, input, toolCallId: `t${++seq}` }, makeCtx(hasUI));
+      const toolCallId = `t${++seq}`;
+      turn = [{ name: toolName, arguments: input }, ...siblings].map((call, i) => ({
+        type: "toolCall",
+        id: i === 0 ? toolCallId : `${toolCallId}-${i}`,
+        ...call,
+      }));
+      return handlers.get("tool_call")!({ toolName, input, toolCallId }, makeCtx(hasUI));
     },
     cycleMode: async () => {
       await ensureBooted();

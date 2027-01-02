@@ -16,6 +16,8 @@
  *
  *   canonicalize → safety floor → deny → ask → mode baseline → allow
  *
+ * The prompting baselines let read-only bash commands through (readonly.ts).
+ *
  * Invariant (D7 + backlog FS2): deny > ask > mode baseline > allow. Ask
  * prompts even in bypass. Allow rules are consulted only where they change
  * the outcome (default mode; acceptEdits for non-edit tools).
@@ -53,6 +55,7 @@ import { evaluate } from "./evaluator.ts";
 import type { EvaluateOptions } from "./evaluator.ts";
 import { expandHome, makeSafetyFloor } from "./safety.ts";
 import { AskCache, resolveAsk, type RiskLists } from "./ask.ts";
+import { runsReadOnly, withPartRules } from "./readonly.ts";
 import { BUNDLED_DEFAULTS_FILE } from "./defaults.ts";
 import {
   CHILD_AGENT_ENV,
@@ -165,6 +168,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   let lastLoaded: LoadedConfig | undefined;
   let registry: McpRegistry | undefined;
   let evaluateOpts: EvaluateOptions = {};
+  let protectedFiles: string[] = [];
   let dangerLists: RiskLists = { blockPatterns: [], dangerLabels: [] };
   let childrenKeys: Record<string, unknown> | undefined;
   const watcher = new ConfigWatcher(deps.watchFn);
@@ -200,6 +204,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         loaded.floor.protectedPaths.map((path) => expandHome(path, home)),
       ),
     ];
+    protectedFiles = protectedPaths;
     const selfProtected = loaded.useDefaults.rules || loaded.useDefaults.floor;
     evaluateOpts = {
       checkSafety: makeSafetyFloor({
@@ -647,7 +652,13 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   };
 
   /** Ask rules, allow rules and the mode baseline for one target that no deny rule matched. */
-  const settle = async (target: CanonicalTarget, verdict: EvalResult, ctx: UiContext, approvals = cache) => {
+  const settle = async (
+    target: CanonicalTarget,
+    verdict: EvalResult,
+    ctx: UiContext,
+    approvals = cache,
+    runsFree?: () => Promise<boolean>,
+  ) => {
     const effective = isChild ? childMode : mode;
     if (verdict.action === "ask") {
       // FS4 child baseline: every decision that would prompt in the parent
@@ -660,7 +671,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     // No rule matched — the mode baseline decides.
     if (effective === "bypassPermissions") return undefined;
     if (effective === "acceptEdits" && (target.tool === "Edit" || target.tool === "Write")) return undefined;
-    if (isFreeTarget(target)) return undefined;
+    if (isFreeTarget(target) || (await runsFree?.())) return undefined;
     if (isChild) return { block: true as const, reason: childModeReason(target, childMode, childModeWarning) };
     return askDecision(target, undefined, ctx, approvals);
   };
@@ -694,7 +705,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
     const target = canonicalize(event.toolName, event.input, { cwd, home, registry });
     const { call, agents } = spawnTargets(target, event.input);
-    const verdict = evaluate(rules, call, evaluateOpts);
+    const verdict = withPartRules(rules, call, evaluate(rules, call, evaluateOpts));
     const named = agents.map((agent) => ({ agent, verdict: evaluate(agentRules(rules, call), agent, evaluateOpts) }));
 
     const denied = [verdict, ...named.map((each) => each.verdict)].find(({ action }) => action === "deny");
@@ -710,7 +721,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       const blocked = await settle(each.agent, each.verdict, ctx, agentCache);
       if (blocked) return blocked;
     }
-    const blocked = await settle(call, verdict, ctx);
+    const blocked = await settle(call, verdict, ctx, cache, () =>
+      runsReadOnly(
+        { toolName: event.toolName, toolCallId: event.toolCallId, input: event.input, target: call },
+        { cwd, home, registry, rules, checkSafety: evaluateOpts.checkSafety, protectedPaths: protectedFiles, sessionManager: ctx.sessionManager },
+      ));
     if (blocked) return blocked;
     for (const start of starts) spawned.set(JSON.stringify([start.agentName, start.cwd]), start);
     if (isChild) {
