@@ -82,22 +82,22 @@ Any other flag prompts. Long flags and `find` flags must be written in full.
 
 - another tool call in the same assistant message is not a read tool, `todo`, `ask_user_question` or a read-only command;
 - it is not in a work tree, or the folder only looks like a repository;
-- `.git` is a link, or git's folder is not the repository's own: the common folder must be named `.git`, and the git folder must be that folder or the one of a linked worktree that points back here (so `commondir` elsewhere, `--separate-git-dir`, submodule checkouts and worktrees of a bare repository prompt);
+- `.git` is a link, or git's folder is not the repository's own: the common folder must be named `.git`, and the git folder must be that folder or the one of a linked worktree that points back here (so `commondir` elsewhere, `--separate-git-dir`, submodule checkouts and worktrees of a bare repository not named `.git` prompt);
 - git's folder holds a link (other than in `hooks`), more than 50,000 files and folders, or `objects/info/alternates` or `http-alternates`;
 - git's folder is under a protected path or a `Read` deny or ask rule;
-- the repository's config has a key outside the usual ones of a clone (`core` basics, `remote`, `branch`, `user`, `pull.rebase`, `push.default`, `worktrunk`);
-- your own, the system's or the command line's config sets a key that starts a program or writes a file: `core.fsmonitor` unless false, `core.alternateRefsCommand`, `diff.external`, diff drivers, filters other than the standard git-lfs ones, `lfs.extension.*`, `lfs.customtransfer.*`, `lfs.standalonetransferagent`, `hook.*`, `trace2.*`, `log.showSignature`, a `%G` or `%(describe` pretty format, `diff.submodule`, `status.submoduleSummary`, `log.diffMerges=remerge`, a promisor remote;
+- the repository's config has a key outside the usual ones of a clone (`core` basics, `remote`, `branch`, `user`, `pull.rebase`, `push.default`, `worktrunk`); worktrees with relative paths add such a key (`extensions.relativeWorktrees`), so git prompts in that repository;
+- your own, the system's or the command line's config sets a key that starts a program, writes a file or prints another one: `core.fsmonitor` unless false, `core.attributesFile`, `core.alternateRefsCommand`, `diff.external`, diff drivers, filters other than the standard git-lfs ones, `lfs.extension.*`, `lfs.customtransfer.*`, `lfs.standalonetransferagent`, `hook.*`, `trace2.*`, `log.showSignature`, a `%G` or `%(describe` pretty format, `diff.submodule`, `status.submoduleSummary`, `log.diffMerges=remerge`, a promisor remote;
 - a `post-index-change` hook exists, or the repository has a submodule;
 - a `GIT_*` variable is set that could start a program, write or move the repository;
 - a format holds `%G`, which runs gpg, or `%(describe`, which starts another git;
-- any check fails or takes more than 5 seconds.
+- any check fails, or one of its git calls takes more than 5 seconds.
 
 ### Limits
 
 - A program that your global git config names by a path relative to the repository is the repository's file. The keys listed above prompt anyway; others, such as `core.pager` when git writes to a terminal, do not.
 - A subagent can change `.git/config` while a git command of the parent runs.
 - Something still running in the background can change the config between the check and the command.
-- A `Bash` rule matches only its own spelling, so use a `Read` rule to protect a file: `head .env` runs free under a `Bash(cat .env)` deny.
+- A `Bash` rule covers only the command it names, so use a `Read` rule to protect a file: `head .env` runs free under a `Bash(cat .env)` deny.
 - With RTK installed, its hook runs first and `git status` becomes `rtk git status`, which prompts.
 - git refreshes its index (`.git/index`, `.git/sharedindex.*`) as it does for any `git status`.
 - A hard link to a protected file or another repository's file is not seen.

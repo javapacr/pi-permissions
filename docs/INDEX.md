@@ -5,5 +5,6 @@ Catalog of every doc under `docs/domain/` and `docs/rules/`. Freshness is derive
 | Document | Type | Description |
 | -------- | ---- | ----------- |
 | [bash-rule-matching](domain/bash-rule-matching.md) | domain | How ask and deny bash rules match inside chains and wrappers, and why allow rules do not |
+| [read-only-commands](domain/read-only-commands.md) | domain | How listed read-only bash commands run without a prompt, and what is checked first |
 | [safety-floor-bash-checks](domain/safety-floor-bash-checks.md) | domain | How the safety floor reads bash commands as shell words, and what it does not evaluate |
 | [safety-floor-path-checks](domain/safety-floor-path-checks.md) | domain | How the safety floor checks every path pi may open, and its known limits |

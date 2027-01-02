@@ -63,12 +63,14 @@ const LFS_FILTERS = new Set(["git-lfs clean -- %f", "git-lfs smudge -- %f", "git
 /** A key written without a value means true. */
 const isFalse = (value: string | undefined): boolean => value !== undefined && FALSE_VALUES.has(value.toLowerCase());
 
-/** Whether a key of the user's, the system's or the command line's config starts a program or writes a file. */
+/** Whether a key of the user's, the system's or the command line's config starts a program, writes a file or prints another one. */
 function isRiskyOutsideRepository(key: string, value: string | undefined): boolean {
   // A path names a program, and true starts git's own monitor, which keeps running.
   if (key === "core.fsmonitor") return !isFalse(value);
   // git-lfs runs extensions and transfer agents as commands.
   if (/^lfs\.(extension|customtransfer)\.|^lfs\.(.+\.)?standalonetransferagent$/s.test(key)) return true;
+  // git quotes what it cannot read in that file, and the file may be a protected one.
+  if (key === "core.attributesfile") return true;
   if (/^(core\.alternaterefscommand|diff\.external)$|^diff\..+\.(command|textconv)$|^(hook|trace2)\./s.test(key)) return true;
   if (/^filter\..+\.(clean|smudge|process)$/s.test(key)) return !LFS_FILTERS.has(value ?? "");
   if (key === "log.showsignature" || key === "status.submodulesummary") return !isFalse(value);

@@ -551,6 +551,17 @@ test("W2-104 trace2 in the global config, which writes a file, prompts", async (
   });
 });
 
+test("W2-107 core.attributesFile, whose lines git quotes in warnings, makes git prompt", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    put(join(h.home, ".netrc"), "password FAKE!SECRET\n");
+    globalConfig(h, "core.attributesFile", join(h.home, ".netrc"));
+    change(h);
+    const { stderr } = spawnSync(GIT, ["diff"], { cwd: h.cwd, encoding: "utf8", timeout: 10_000 });
+    assert.match(stderr, /FAKE!SECRET/, "the real command prints the protected file");
+    await expectAll(h, "prompt", ["git diff", "git status", "git log -p", "git ls-files -m"]);
+  });
+});
+
 test("W2-104 keys that would start a program only elsewhere prompt too", async () => {
   await repoSession(DEFAULT, async (h) => {
     for (const [scope, key] of [[localConfig, "core.pager"], [localConfig, "include.path"], [localConfig, "core.worktree"],
