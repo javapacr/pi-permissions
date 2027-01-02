@@ -6,10 +6,11 @@
  */
 
 import { execFile } from "node:child_process";
-import { lstatSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { canonicalize } from "./canonicalize.ts";
-import { readOnlyCallParts, SIGNATURE_FORMAT } from "./readonly-parse.ts";
+import { isSelfContained } from "./readonly-gitdir.ts";
+import { PROGRAM_FORMAT, readOnlyCallParts } from "./readonly-parse.ts";
 import type { McpRegistry } from "./types.ts";
 
 type SessionBranch = { getBranch(): ReadonlyArray<unknown> };
@@ -57,21 +58,21 @@ const LOCAL_KEYS =
   /^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|hookspath)|remote\..+\.(url|fetch|pushurl|gh-resolved)|branch\..+\.(remote|merge|rebase|gh-merge-base|vscode-merge-base)|user\.(name|email|signingkey)|pull\.rebase|push\.default|extensions\.worktreeconfig|worktrunk\..+)$/s;
 
 const FALSE_VALUES = new Set(["false", "no", "off", "0", ""]);
-const TRUE_VALUES = new Set(["true", "yes", "on", "1"]);
 const LFS_FILTERS = new Set(["git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs filter-process"]);
 
 /** A key written without a value means true. */
 const isFalse = (value: string | undefined): boolean => value !== undefined && FALSE_VALUES.has(value.toLowerCase());
-const isBoolean = (value: string | undefined): boolean =>
-  value === undefined || isFalse(value) || TRUE_VALUES.has(value.toLowerCase());
 
 /** Whether a key of the user's, the system's or the command line's config starts a program or writes a file. */
 function isRiskyOutsideRepository(key: string, value: string | undefined): boolean {
-  if (key === "core.fsmonitor") return !isBoolean(value);
+  // A path names a program, and true starts git's own monitor, which keeps running.
+  if (key === "core.fsmonitor") return !isFalse(value);
+  // git-lfs runs extensions and transfer agents as commands.
+  if (/^lfs\.(extension|customtransfer)\.|^lfs\.(.+\.)?standalonetransferagent$/s.test(key)) return true;
   if (/^(core\.alternaterefscommand|diff\.external)$|^diff\..+\.(command|textconv)$|^(hook|trace2)\./s.test(key)) return true;
   if (/^filter\..+\.(clean|smudge|process)$/s.test(key)) return !LFS_FILTERS.has(value ?? "");
   if (key === "log.showsignature" || key === "status.submodulesummary") return !isFalse(value);
-  if (key === "format.pretty" || key.startsWith("pretty.")) return SIGNATURE_FORMAT.test(value ?? "");
+  if (key === "format.pretty" || key.startsWith("pretty.")) return PROGRAM_FORMAT.test(value ?? "");
   if (key === "diff.submodule") return value !== "short";
   // Redoes the merge of a merge commit, which starts the merge drivers.
   if (key === "log.diffmerges") return /^(r|remerge)$/i.test(value ?? "");
@@ -95,7 +96,8 @@ export function checkConfig(output: string): ConfigVerdict | undefined {
     const value = newline < 0 ? undefined : entry.slice(newline + 1);
     if (scope === "local" || scope === "worktree") {
       if (!LOCAL_KEYS.test(key)) return undefined;
-    } else if (scope === "global" || scope === "system" || scope === "command") {
+    // Apple's git gives `unknown` to the config built into it.
+    } else if (scope === "global" || scope === "system" || scope === "command" || scope === "unknown") {
       if (isRiskyOutsideRepository(key, value)) return undefined;
       usesLfs ||= /^filter\./.test(key) && LFS_FILTERS.has(value ?? "");
     } else {
@@ -111,7 +113,9 @@ function exists(path: string): boolean {
 
 export type Repository = {
   top: string;
-  /** Folders whose files may be in the history git reads: the top, and the main worktree's for a linked one. */
+  /** The folder all work trees share. */
+  common: string;
+  /** Folders whose files may be in the history git reads: every work tree, and the one that holds `common`. */
   historyRoots: string[];
   usesLfs: boolean;
 };
@@ -123,37 +127,49 @@ export type Probe = {
   /** cwd and its realpath. */
   bases: string[];
   env: NodeJS.ProcessEnv;
+  timeoutMs?: number;
 };
 
 const PROBE_TIMEOUT_MS = 5000;
 const PROBE_MAX_BYTES = 256 * 1024 * 1024;
 
 /** The repository at `cwd` if git can read it without starting anything of its own; throws when a probe fails. */
-export async function inspectRepository({ git, cwd, bases, env }: Probe): Promise<Repository | undefined> {
+export async function inspectRepository({ git, cwd, bases, env, timeoutMs = PROBE_TIMEOUT_MS }: Probe): Promise<Repository | undefined> {
   const run = (...args: string[]) =>
     new Promise<string>((done, fail) => {
       execFile(
         git,
         args,
-        { cwd, env: { ...env, GIT_OPTIONAL_LOCKS: "0" }, timeout: PROBE_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: PROBE_MAX_BYTES },
+        { cwd, env: { ...env, GIT_OPTIONAL_LOCKS: "0" }, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: PROBE_MAX_BYTES },
         (error, stdout) => (error ? fail(error) : done(stdout)),
       );
     });
 
   await run("-c", "safe.bareRepository=explicit", "rev-parse", "--git-dir");
-  const [top, commonDir, ...rest] = (await run("rev-parse", "--show-toplevel", "--git-common-dir")).split("\n");
-  if (!top || !commonDir || rest.length !== 1) return undefined;
+  const paths = (await run("rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir")).split("\n");
+  const [top, commonDir, gitDir, ...rest] = paths;
+  if (!top || !commonDir || !gitDir || rest.length !== 1) return undefined;
 
   const config = checkConfig(await run("config", "--list", "--show-scope", "-z"));
   if (!config) return undefined;
 
+  // git prints relative paths from the real cwd.
+  const from = realpathSync.native(cwd);
+  const common = resolve(from, commonDir);
+  if (!(await isSelfContained({ top, gitDir: resolve(from, gitDir), common }))) return undefined;
+
   const hook = (await run("rev-parse", "--git-path", "hooks/post-index-change")).replace(/\n$/, "");
   if (!hook || hook.includes("\n") || bases.some((base) => exists(resolve(base, hook)))) return undefined;
+
+  const worktrees = (await run("worktree", "list", "--porcelain", "-z"))
+    .split("\0")
+    .filter((field) => field.startsWith("worktree "))
+    .map((field) => field.slice("worktree ".length));
+  if (worktrees.length === 0) return undefined;
 
   const index = (await run("ls-files", "--stage", "-z", "--", ":/")).split("\0");
   // A submodule (mode 160000) has a config of its own.
   if (index.pop() !== "" || index.some((entry) => !/^(?!160000)\d{6} /.test(entry))) return undefined;
 
-  const common = resolve(cwd, commonDir);
-  return { top, historyRoots: basename(common) === ".git" ? [top, dirname(common)] : [top], usesLfs: config.usesLfs };
+  return { top, common, historyRoots: [top, dirname(common), ...worktrees], usesLfs: config.usesLfs };
 }

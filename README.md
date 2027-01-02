@@ -72,7 +72,7 @@ Any other flag prompts. Long flags and `find` flags must be written in full.
 
 **The paths.** Every word counts as a path, also the search pattern of `grep` (not for `echo`, `which`, `pwd`). The current folder counts too. A command prompts when a word or the folder is under a protected path or a `Read` deny or ask rule, directly or through a link. It also prompts when `..` follows a name (`a/../b`). The floor still blocks what it blocked before.
 
-**Commands that go through folders** (`grep -r`, `find`, `du`, `ls -R`, `git diff`, `git show`, `git log -p`, `--patch` or `-U`) always prompt while any `Read` deny or ask rule exists. They also prompt on a folder that holds a protected path. The git ones prompt when a protected path lies inside the repository, even a file that no longer exists: its history may still hold it.
+**Commands that go through folders** (`grep -r`, `find`, `du`, `ls -R`, `git diff`, `git show`, `git log -p`, `--patch` or `-U`) always prompt while any `Read` deny or ask rule exists. They also prompt on a folder that holds a protected path. The git ones prompt when a protected path lies inside any work tree of the repository or the folder that holds its `.git`, even a file that no longer exists: its history may still hold it.
 
 **The program.** The command prompts when it is not found in `PATH`, when an entry before it is relative or empty, or when it sits inside the current folder or the repository (`node_modules/.bin`). `grep` prompts while `GREP_OPTIONS` is set. Every command prompts while `BASH_ENV` or an exported bash function is set.
 
@@ -82,11 +82,14 @@ Any other flag prompts. Long flags and `find` flags must be written in full.
 
 - another tool call in the same assistant message is not a read tool, `todo`, `ask_user_question` or a read-only command;
 - it is not in a work tree, or the folder only looks like a repository;
+- `.git` is a link, or git's folder is not the repository's own: the common folder must be named `.git`, and the git folder must be that folder or the one of a linked worktree that points back here (so `commondir` elsewhere, `--separate-git-dir`, submodule checkouts and worktrees of a bare repository prompt);
+- git's folder holds a link (other than in `hooks`), more than 50,000 files and folders, or `objects/info/alternates` or `http-alternates`;
+- git's folder is under a protected path or a `Read` deny or ask rule;
 - the repository's config has a key outside the usual ones of a clone (`core` basics, `remote`, `branch`, `user`, `pull.rebase`, `push.default`, `worktrunk`);
-- your own, the system's or the command line's config sets a key that starts a program or writes a file: a path in `core.fsmonitor`, `core.alternateRefsCommand`, `diff.external`, diff drivers, filters other than the standard git-lfs ones, `hook.*`, `trace2.*`, `log.showSignature`, a `%G` pretty format, `diff.submodule`, `status.submoduleSummary`, `log.diffMerges=remerge`, a promisor remote;
+- your own, the system's or the command line's config sets a key that starts a program or writes a file: `core.fsmonitor` unless false, `core.alternateRefsCommand`, `diff.external`, diff drivers, filters other than the standard git-lfs ones, `lfs.extension.*`, `lfs.customtransfer.*`, `lfs.standalonetransferagent`, `hook.*`, `trace2.*`, `log.showSignature`, a `%G` or `%(describe` pretty format, `diff.submodule`, `status.submoduleSummary`, `log.diffMerges=remerge`, a promisor remote;
 - a `post-index-change` hook exists, or the repository has a submodule;
 - a `GIT_*` variable is set that could start a program, write or move the repository;
-- a format holds `%G`, which runs gpg;
+- a format holds `%G`, which runs gpg, or `%(describe`, which starts another git;
 - any check fails or takes more than 5 seconds.
 
 ### Limits
@@ -94,6 +97,10 @@ Any other flag prompts. Long flags and `find` flags must be written in full.
 - A program that your global git config names by a path relative to the repository is the repository's file. The keys listed above prompt anyway; others, such as `core.pager` when git writes to a terminal, do not.
 - A subagent can change `.git/config` while a git command of the parent runs.
 - Something still running in the background can change the config between the check and the command.
+- A `Bash` rule matches only its own spelling, so use a `Read` rule to protect a file: `head .env` runs free under a `Bash(cat .env)` deny.
+- With RTK installed, its hook runs first and `git status` becomes `rtk git status`, which prompts.
+- git refreshes its index (`.git/index`, `.git/sharedindex.*`) as it does for any `git status`.
+- A hard link to a protected file or another repository's file is not seen.
 - The check assumes `bash`. Another shell set as pi's shell, or a `shellCommandPrefix` setting, can run something else.
 - An extension that rewrites the command without the sandbox stamp (such as pi-mise) is not seen.
 

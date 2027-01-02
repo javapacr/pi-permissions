@@ -76,10 +76,10 @@ test("MATRIX default | no rule | reads free, bash/edit/webfetch/mcp prompt", asy
 test("MATRIX default | allow rule | consult: allow passes without prompt", async () => {
   await withHarness({
     flags: { "permission-mode": "default" },
-    projectConfig: { permissions: { allow: ["Bash(echo *)", "Edit(src/**)"] } },
+    projectConfig: { permissions: { allow: ["Bash(npm *)", "Edit(src/**)"] } },
   }, async (h) => {
     await h.sessionStart();
-    assert.equal(await h.toolCall("bash", bash("echo hi")), undefined);
+    assert.equal(await h.toolCall("bash", bash("npm test")), undefined);
     assert.equal(await h.toolCall("edit", { path: `${h.cwd}/src/a.ts` }), undefined);
     assert.equal(h.dialogs.length, 0);
   });

@@ -191,7 +191,8 @@ async function allowsGit({ parts, toolCallId, path, git, cwdBases, tops }: GitRu
   if (hasRecursive && hasReadRule(ctx.rules)) return false;
   if (!hasOnlyReadingSiblings(toolCallId, ctx) || !hasOnlyHarmlessGitEnv(process.env)) return false;
   const repository = await inspectRepository({ git, cwd: ctx.cwd, bases: cwdBases, env: { ...process.env, PATH: path } });
-  if (!repository) return false;
+  // git reads files there that no word of the command names.
+  if (!repository || !mayRead(repository.common, true, ctx)) return false;
   const roots = [...cwdBases, ...tops, ...withRealpaths([repository.top])];
   if (!findProgram("git", path, roots) || (repository.usesLfs && !findProgram("git-lfs", path, roots))) return false;
   if (hasRecursive && holdsProtectedPath([...repository.historyRoots, ...tops], ctx.protectedPaths)) return false;

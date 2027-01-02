@@ -132,8 +132,8 @@ const GIT_FLAGS = new Map<string, FlagCheck>([
   ["ls-files", matching(/^-[mosc]$/, /^--(modified|others|cached|stage|exclude-standard)$/)],
 ]);
 
-/** A `%G…` placeholder of a git format, which runs gpg. */
-export const SIGNATURE_FORMAT = /%[-+ ]?G/;
+/** A placeholder of a git format that starts a program: `%G…` runs gpg, `%(describe)` another git. */
+export const PROGRAM_FORMAT = /%[-+ ]?(G|\(describe)/;
 
 function isRecursive(name: string, subcommand: string | undefined, flags: string[]): boolean {
   if (name === "find" || name === "du") return true;
@@ -155,7 +155,7 @@ function readOnlyPart({ words, text }: Segment): ReadOnlyPart | undefined {
   // Also after `--`: an option that takes a value may have taken the `--`.
   const flags = args.map((word) => word.value).filter((value) => value.startsWith("-") && value !== "--");
   if (!flags.every(allows)) return undefined;
-  if (isGit && args.some((word) => SIGNATURE_FORMAT.test(word.value))) return undefined;
+  if (isGit && args.some((word) => PROGRAM_FORMAT.test(word.value))) return undefined;
   return {
     name: command.value,
     args,

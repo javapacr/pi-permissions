@@ -132,7 +132,15 @@ export function boot(opts: HarnessOptions = {}) {
 
   /** The content of the assistant message that holds the current tool call. */
   let turn: unknown[] = [];
-  const sessionManager = { getBranch: () => [{ type: "message", message: { role: "assistant", content: turn } }] };
+  const message = (role: string, content: unknown[]) => ({ type: "message", message: { role, content } });
+  /** An earlier turn comes first, so only the latest assistant message answers for the call. */
+  const sessionManager = {
+    getBranch: () => [
+      message("assistant", [{ type: "toolCall", id: "t0", name: "write", arguments: {} }]),
+      message("toolResult", []),
+      message("assistant", turn),
+    ],
+  };
   const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager, getSystemPrompt: () => opts.systemPrompt ?? "" });
 
   let booted: Promise<void> | undefined;

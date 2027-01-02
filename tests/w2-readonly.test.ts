@@ -5,15 +5,16 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
-  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { canonicalize } from "../canonicalize.ts";
-import { checkConfig } from "../readonly-git.ts";
+import { isSelfContained } from "../readonly-gitdir.ts";
+import { checkConfig, inspectRepository } from "../readonly-git.ts";
 import { parseReadOnly, runsReadOnly } from "../readonly.ts";
 import { withHarness, type Harness, type HarnessOptions, type SiblingCall } from "./harness.ts";
 
@@ -23,6 +24,8 @@ for (const name of Object.keys(process.env)) {
 delete process.env.XDG_CONFIG_HOME;
 delete process.env.GREP_OPTIONS;
 delete process.env.BASH_ENV;
+// A system-wide filter or trace setting would make git prompt.
+process.env.GIT_CONFIG_NOSYSTEM = "1";
 
 const GIT = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
 process.env.PATH = [dirname(GIT), "/usr/bin", "/bin"].join(delimiter);
@@ -124,8 +127,9 @@ for (const mode of ["default", "acceptEdits"]) {
 }
 
 test("W2-101 a command outside the list still prompts", async () => {
-  await session(DEFAULT, async (h) => {
-    await expectAll(h, "prompt", ["npm test", "sed -n p a.txt", "diff a b", "sort a", "env", "git branch", "git", "rg x"]);
+  await repoSession(DEFAULT, async (h) => {
+    await expectAll(h, "prompt", ["npm test", "sed -n p a.txt", "diff a b", "sort a", "env", "git branch", "git", "rg x",
+      "rtk git status", "rtk ls", "mise exec -- ls"]);
   });
 });
 
@@ -187,6 +191,45 @@ test("W2-103 long and find flags match exactly, clusters only where listed", asy
   });
 });
 
+/** The documented short letters and other flags of each command with a fixed list. */
+const FLAG_LISTS: Array<[string, string, string[]]> = [
+  ["wc", "lwcmL", []],
+  ["du", "shackmd", []],
+  ["grep", "rnilLcvwxEFPohHqsIemABC", ["--include=x", "--exclude=x", "--exclude-dir=x", "--color", "--color=never"]],
+  ["find", "oa", "-name -iname -path -ipath -regex -type -maxdepth -mindepth -size -mtime -mmin -newer -empty -prune -print -print0 -not".split(" ")],
+  ["git status", "sbu", ["--short", "--branch", "--porcelain", "--untracked-files"]],
+  ["git log", "pnUw", "-5 --patch --stat --numstat --shortstat --name-only --name-status --oneline --graph --all --decorate --abbrev-commit --reverse --follow --first-parent --no-merges --merges --cached --staged --no-color --max-count=1 --since=x --until=x --author=x --grep=x --format=x --pretty=x".split(" ")],
+  ["git rev-parse", "", ["--short", "--abbrev-ref", "--show-toplevel", "--git-dir"]],
+  ["git ls-files", "mosc", ["--modified", "--others", "--cached", "--stage", "--exclude-standard"]],
+];
+
+const REJECTED_FLAGS: Array<[string, string]> = [
+  ...["--show-signature", "--submodule", "--remerge-diff", "--no-index", "-O", "-G", "-m", "--output=f", "--ext-diff", "--textconv"]
+    .flatMap((flag): Array<[string, string]> => [["git log", flag], ["git diff", flag], ["git show", flag]]),
+  ["grep", "--file=f"], ["grep", "--exclude-from=f"], ["find", "-follow"], ["find", "-files0-from"], ["du", "--files0-from=f"],
+  ["git ls-files", "-X"], ["git ls-files", "--exclude-from=f"], ["git status", "--ignored"], ["git status", "--verbose"],
+];
+
+test("W2-103 every documented flag is accepted and every other one rejected", () => {
+  const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  for (const [command, short, others] of FLAG_LISTS) {
+    for (const flag of [...[...short].map((letter) => `-${letter}`), ...others]) {
+      assert.ok(parseReadOnly(`${command} ${flag}`), `${command} ${flag}`);
+    }
+    for (const letter of letters) {
+      if (!short.includes(letter)) assert.equal(parseReadOnly(`${command} -${letter}`), undefined, `${command} -${letter}`);
+    }
+  }
+  for (const letter of letters) assert.equal(parseReadOnly(`ls -${letter}`) !== undefined, letter !== "L", `ls -${letter}`);
+  for (const [command, flag] of REJECTED_FLAGS) assert.equal(parseReadOnly(`${command} ${flag}`), undefined, `${command} ${flag}`);
+});
+
+test("W2-103 a %(describe) format, which starts another git, prompts", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    await expectAll(h, "prompt", ["git log '--format=%(describe)'", "git show '--pretty=%h %(describe:tags)'"]);
+  });
+});
+
 test("W2-103 a %G format, which runs gpg, prompts", async () => {
   await repoSession(DEFAULT, async (h) => {
     await expectAll(h, "prompt", ["git log --format=%G?", "git log --pretty=%-GS", "git show '--format=% GK'", "git log '--format=%+GG'"]);
@@ -195,7 +238,7 @@ test("W2-103 a %G format, which runs gpg, prompts", async () => {
 });
 
 test("W2-103 the command must be a bare word", async () => {
-  await session(DEFAULT, async (h) => {
+  await repoSession(DEFAULT, async (h) => {
     await expectAll(h, "prompt", ["/bin/ls", "./ls", "'ls'", '"ls"', "\\ls", "FOO=1 ls", "cd /tmp", "git 'status'", "time ls", "! ls", "sudo ls"]);
   });
 });
@@ -206,7 +249,7 @@ test("W2-105 anything bash would expand or the parser cannot read prompts", asyn
   await session(DEFAULT, async (h) => {
     await expectAll(h, "prompt", [
       "ls $X", "cat a*", "cat ?", "cat [a]", "cat {a,b}", "ls ~user", "ls a~1", 'ls ~"/x"', "ls ~''", "ls x=~/y", "ls # x",
-      "echo (x)", 'cat "a$b"', 'cat "a\\b"', 'cat "a`b`"', "cat 'unterminated", "cat a\\ b",
+      "echo (x)", "echo (x", "echo x)", "echo {a", "echo a}", "cat [a", "cat a]", 'cat "a$b"', 'cat "a\\b"', 'cat "a`b`"', "cat 'unterminated", "cat a\\ b",
     ]);
   });
 });
@@ -325,25 +368,28 @@ test("W2-105 a missing program prompts; echo and pwd are bash builtins", async (
 
 // ---------------------------------------------------------------- W2-104
 
-type Attack = (h: Harness, marker: string, hook: string) => { run: string[]; ask?: string; cwd?: string };
+type Attack = (h: Harness, marker: string, hook: string) => { run: string[]; env?: Record<string, string> };
 
 /** The marker fires when git really runs, and our check neither fires it nor lets the command run free. */
-function startsProgram(name: string, attack: Attack) {
-  test(`W2-104 ${name}`, async () => {
+function startsProgram(name: string, attack: Attack, options: { isNewInGit?: boolean } = {}) {
+  test(`W2-104 ${name}`, async (t) => {
     await repoSession(DEFAULT, async (h) => {
       const marker = join(h.home, "marker");
       const hook = join(h.home, "marker.sh");
       program(hook, `: > '${marker}'`);
-      const { run, ask = `git ${run.join(" ")}`, cwd = h.cwd } = attack(h, marker, hook);
-      try {
-        git(cwd, ...run);
-      } catch {
-        // The marker stands in for a program, so git may well fail after starting it.
-      }
-      assert.ok(existsSync(marker), "the real command starts the program");
-      rmSync(marker);
-      assert.equal(await outcome(h, { command: ask }), "prompt");
-      assert.ok(!existsSync(marker), "the check starts nothing");
+      const { run, env = {} } = attack(h, marker, hook);
+      await withEnv(env, async () => {
+        try {
+          git(h.cwd, ...run);
+        } catch {
+          // The marker stands in for a program, so git may well fail after starting it.
+        }
+        if (options.isNewInGit && !existsSync(marker)) return t.skip("this git does not support it");
+        assert.ok(existsSync(marker), "the real command starts the program");
+        rmSync(marker);
+        assert.equal(await outcome(h, { command: `git ${run.join(" ")}` }), "prompt");
+        assert.ok(!existsSync(marker), "the check starts nothing");
+      });
     });
   });
 }
@@ -384,12 +430,21 @@ startsProgram("the post-index-change hook", (h, marker) => {
 });
 
 for (const [scope, set] of [["repository", localConfig], ["global", globalConfig]] as const) {
-  startsProgram(`a hook found through core.hooksPath in the ${scope} config, from a subfolder`, (h, marker) => {
-    program(join(h.cwd, "hooks", "post-index-change"), `: > '${marker}'`);
-    set(h, "core.hooksPath", "hooks");
-    mkdirSync(join(h.cwd, "sub"));
-    touch(join(h.cwd, "a.txt"));
-    return { run: ["status"] };
+  test(`W2-104 a hook found through core.hooksPath in the ${scope} config, from a subfolder`, async () => {
+    await withHarness({ ...DEFAULT, cwdInHome: "repo/sub" }, async (h) => {
+      const top = dirname(h.cwd);
+      makeRepo(top);
+      await h.sessionStart();
+      const marker = join(h.home, "marker");
+      program(join(top, "hooks", "post-index-change"), `: > '${marker}'`);
+      set(h, "core.hooksPath", "hooks");
+      touch(join(top, "a.txt"));
+      git(h.cwd, "status");
+      assert.ok(existsSync(marker), "the real command starts the program");
+      rmSync(marker);
+      await expectAll(h, "prompt", ["git status"]);
+      assert.ok(!existsSync(marker), "the check starts nothing");
+    });
   });
 }
 
@@ -398,7 +453,7 @@ startsProgram("a hook set in the config", (h, _marker, hook) => {
   globalConfig(h, "hook.x.command", hook);
   touch(join(h.cwd, "a.txt"));
   return { run: ["status"] };
-});
+}, { isNewInGit: true });
 
 startsProgram("gpg.program through log.showSignature", (h, _marker, hook) => {
   const signed = git(h.cwd, "cat-file", "commit", "HEAD")
@@ -412,15 +467,11 @@ startsProgram("gpg.program through log.showSignature", (h, _marker, hook) => {
 });
 
 startsProgram("diff.external handed in through GIT_CONFIG_* variables", (h, _marker, hook) => {
-  Object.assign(process.env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "diff.external", GIT_CONFIG_VALUE_0: hook });
   change(h);
-  return { run: ["diff"] };
+  return { run: ["diff"], env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "diff.external", GIT_CONFIG_VALUE_0: hook } };
 });
 
 test("W2-104 values set through GIT_CONFIG_* show up in git config --list", async () => {
-  delete process.env.GIT_CONFIG_COUNT;
-  delete process.env.GIT_CONFIG_KEY_0;
-  delete process.env.GIT_CONFIG_VALUE_0;
   await repoSession(DEFAULT, async (h) => {
     await withEnv({ GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "from-env" }, async () => {
       assert.match(git(h.cwd, "config", "--list", "--show-scope"), /^command\tuser\.name=from-env$/m);
@@ -538,7 +589,7 @@ test("W2-104 every spelling of git's booleans is read as git reads it", () => {
   }
   for (const value of ["true", "yes", "on", "1", undefined]) {
     assert.ok(!passes("log.showsignature", value) && !passes("status.submodulesummary", value), String(value));
-    assert.ok(passes("core.fsmonitor", value), String(value));
+    assert.ok(!passes("core.fsmonitor", value), String(value));
   }
 });
 
@@ -547,14 +598,18 @@ test("W2-104 keys of other scopes that start a program or write a file rule out 
     ["core.fsmonitor", "/x"], ["core.alternaterefscommand", "x"], ["diff.external", "x"], ["diff.a.command", "x"],
     ["diff.a.textconv", "x"], ["filter.a.clean", "x"], ["filter.a.smudge", "x"], ["filter.a.process", "x"],
     ["filter.lfs.clean", "git-lfs clean -- %f; x"], ["hook.a.command", "x"], ["trace2.eventtarget", "/x"],
-    ["log.diffmerges", "remerge"], ["format.pretty", "%G?"], ["pretty.a", "%h %GS"], ["diff.submodule", "log"],
+    ["log.diffmerges", "remerge"], ["log.diffmerges", "r"], ["format.pretty", "%G?"], ["pretty.a", "%h %GS"], ["diff.submodule", "log"],
+    ["format.pretty", "%(describe)"], ["pretty.a", "%h %(describe:tags)"], ["remote.x.partialclonefilter", "blob:none"],
+    ["remote.x.promisor", "true"], ["core.fsmonitor", "true"], ["lfs.extension.a.clean", "x"], ["lfs.extension.a.smudge", "x"],
+    ["lfs.customtransfer.a.path", "x"], ["lfs.standalonetransferagent", "a"], ["lfs.some.host/x.standalonetransferagent", "a"],
   ];
-  for (const scope of ["global", "system", "command"]) {
+  for (const scope of ["global", "system", "command", "unknown"]) {
     for (const [key, value] of rejected) assert.equal(checkConfig(configList(scope, key, value)), undefined, `${scope} ${key}`);
   }
   assert.ok(checkConfig(configList("global", "diff.submodule", "short")));
   assert.ok(checkConfig(configList("global", "format.pretty", "%h")));
-  assert.equal(checkConfig(configList("unknown", "user.name", "x")), undefined);
+  assert.ok(checkConfig(configList("unknown", "user.name", "x")), "the scope of Apple git's built-in config");
+  assert.equal(checkConfig(configList("bogus", "user.name", "x")), undefined);
   assert.equal(checkConfig("global\0user.name\nx"), undefined);
 });
 
@@ -564,7 +619,9 @@ test("W2-104 the standard git-lfs filters are free only while git-lfs is a safe 
       globalConfig(h, "filter.lfs.clean", "git-lfs clean -- %f");
       globalConfig(h, "filter.lfs.smudge", "git-lfs smudge -- %f");
       globalConfig(h, "filter.lfs.process", "git-lfs filter-process");
-      await expectAll(h, "prompt", ["git status"]);
+      mkdirSync(join(folder, "only-git"));
+      symlinkSync(GIT, join(folder, "only-git", "git"));
+      await withEnv({ PATH: join(folder, "only-git") }, () => expectAll(h, "prompt", ["git status"]));
       program(join(folder, "git-lfs"));
       await withEnv({ PATH: `${process.env.PATH}${delimiter}${folder}` }, () => expectAll(h, "free", ["git status"]));
       program(join(h.cwd, "bin", "git-lfs"));
@@ -650,6 +707,21 @@ for (const mode of ["default", "bypassPermissions"]) {
   });
 }
 
+test("W2-106 a deny rule on a part as written holds, quotes and all", async () => {
+  await session({ projectConfig: { permissions: { deny: ["Bash(cat '.env')"] } } }, async (h) => {
+    await expectAll(h, "blocked", ["ls; cat '.env'"]);
+  });
+});
+
+test("W2-105 a git probe that hangs is killed at the time limit", async () => {
+  await withFolder(async (folder) => {
+    program(join(folder, "git"), "exec sleep 20");
+    const started = Date.now();
+    await assert.rejects(inspectRepository({ git: join(folder, "git"), cwd: folder, bases: [folder], env: process.env, timeoutMs: 200 }));
+    assert.ok(Date.now() - started < 5000);
+  });
+});
+
 test("W2-106 an ask rule matching one part prompts for the whole call, and is cached for it", async () => {
   await session({ projectConfig: { permissions: { ask: ["Bash(wc *)"], allow: ["Bash(ls *)"] } } }, async (h) => {
     h.choices.push("Allow for this session");
@@ -685,7 +757,8 @@ for (const action of ["deny", "ask"]) {
       await expectAll(h, "prompt", [
         "cat .env", "cat '.env'", "cat .e*", "cat link", "head -c 5 sub/.env", "grep -r KEY .", "grep KEY a.txt .env",
         "find . -name x", "du", "ls -R", "git diff", "git show", "git log -p", "git log -U0", "git log --patch",
-        "git rev-parse HEAD:.env", "git rev-parse :0:.env",
+        "git rev-parse HEAD:.env", "git rev-parse :0:.env", "git status; cat .env", "git status; cat link",
+        "git log | grep -r KEY .", "git status; git rev-parse HEAD:.env",
       ]);
       await expectAll(h, "free", ["cat a.txt", "grep KEY a.txt", "ls", "git log", "git status", "git rev-parse HEAD:a.txt"]);
     });
@@ -728,6 +801,15 @@ test("W2-107 a deny rule on the cwd stops a bare ls, not commands that read no p
     await h.sessionStart();
     await expectAll(h, "prompt", ["ls", "cat /etc/hosts", "wc -l /etc/hosts"]);
     await expectAll(h, "free", ["echo a", "pwd", "which ls"]);
+  });
+});
+
+test("W2-107 a deny rule on the cwd stops the git commands that read no file", async () => {
+  await withHarness({ ...DEFAULT, cwdInHome: "proj" }, async (h) => {
+    makeRepo(h.cwd);
+    put(join(h.cwd, ".pi", "permissions.json"), JSON.stringify({ permissions: { deny: [`Read(/${h.cwd})`] } }));
+    await h.sessionStart();
+    await expectAll(h, "prompt", ["git status", "git ls-files", "git log --stat"]);
   });
 });
 
@@ -794,6 +876,228 @@ test("W2-107 in a linked worktree a protected path of the main worktree stops th
     await expectAll(h, "prompt", recursiveGit);
     await expectAll(h, "free", ["git log"]);
   });
+});
+
+// ---------------------------------------------------------------- W2-107: git's own folder
+
+const SECRET = "FAKESECRET-w2";
+
+type Borrowed = { other: string; sha: string };
+
+/** A second repository in the scratch HOME with a fake secret committed. */
+function otherRepo(folder: string): Borrowed {
+  mkdirSync(folder, { recursive: true });
+  makeRepo(folder);
+  put(join(folder, "s.txt"), `${SECRET}\n`);
+  git(folder, "add", "s.txt");
+  git(folder, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "secret");
+  return { other: folder, sha: git(folder, "rev-parse", "HEAD").trim() };
+}
+
+/** What git prints, on both streams, whether or not it fails. */
+function printed(cwd: string, command: string): string {
+  const run = spawnSync(GIT, command.split(" ").slice(1), { cwd, encoding: "utf8", timeout: 10_000 });
+  return `${run.stdout}${run.stderr}`;
+}
+
+async function leaks(h: Harness, command: string) {
+  assert.match(printed(h.cwd, command), new RegExp(SECRET), "the real git prints the fake secret");
+  await expectAll(h, "prompt", [command]);
+}
+
+function redirected(name: string, setup: (h: Harness, borrowed: Borrowed) => string) {
+  test(`W2-107 ${name} makes git prompt`, async () => {
+    await repoSession(DEFAULT, async (h) => {
+      await leaks(h, setup(h, otherRepo(join(h.home, "other"))));
+    });
+  });
+}
+
+const dotGit = (h: Harness, ...names: string[]) => join(h.cwd, ".git", ...names);
+
+function replaceDotGit(h: Harness, content: string) {
+  rmSync(dotGit(h), { recursive: true });
+  put(dotGit(h), content);
+}
+
+redirected("borrowed objects through alternates", (h, { other, sha }) => {
+  put(dotGit(h, "objects", "info", "alternates"), `${join(other, ".git", "objects")}\n`);
+  return `git show ${sha}`;
+});
+
+redirected("a commondir file that points elsewhere", (h, { other }) => {
+  put(dotGit(h, "commondir"), `${join(other, ".git")}\n`);
+  return "git show HEAD";
+});
+
+redirected("a .git file that points at another repository", (h, { other }) => {
+  replaceDotGit(h, `gitdir: ${join(other, ".git")}\n`);
+  return "git show HEAD";
+});
+
+redirected("a .git file that points at another repository's linked worktree", (h, { other }) => {
+  git(other, "worktree", "add", "-q", join(h.home, "w"));
+  replaceDotGit(h, `gitdir: ${join(other, ".git", "worktrees", "w")}\n`);
+  return "git show HEAD";
+});
+
+redirected("a .git link to another repository", (h, { other }) => {
+  rmSync(dotGit(h), { recursive: true });
+  symlinkSync(join(other, ".git"), dotGit(h));
+  return "git show HEAD";
+});
+
+redirected("a linked objects folder", (h, { other, sha }) => {
+  rmSync(dotGit(h, "objects"), { recursive: true });
+  symlinkSync(join(other, ".git", "objects"), dotGit(h, "objects"));
+  return `git show ${sha}`;
+});
+
+for (const name of ["packed-refs", "objects/info/alternates"]) {
+  redirected(`${name} linked to another file`, (h) => {
+    put(join(h.home, "private"), `password ${SECRET}\n`);
+    rmSync(dotGit(h, name), { force: true });
+    symlinkSync(join(h.home, "private"), dotGit(h, name));
+    return "git status";
+  });
+}
+
+test("W2-107 a protected path in another work tree stops the history forms", async () => {
+  await withHarness({ ...DEFAULT, userConfig: { protectedPaths: ["~/w/s.txt"] } }, async (h) => {
+    makeRepo(h.cwd);
+    const linked = join(h.home, "w");
+    git(h.cwd, "worktree", "add", "-q", "-b", "w", linked);
+    put(join(linked, "s.txt"), `${SECRET}\n`);
+    git(linked, "add", "s.txt");
+    git(linked, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "secret");
+    await h.sessionStart();
+    await leaks(h, "git show w");
+  });
+});
+
+test("W2-107 a linked worktree of a repository below a protected path makes every git command prompt", async () => {
+  await withHarness({ ...DEFAULT, userConfig: { protectedPaths: ["~/vault"] } }, async (h) => {
+    const { other } = otherRepo(join(h.home, "vault", "main"));
+    rmSync(h.cwd, { recursive: true });
+    git(other, "worktree", "add", "-q", h.cwd);
+    await h.sessionStart();
+    assert.match(printed(h.cwd, "git show HEAD"), new RegExp(SECRET));
+    await expectAll(h, "prompt", ["git status", "git log", "git show HEAD"]);
+  });
+});
+
+test("W2-107 a protected file inside git's folder makes git prompt, recursive form or not", async () => {
+  await withHarness({ ...DEFAULT, cwdInHome: "repo", userConfig: { protectedPaths: ["~/repo/.git/private"] } }, async (h) => {
+    makeRepo(h.cwd);
+    put(dotGit(h, "private"), "x\n");
+    await h.sessionStart();
+    await expectAll(h, "prompt", ["git status"]);
+  });
+});
+
+test("W2-107 a plain clone and a linked worktree stay free", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    const commands = ["git status", "git log", "git show HEAD"];
+    await withFolder(async (folder) => {
+      git(h.cwd, "worktree", "add", "-q", join(folder, "linked"));
+      await expectAll(h, "free", commands);
+      rmSync(h.cwd, { recursive: true });
+      mkdirSync(join(folder, "main"));
+      makeRepo(join(folder, "main"));
+      git(folder, "clone", "-q", "main", h.cwd);
+      await expectAll(h, "free", commands);
+      rmSync(h.cwd, { recursive: true });
+      git(join(folder, "main"), "worktree", "add", "-q", h.cwd);
+      await expectAll(h, "free", commands);
+    });
+  });
+});
+
+for (const name of ["http-alternates", "alternates"]) {
+  test(`W2-107 an objects/info/${name} file makes git prompt`, async () => {
+    await repoSession(DEFAULT, async (h) => {
+      put(dotGit(h, "objects", "info", name));
+      await expectAll(h, "prompt", ["git status"]);
+    });
+  });
+}
+
+test("W2-107 a link anywhere in git's folder makes git prompt, below hooks it does not", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    rmSync(dotGit(h, "hooks"), { recursive: true, force: true });
+    mkdirSync(join(h.home, "shared-hooks"));
+    symlinkSync(join(h.home, "shared-hooks"), dotGit(h, "hooks"));
+    await expectAll(h, "free", ["git status"]);
+    put(dotGit(h, "refs", "heads", "hooks", "x"));
+    symlinkSync("x", dotGit(h, "refs", "heads", "hooks", "y"));
+    await expectAll(h, "prompt", ["git status"]);
+  });
+});
+
+test("W2-107 a git folder too big to walk prompts", async () => {
+  await withFolder(async (folder) => {
+    makeRepo(folder);
+    const folders = { top: realpathSync(folder), gitDir: join(folder, ".git"), common: join(folder, ".git") };
+    assert.equal(await isSelfContained(folders), true);
+    assert.equal(await isSelfContained(folders, 5), false);
+  });
+});
+
+test("W2-107 a .git link prompts, also where git follows it to the same work tree", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    await withFolder(async (folder) => {
+      const linked = join(folder, "w");
+      git(h.cwd, "worktree", "add", "-q", linked);
+      const folders = { top: realpathSync(linked), gitDir: join(realpathSync(h.cwd), ".git", "worktrees", "w"), common: join(realpathSync(h.cwd), ".git") };
+      assert.equal(await isSelfContained(folders), true);
+      renameSync(join(linked, ".git"), join(linked, "gitfile"));
+      symlinkSync("gitfile", join(linked, ".git"));
+      assert.ok(git(linked, "rev-parse", "HEAD"), "git follows the link");
+      assert.equal(await isSelfContained(folders), false);
+    });
+  });
+});
+
+test("W2-107 a linked worktree of a common folder not named .git prompts", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    await withFolder(async (folder) => {
+      git(folder, "clone", "-q", "--bare", h.cwd, "bare.git");
+      rmSync(h.cwd, { recursive: true });
+      git(join(folder, "bare.git"), "worktree", "add", "-q", h.cwd);
+      assert.match(git(h.cwd, "log", "--oneline"), /first/);
+      await expectAll(h, "prompt", ["git status", "git log"]);
+    });
+  });
+});
+
+test("W2-107 a git folder or common folder reached through a link below the repository is refused", async () => {
+  await repoSession(DEFAULT, async (h) => {
+    await withFolder(async (folder) => {
+      const main = realpathSync(h.cwd);
+      const linked = join(folder, "w");
+      git(main, "worktree", "add", "-q", linked);
+      const folders = { top: realpathSync(linked), gitDir: join(main, ".git", "worktrees", "w"), common: join(main, ".git") };
+      symlinkSync(folders.gitDir, join(folder, "gitdir-link"));
+      assert.equal(await isSelfContained({ ...folders, gitDir: join(folder, "gitdir-link") }), false);
+      mkdirSync(join(folder, "other"));
+      symlinkSync(folders.common, join(folder, "other", ".git"));
+      assert.equal(await isSelfContained({ ...folders, common: join(folder, "other", ".git") }), false);
+    });
+  });
+});
+
+/** Apple's git reports the config built into it as scope `unknown`; it hides it under GIT_CONFIG_NOSYSTEM. */
+const hasBuiltInScope = /^unknown\t/m.test(
+  execFileSync(GIT, ["config", "--list", "--show-scope"], { cwd: tmpdir(), encoding: "utf8", env: { PATH: process.env.PATH, HOME: "/nonexistent" } }),
+);
+
+test("W2-104 git's built-in config of scope unknown leaves git free", { skip: !hasBuiltInScope }, async () => {
+  delete process.env.GIT_CONFIG_NOSYSTEM;
+  await repoSession(DEFAULT, async (h) => {
+    assert.match(git(h.cwd, "config", "--list", "--show-scope"), /^unknown\t/m);
+    await expectAll(h, "free", ["git status", "git log", "git diff"]);
+  });
+  process.env.GIT_CONFIG_NOSYSTEM = "1";
 });
 
 // ---------------------------------------------------------------- W2-108
