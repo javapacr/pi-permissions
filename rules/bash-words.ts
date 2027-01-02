@@ -54,9 +54,26 @@ type Forms = { texts: Set<string>; chars: number };
 function addSimpleCommand(forms: Forms, words: ShellWord[]): boolean {
 	const at = commandIndex(words);
 	if (at < 0) return true;
+	if (isLookup(words.slice(0, at))) return true;
 	const isWrapperSkipped = words.slice(0, at).some((w) => w.redirect === undefined && SKIPPED_WRAPPERS.has(w.text));
 	const args = words.slice(at).filter((w) => w.redirect === undefined).map((w) => unmask(w.text));
 	return addStarts(forms, args, isWrapperSkipped);
+}
+
+/**
+ * True when the `prefix` that `commandIndex` skipped holds `command -v` or
+ * `command -V`, which print what a name stands for and run nothing. Another
+ * skipped wrapper before it may own the options (`time -o command -v rm`).
+ */
+function isLookup(prefix: ShellWord[]): boolean {
+	const texts = prefix.filter((w) => w.redirect === undefined).map((w) => w.text);
+	const at = texts.findIndex((text) => SKIPPED_WRAPPERS.has(text));
+	if (texts[at] !== "command") return false;
+	for (const text of texts.slice(at + 1)) {
+		if (!/^-[pvV]+$/.test(text)) return false;
+		if (/[vV]/.test(text)) return true;
+	}
+	return false;
 }
 
 /**

@@ -173,7 +173,7 @@ test("#10: the bundled seed ask rules catch the issue's escapes", () => {
 	}
 });
 
-test("#10: lines inside heredocs and multi-line strings match too (accepted fail-closed false positive)", () => {
+test("#10: lines inside heredocs and multi-line strings match too (fail-closed false positive, a known limit)", () => {
 	const r = rules(["Bash(rm -rf *)", "ask"]);
 	assert.equal(evaluate(r, bash("cat <<EOF\nrm -rf build\nEOF")).action, "ask");
 	assert.equal(evaluate(r, bash('git commit -m "note\nrm -rf build"')).action, "ask");

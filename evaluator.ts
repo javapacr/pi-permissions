@@ -59,7 +59,8 @@ export function ruleMatches(rule: ParsedRule, target: CanonicalTarget, opts?: Ev
 			return matchBashRule(rule.glob, target.command ?? "", {
 				caseInsensitive: opts?.caseInsensitiveBash || rule.tool === "PowerShell",
 				// #10: deny/ask match through newlines, whitespace runs, sudo and
-				// env prefixes. Never for allow — normalising only widens a match.
+				// env prefixes, and inside chains and wrappers (#38). Never for
+				// allow — normalising only widens a match.
 				normalize: rule.action !== "allow",
 			});
 

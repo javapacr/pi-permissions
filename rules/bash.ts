@@ -106,7 +106,7 @@ export function matchBashRule(
 	const matcher = (glob: string) => linearGlobMatcher(caseInsensitive ? foldCase(glob) : glob);
 	const isRawMatch = LINE_BREAK.test(pattern)
 		? globRegex(pattern, caseInsensitive).test(text)
-		: matcher(pattern)(caseInsensitive ? foldCase(text) : text);
+		: matcher(pattern)(caseInsensitive ? foldedCommand(text) : text);
 	if (isRawMatch) return true;
 	const normalised = normaliseCached(command);
 	if (normalised.overflow) return true;
@@ -157,6 +157,14 @@ function foldedOnce(forms: string[]): string[] {
 	let folded = foldedForms.get(forms);
 	if (folded === undefined) foldedForms.set(forms, (folded = forms.map(foldCase)));
 	return folded;
+}
+
+/** The same for the raw command. */
+let foldMemo: { text: string; folded: string } | undefined;
+
+function foldedCommand(text: string): string {
+	if (foldMemo?.text !== text) foldMemo = { text, folded: foldCase(text) };
+	return foldMemo.folded;
 }
 
 let wordMemo: { command: string; forms: string[] | undefined } | undefined;
@@ -347,8 +355,8 @@ function commandStarts(tokens: Token[]): { starts: number[]; fallbackFrom?: numb
 /**
  * Token indices where the command after a `sudo` may begin, walking its
  * options from `from`. `walked` is shared across every sudo on the line, so a
- * token index is walked once in total. `fallbackFrom` is set when an option or
- * its possible argument is a word the tokenizer cannot bound ({@link COMPLEX_WORD}).
+ * token index is walked once in total. `fallbackFrom` is the earliest option that
+ * is, or may take, a word the tokenizer cannot bound ({@link COMPLEX_WORD}).
  */
 function sudoCommandIndices(
 	tokens: Token[],
@@ -364,8 +372,10 @@ function sudoCommandIndices(
 		const tok = tokens[i]?.text;
 		if (tok === undefined || walked.has(i)) continue;
 		walked.add(i);
-		if (tok.startsWith("-") && fallbackFrom === undefined && (complex(tok) || complex(tokens[i + 1]?.text))) {
-			fallbackFrom = tokens[i]!.start;
+		if (tok.startsWith("-") && (complex(tok) || complex(tokens[i + 1]?.text))) {
+			// The walk is not in order, and words before the earliest one must not be missed.
+			const { start } = tokens[i]!;
+			fallbackFrom = Math.min(fallbackFrom ?? start, start);
 		}
 		if (tok === "--") {
 			found.push(i + 1);

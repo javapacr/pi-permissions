@@ -79,7 +79,8 @@ const MORE_RM_COMMANDS = [
 	"/usr/bin/command rm -rf y",
 	"/usr/bin/builtin rm -rf y",
 	"watch rm -rf y",
-	// Accepted false positives, named in the README.
+	// False positives: known limits, in the README and #49.
+	"timeout 60 rg 'rm -rf' docs",
 	"git ls-files | xargs grep 'rm -rf'",
 	"rg -t sh 'rm -rf' .",
 ];
@@ -154,6 +155,44 @@ test("W1-101 rules match the words of a command, and its file name in either cas
 	}
 	const script = `sudo bash -c "echo ${"a ".repeat(70)}"`;
 	assert.equal(matchBashRule("gh pr merge *", script, { normalize: true }), false, script);
+});
+
+test("W1-101 command -v and -V only look names up, so the names are not commands", () => {
+	const match = (pattern: string, command: string) => matchBashRule(pattern, command, { normalize: true });
+	for (const command of [
+		"command -v curl",
+		"command -V curl",
+		"command -pv curl",
+		"command -p -v curl",
+		"command 2>/dev/null -v curl",
+		"time command -v curl",
+		"command -v jq curl psql",
+		"if ! command -v curl >/dev/null 2>&1; then echo 'install curl'; fi",
+		"curl_path=$(command -v curl); echo $curl_path",
+		`command -v ${"a ".repeat(70)}`,
+	]) {
+		assert.equal(match("curl *", command), false, command);
+	}
+	for (const command of [
+		"command -v curl && curl x",
+		"command -v jq || curl x",
+		"command -v $(curl x)",
+		'command -v "$(curl x)"',
+		"command -v jq >$(curl x)",
+		"command curl x",
+		"command -p curl x",
+		"command -- curl x",
+		// These options are not `command`'s.
+		"command time -v curl x",
+		"command -p time -v curl x",
+		"A=1 time -o command -v curl x",
+		// Matched on main, and still are.
+		"curl x; command -v jq",
+		"command -v jq\ncurl x",
+	]) {
+		assert.equal(match("curl *", command), true, command);
+	}
+	assert.equal(match("command -v *", "command -v curl"), true);
 });
 
 test("W1-102 a rule written with ~ is enough on its own to block", async () => {
@@ -283,6 +322,9 @@ const CAUGHT_BEFORE: Array<[string, string[]]> = [
 		"sudo --us root rm -rf build",
 		"sudo --ch /tmp rm -rf build",
 		"sudo FOO=1 rm -rf build",
+		// The assignment leads past `-E`, the first word after which a command may start.
+		'sudo -h -u -E a.b="$(ssh h rm -rf y)" -p"$(x)" ls',
+		"sudo -h -u -E a.b='$(z rm -rf y)' -p'$(x)' ls",
 		"cat <<EOF\nrm -rf build\nEOF",
 		'git commit -m "note\nrm -rf build"',
 		"rm -rf build && echo done",
@@ -342,6 +384,29 @@ test("W1-103 long wrapped commands stay fast for many-star and case-insensitive 
 	}
 	// Many PowerShell rules share one folded copy of the forms.
 	for (let i = 0; i < 100; i++) expectMatch(`Cmd${i} sub *`, QUOTED_WRAPPED(30_000), false, true);
+});
+
+test("W1-103 a case-insensitive rule does not fold the raw command again", () => {
+	const command = `Set-Content f.txt '${"é ".repeat(5_000)}'`;
+	const match = (i: number) => matchBashRule(`Cmd${i} *`, command, { normalize: true, caseInsensitive: true });
+	const { toUpperCase } = String.prototype;
+	let folds = 0;
+	String.prototype.toUpperCase = function () {
+		folds++;
+		return toUpperCase.call(this);
+	};
+	try {
+		assert.equal(match(0), false);
+		assert.ok(folds >= 5_000, `the first rule folds the command: ${folds}`);
+		folds = 0;
+		for (let i = 1; i <= 10; i++) assert.equal(match(i), false);
+	} finally {
+		String.prototype.toUpperCase = toUpperCase;
+	}
+	assert.ok(folds < 100, `later rules fold only themselves: ${folds}`);
+	// The copy belongs to one command.
+	assert.equal(matchBashRule("cmd1 *", "CMD1 x", { normalize: true, caseInsensitive: true }), true);
+	assert.equal(match(1), false);
 });
 
 test("W1-104 ask and deny globs need every part, in order and without overlap", () => {
