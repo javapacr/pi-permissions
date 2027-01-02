@@ -152,8 +152,7 @@ test("R2/R7 adversarial table: documented-accepted evasion (command substitution
   // `$(...)` is deliberately NOT expanded (no shell evaluation in the floor).
   // Pinned as a DECISION so an accidental "fix" that changes matching shows up.
   assert.equal(ADV_FLOOR(bashTarget("cat ~/.s$(echo sh)/id_rsa")), undefined);
-  // Same class: `..`-segments inside expanded path-like text are not normalized
-  // (`cat $USER/../u/.ssh` → `cat u/../u/.ssh` — no literal protected substring).
+  // Relative to the cwd this is /home/u/proj/u/.ssh, which is not protected.
   assert.equal(ADV_FLOOR(bashTarget("cat $USER/../u/.ssh/id_rsa")), undefined);
 });
 

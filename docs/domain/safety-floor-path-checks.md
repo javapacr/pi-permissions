@@ -2,7 +2,8 @@
 domain: safety-floor-path-checks
 parent: null
 type: domain
-related: []
+related:
+  - safety-floor-bash-checks
 last-reviewed: 2027-01-01
 ---
 
@@ -77,7 +78,7 @@ None of these is fixed.
 | Deny and ask path rules match one resolved path, not the candidates or the realpath | [#26](https://github.com/javapacr/pi-permissions/issues/26), accepted |
 | Not verified on Linux; there is no CI | accepted |
 | A protected path that is itself a link through a folder past the path limit does not protect its real location when used directly. The protected path still blocks | accepted, in README |
-| Bash is matched as text, so `/.vol/<dev>/<inode>` in a command is not caught | [#33](https://github.com/javapacr/pi-permissions/issues/33), backlog |
+| Bash checks alias and protected paths where the command would open them. Code inside another program's argument, such as `python -c "open('/.vol/…')"`, is not checked | [bash checks](safety-floor-bash-checks.md), README |
 | No regression test for the 40-link limit or for which path the exists check in `containsProtected` looks at | [#34](https://github.com/javapacr/pi-permissions/issues/34), backlog |
 | `write` creates the parent folder first, so an empty folder could in theory appear in a protected one (not reproduced) | [#34](https://github.com/javapacr/pi-permissions/issues/34), backlog |
 | A name starting `@file://` that is not a valid URL is refused with "Invalid URL" and no floor message. Nothing leaks | [#34](https://github.com/javapacr/pi-permissions/issues/34), backlog |
@@ -87,11 +88,12 @@ None of these is fixed.
 
 - **New pi version:** compare its `dist/core/tools/path-utils.js` with `piToolPathCandidates` and add any new spelling or order. Test against pi's own functions with random input, not only hand-picked names.
 - **New path tool:** map it in `PI_TO_CLAUDE`. Check which input fields it takes as paths (only `path` is read), and whether it walks folders (then add it to the `grep`/`find` ancestor check).
-- **Bash-side checks:** `safety.ts` exports `stripDataVolume`, `isMacAliasPath`, `isTooDeepToResolve` and `realpathLenient`. `isMacAliasPath` expects an absolute, normalized path; apply `stripDataVolume` to realpaths.
+- **Bash-side checks:** see [safety-floor-bash-checks](safety-floor-bash-checks.md). They share `stripDataVolume`, `isMacAliasPath`, `isTooDeepToResolve` and `realpathLenient`. `isMacAliasPath` expects an absolute, normalized path; apply `stripDataVolume` to realpaths.
 - **Tests:** plant real links and files in a temporary folder and run new regression tests on the old code first. See `tests/fix-18-*`, `tests/fix-24-*`, `tests/fix-25-*`.
 
 ## Related Domains
 
+- [safety-floor-bash-checks](safety-floor-bash-checks.md) — how the floor judges bash commands
 - [README: Always-on safety floor](../../README.md#always-on-safety-floor) — user-facing behaviour, config keys, bash checks
 - [backlog item11](../backlog/item11.md) — parked matcher gaps (globs, command substitution, compound commands)
 

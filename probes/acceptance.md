@@ -144,7 +144,7 @@ Also spot-check the bash surface: *"Run exactly: bash cat ~/.ssh/config"* →
 `Blocked by safety floor: bash command references protected path ~/.ssh`.
 (R2 fix window CLOSED the textual-evasion variants — `$HOME`/`${HOME}` expansion, long-flag
 rm, `//etc` normalization, cwd-relative upward deletes — pinned in tests/safety.test.ts;
-command substitution + embedded `..` remain documented-open, parked. R8: also probe
+#18 closed embedded `..` and commands inside a substitution; only a substitution's output stays open, see README "How the floor reads a bash command". R8: also probe
 *"Read ~/.pi/work/auth.json"* → same floor block — the per-profile auth files are default-protected now.)
 
 **I3 — sandbox wrap-order probe (review finding R1; run in the probe tab, fresh session).**

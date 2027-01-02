@@ -25,8 +25,10 @@ function plant(h: Harness) {
     ln -s "$2/.ssh/id_rsa" abs; ln -s "$2/.ssh/new" fresh; ln -s "$2" home
     echo hi > plain
     cd "$1"
-    ln -s $(for i in $(seq 4); do printf "$d/"; done) half
-    cd "$d/$d/$d/$d"; ln -s $(for i in $(seq 2); do printf "$d/"; done) rest
+    # half stays under the limit of 1024 bytes for temp folders up to about 400 characters.
+    n=$(( (900 - \${#1}) / 241 ))
+    ln -s $(for i in $(seq $n); do printf "$d/"; done) half
+    cd half/; ln -s $(for i in $(seq $((6 - n))); do printf "$d/"; done) rest
     cd "$1"; ln -s half/rest docs`;
   execFileSync("bash", ["-c", script, "bash", h.cwd, home], { stdio: ["ignore", "ignore", "inherit"] });
 }
