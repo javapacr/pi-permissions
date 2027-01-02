@@ -10,7 +10,7 @@ import { basename } from "node:path";
 import { commandIndex, commandName, readShell, SHELLS, TooComplexError, unmask, type ShellWord } from "../shell-words.ts";
 import { peeledStarts } from "./bash.ts";
 
-/** Words after a wrapper (or `-exec`s of one find) that are each read as a command start. */
+/** Words after a wrapper (or `-exec`s of one find, or commands behind stacked `rtk` and `mise exec --`) that are each read as a command start. */
 const MAX_LATER_WORDS = 64;
 
 /** Total length of all forms built for one command line, before their blanks collapse; bounds the time and memory they take. */
@@ -24,6 +24,8 @@ const WRAPPERS = new Set([
 ]);
 /** The wrappers `commandIndex` skips as prefixes. */
 const SKIPPED_WRAPPERS = new Set(["time", "command", "builtin"]);
+/** `rtk` subcommands that run their arguments as a command. Every other one is named like the command it runs. */
+const RTK_RUNNERS = new Set(["proxy", "bypass", "run", "err", "test", "summary"]);
 const FIND_EXEC = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
 /**
@@ -34,10 +36,13 @@ const FIND_EXEC = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 export function wordForms(command: string): string[] | undefined {
 	const forms: Forms = { texts: new Set(), chars: 0 };
 	try {
-		// "~" keeps `~` as a rule writes it; the real home matches absolute rules.
-		for (const home of ["~", homedir()]) {
-			for (const { words } of readShell(command, home, undefined)) {
-				if (!addSimpleCommand(forms, words)) return undefined;
+		for (const text of new Set([command, withoutRtk(command)])) {
+			forms.chars = 0;
+			// "~" keeps `~` as a rule writes it; the real home matches absolute rules.
+			for (const home of ["~", homedir()]) {
+				for (const { words } of readShell(text, home, undefined)) {
+					if (!addSimpleCommand(forms, words)) return undefined;
+				}
 			}
 		}
 	} catch (error) {
@@ -47,7 +52,17 @@ export function wordForms(command: string): string[] | undefined {
 	return [...forms.texts];
 }
 
-/** The forms of one command line, and the length of all built, repeats included. */
+/**
+ * `command` without the `rtk ` that RTK's pi extension puts before the commands
+ * in it, so rules that spell more than one command or the words before `rtk`
+ * still match: `curl * | sh` on `rtk curl x | sh`, `uv run pytest *` on `uv run
+ * rtk pytest`. Only an extra form, as it also drops a plain argument `rtk`.
+ */
+export function withoutRtk(command: string): string {
+	return command.replace(/(?<![\w./$=-])rtk[ \t]+/g, "");
+}
+
+/** The forms of one command line, and the length of all built for one text, repeats included. */
 type Forms = { texts: Set<string>; chars: number };
 
 /** False when the command is past a bound. */
@@ -78,8 +93,8 @@ function isLookup(prefix: ShellWord[]): boolean {
 
 /**
  * Add the forms of every command that `args` may start: past `sudo`/`VAR=`
- * prefixes, at `find`'s `-exec` words and at every word after a wrapper, each
- * of which may lead to more.
+ * prefixes, behind `rtk` and `mise exec --`, at `find`'s `-exec` words and at
+ * every word after a wrapper, each of which may lead to more.
  */
 function addStarts(forms: Forms, args: string[], isWrapperSkipped: boolean): boolean {
 	if (isWrapperSkipped && args.length > MAX_LATER_WORDS) return false;
@@ -87,6 +102,7 @@ function addStarts(forms: Forms, args: string[], isWrapperSkipped: boolean): boo
 	const seen = new Set<number>();
 	// Peeling is transitive, so what one peel reached needs none of its own.
 	const peeled = new Set<number>();
+	let prefixed = 0;
 	// The loop also visits what it appends to `pending`.
 	for (const at of pending) {
 		if (seen.has(at)) continue;
@@ -109,12 +125,42 @@ function addStarts(forms: Forms, args: string[], isWrapperSkipped: boolean): boo
 				pending.push(i + 1);
 			}
 		}
+		for (const start of prefixedStarts(args, at)) {
+			if (++prefixed > MAX_LATER_WORDS) return false;
+			pending.push(start);
+		}
 		if (WRAPPERS.has(name)) {
 			if (args.length - 1 - at > MAX_LATER_WORDS) return false;
 			for (let i = at + 1; i < args.length; i++) pending.push(i);
 		}
 	}
 	return true;
+}
+
+/**
+ * Where the command behind `rtk` or `mise exec … --` at `args[at]` may start.
+ * Not every later word, as after a {@link WRAPPERS} word: RTK's pi extension
+ * puts `rtk` before ordinary commands, so `rtk grep curl src` must not match
+ * `curl *`. `programIndex` is stricter, as the floor may not skip a word it is
+ * unsure of; here a wrong start only adds a form.
+ */
+function prefixedStarts(args: string[], at: number): number[] {
+	const name = commandName(args[at]!);
+	const starts: number[] = [];
+	if (name === "rtk") {
+		const afterOptions = (from: number): number => {
+			let i = from;
+			while (args[i]?.startsWith("-")) i += args[i] === "--shell" ? 2 : 1;
+			return i;
+		};
+		const first = afterOptions(at + 1);
+		starts.push(first);
+		if (RTK_RUNNERS.has(args[first] ?? "")) starts.push(afterOptions(first + 1));
+	} else if (name === "mise") {
+		const end = args.findIndex((arg, i) => i > at && /^(?:--|-c|--command)$/.test(arg));
+		if (args.slice(at + 1, Math.max(end, 0)).some((arg) => arg === "exec" || arg === "x")) starts.push(end + 1);
+	}
+	return starts.filter((start) => start < args.length);
 }
 
 /**

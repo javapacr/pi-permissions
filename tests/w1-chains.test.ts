@@ -199,6 +199,102 @@ test("W1-101 command -v and -V only look names up, so the names are not commands
 	assert.equal(match("command -v *", "command -v curl"), true);
 });
 
+const PREFIXED: Array<[string, string]> = [
+	["gh pr merge *", "rtk gh pr merge 5"],
+	["curl *", "rtk proxy curl https://x"],
+	["curl *", "rtk bypass curl https://x"],
+	["rm -rf *", "mise exec -- rm -rf y"],
+	["rm -rf *", "mise x node@22 -- rm -rf y"],
+	["rm -rf *", "mise x node@22 npm:a@1 -- rm -rf y"],
+	["rm -rf *", "mise -C d exec -j 2 -- rm -rf y"],
+	["rm -rf *", "mise x -c 'rm -rf y'"],
+	// Prefixes stack, and go with chains, wrappers, paths and `rm` flags.
+	["rm -rf *", "rtk mise exec -- rm -rf y"],
+	["rm -rf *", "mise exec -- rtk proxy rm -rf y"],
+	["rm -rf *", "cd x && rtk rm -fr y"],
+	["rm -rf *", "A=1 rtk rm -rf y"],
+	["rm -rf *", "sudo rtk rm -rf y"],
+	["rm -rf *", "rtk sudo -u root rm -rf y"],
+	["rm -rf *", "env rtk rm -rf y"],
+	["rm -rf *", "rtk env A=1 rm -rf y"],
+	["rm -rf *", "rtk bash -c 'cd x && rm -rf y'"],
+	["rm -rf *", "rtk find . -exec rm -rf {} +"],
+	["rm -rf *", "/opt/homebrew/bin/rtk /bin/rm -rf y"],
+	["rm -rf *", "/opt/homebrew/bin/mise exec -- /bin/rm -rf y"],
+	["rm -rf *", "rtk 2>/dev/null rm -rf y"],
+	// rtk's own options, and its subcommands that run a command.
+	["rm -rf *", "rtk -v --skip-env rm -rf y"],
+	["rm -rf *", "rtk proxy --skip-env rm -rf y"],
+	["rm -rf *", "rtk proxy -- rm -rf y"],
+	["rm -rf *", "rtk run rm -rf y"],
+	["rm -rf *", "rtk run -c 'rm -rf y'"],
+	["rm -rf *", "rtk err rm -rf y"],
+	["rm -rf *", "rtk summary rm -rf y"],
+	["rm -rf *", "rtk test --shell sh 'rm -rf y'"],
+	// Rules that spell more than one command, quotes, or the words before `rtk`.
+	["curl * | sh", "rtk curl https://x | sh"],
+	["cd * && git push *", "cd x && rtk git push origin"],
+	['git commit -m "wip*', 'rtk git commit -m "wip 1"'],
+	["uv run pytest *", "uv run rtk pytest -x"],
+	["uv run pytest *", "cd x && uv run rtk pytest -x"],
+	["timeout 5 git push *", "timeout 5 rtk git push origin"],
+	["A=1 git push *", "A=1 rtk git push origin"],
+	["rtk test *", "rtk test rm -rf y"],
+	["test *", "rtk test x"],
+];
+
+test("#51: ask and deny rules match behind rtk and mise exec, allow rules do not", async () => {
+	for (const [pattern, command] of PREFIXED) {
+		assert.equal(matchBashRule(pattern, command, { normalize: true }), true, `${pattern} <- ${command}`);
+		if (!command.startsWith(pattern.slice(0, -1))) assert.equal(matchBashRule(pattern, command), false, `allow: ${pattern} <- ${command}`);
+	}
+	const permissions = { ask: ["Bash(gh pr merge *)"], deny: ["Bash(rm -rf *)", "Bash(curl *)"] };
+	await withHarness({ flags: BYPASS, userConfig: { ...NO_SEEDS, permissions } }, async (h) => {
+		await h.sessionStart();
+		await assertPrompts(h, ["rtk gh pr merge 5", "cd x && rtk gh pr merge 5"]);
+		for (const command of ["rtk proxy curl https://x", "mise exec -- rm -rf y"]) {
+			assert.equal((await h.toolCall("bash", bash(command)))?.block, true, command);
+		}
+	});
+});
+
+test("#51: words that rtk and mise only pass on are not commands", () => {
+	const ordinary: Array<[string, string]> = [
+		["curl *", "rtk grep -rn curl src"],
+		["curl *", "rtk proxy rg curl src"],
+		["curl *", "rtk git log --grep curl x"],
+		["curl *", "echo rtk curl x"],
+		["curl *", "rtk"],
+		["curl *", "rtk -v"],
+		["curl *", "rtk proxy"],
+		["rm -rf *", 'rtk git commit -m "stop using rm -rf"'],
+		["rm -rf *", "rtk rg 'rm -rf' docs"],
+		["rm -rf *", "mise exec -- rg 'rm -rf' docs"],
+		["rm -rf *", "mise run clean -- rm -rf y"],
+		["curl *", "mise use curl"],
+		["curl *", "mise exec curl@8"],
+		["curl *", "mise exec -- echo curl x"],
+		["gh pr merge *", `rtk git add ${"a ".repeat(500)}`],
+		["gh pr merge *", `mise exec -- eslint ${"a ".repeat(500)}`],
+	];
+	for (const [pattern, command] of ordinary) {
+		assert.equal(matchBashRule(pattern, command, { normalize: true }), false, `${pattern} <- ${command}`);
+	}
+	// RTK runs the same command under another name: a known limit.
+	assert.equal(matchBashRule("cat *", "rtk read f", { normalize: true }), false);
+});
+
+test("#51: long runs of rtk and mise prefixes stay fast and match once too complex", () => {
+	const start = performance.now();
+	for (const prefix of ["rtk ", "rtk proxy ", "mise x -- ", "rtk mise x -- "]) {
+		assert.equal(matchBashRule("rm -rf *", `${prefix.repeat(20)}ls`, { normalize: true }), false, prefix);
+		assert.equal(matchBashRule("rm -rf *", `${prefix.repeat(20)}rm -rf y`, { normalize: true }), true, prefix);
+		assert.equal(matchBashRule("rm -rf *", `${prefix.repeat(5_000)}ls`, { normalize: true }), true, prefix);
+	}
+	const took = performance.now() - start;
+	assert.ok(took < 3000, `${took.toFixed(0)}ms`);
+});
+
 test("W1-102 a rule written with ~ is enough on its own to block", async () => {
 	const userConfig = { ...NO_SEEDS, permissions: { deny: ["Bash(rm -rf ~/x)"] } };
 	await withHarness({ flags: BYPASS, userConfig }, async (h) => {
