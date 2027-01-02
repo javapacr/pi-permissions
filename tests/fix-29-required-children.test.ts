@@ -120,6 +120,28 @@ test("#29 listed after pi-subagents, it has the rules ready when that one resume
   });
 });
 
+test("#29 a command or delegated start before its session_start gets the guard too", async () => {
+  for (const event of ["subagent:slash:started", "prompt-template:subagent:started"]) {
+    await withHarness(late, async (h) => {
+      await h.subagentsReady();
+      await h.subagentsStarted(event);
+      assert.ok(registry().has(h.sessionId), event);
+    });
+  }
+});
+
+test("#29 after /reload another extension can register before this one", async () => {
+  await withHarness({ session: { id: "reloaded" } }, async (h) => {
+    await h.sessionStart();
+    await h.shutdown();
+    assert.ok(registry().has("reloaded"));
+    await withHarness({ session: { id: "reloaded" } }, async (again) => {
+      await again.boot(); // extensions load before any session_start
+      assert.equal(registry().has("reloaded"), false);
+    });
+  });
+});
+
 test("#29 an extension between the two can still register its own guard, with or without this one", async () => {
   for (const both of [true, false]) {
     await withHarness(late, async (h) => {

@@ -131,7 +131,8 @@ const FREE_PI_TOOLS = new Set(["todo", "ask_user_question"]);
 
 /** pi-subagents' announcement that it has bound a session (its docs, "In-process event-bus RPC"). */
 const SUBAGENTS_READY = "subagents:rpc:v1:ready";
-const SUBAGENTS_STARTED = "subagent:async-started";
+/** What it emits before the first child of a workflow, of `/run`, and of another extension's delegated start. */
+const SUBAGENTS_STARTED = ["subagent:async-started", "subagent:slash:started", "prompt-template:subagent:started"];
 const ACTIVE_AGENTS = /<active_agent name="[^"]*"\/>/g;
 /** Opens pi-subagents' editor first and runs in the foreground. */
 const clarifies = (input: Record<string, unknown> | undefined) =>
@@ -177,6 +178,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   const boundModes = readBoundModes();
   /** Identifies this session among those publishing a policy in this process; a child's own process has no parent to restore. */
   const session = ownProcessChild ? undefined : Symbol("session");
+  // What an ended session left goes before any extension's session_start, so that another one can register on /reload.
+  if (!isChild && spawnPolicy?.pid !== process.pid) {
+    releaseEndedSessions();
+    dropEndedPolicies();
+  }
   // Strict until session_start: pi-subagents can auto-resume a workflow before our handler has run.
   if (!isChild && spawnPolicy?.pid !== process.pid) publishSpawnPolicy({ mode: "default", agentModes: {} }, session);
   const envAgentName = process.env[CHILD_AGENT_ENV]?.trim() || undefined;
@@ -503,7 +509,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   /**
    * pi-subagents resumes interrupted workflows soon after its own session_start,
    * which comes before this one when it is listed first. It announces the
-   * session then, and each workflow before its first child: the rules load at
+   * session then, and each start before its first child: the rules load at
    * the former and the guard registers at the latter. Not sooner, because
    * another extension's session_start may be about to register its own.
    */
@@ -523,14 +529,15 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       announced = { id: ref.id, loaded: load(), register: prepareRequirement(pi) };
       for (const promise of [announced.loaded, announced.register]) promise.catch(() => {}); // session_start runs into the same
     });
-    pi.events?.on(SUBAGENTS_STARTED, async () => {
+    const onStarted = async () => {
       const at = announced;
       if (!at) return;
       const register = await at.register;
       if (announced !== at || registeredFor === at.id) return;
       requirement = register(at.id);
       registeredFor = at.id;
-    });
+    };
+    for (const event of SUBAGENTS_STARTED) pi.events?.on(event, onStarted);
   }
 
   pi.on("session_start", async (_event, ctx: UiContext & { getSystemPrompt?: () => string }) => {

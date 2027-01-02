@@ -184,9 +184,9 @@ export function boot(opts: HarnessOptions = {}) {
       listeners.get("subagents:rpc:v1:ready")!({ session: { cwd, sessionId: id, sessionFile: opts.session?.file ?? null } });
     },
     /** pi-subagents starts a background run or a workflow. */
-    subagentsStarted: async () => {
+    subagentsStarted: async (event = "subagent:async-started") => {
       await ensureBooted();
-      await listeners.get("subagent:async-started")!({});
+      await listeners.get(event)!({});
     },
     shutdown: async () => {
       await handlers.get("session_shutdown")!({}, makeCtx(false));
