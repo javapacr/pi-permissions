@@ -45,7 +45,7 @@ Two environment variables carry policies, so background runners inherit them:
 - `PI_PERMISSIONS_SPAWN_POLICY` holds one policy for a whole process. Top-level sessions and every `index.ts` copy publish there.
 - `PI_PERMISSIONS_SESSION_POLICIES` holds one policy per session, by session file. A child finds its own parent there by `parentSession` in its header (`findParentPolicy`).
 
-A foreground child's guard publishes only in the second, and only once it starts an agent. In the shared one its mode would limit its parent's other children: a resume, a schedule tick, or any later start in a runner process. For the guard the parent's own policy counts alone. For `index.ts` copies it only tightens what the shared one says, so they are never looser than before #29.
+The guard publishes only in the second, and only once its child starts an agent. It cannot tell a foreground child in a runner process from a background one: both have `PI_SUBAGENT_CHILD=1`. In the shared one its mode would limit its parent's other children: a resume, a schedule tick, or any later start in a runner process. For the guard the parent's own policy counts alone. For `index.ts` copies it only tightens what the shared one says, so they are never looser than before #29.
 
 Without session files (`--no-session`) a foreground child takes the strictest policy among the sessions that have none and started an agent.
 

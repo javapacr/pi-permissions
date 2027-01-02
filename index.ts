@@ -330,8 +330,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    */
   const findParentPolicy = (ctx: UiContext) => {
     const file = ctx.sessionManager?.getHeader?.()?.parentSession;
-    // Without a file it may be any session that has none; only a foreground child is surely started by one of them.
-    const parent = file || (required && !ownProcessChild) ? sessionPolicy(file) : undefined;
+    // Without a file it may be any session that has none.
+    const parent = file || required ? sessionPolicy(file) : undefined;
     if (!parent) return;
     handed = handed && !(required && file) ? strictestPolicy(handed, parent) : parent;
     inheritedMode = strictestMode(bindingMode, handed.mode);
@@ -395,7 +395,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const started = startedAgents();
     setSessionPolicy(self, { mode: childMode, agentModes: strictestModes(configAgentModes(childrenKeys), handed?.agentModes), ...started, ...agentPolicy() });
     // The guard's children find that one. In the shared one it would limit its parent's other children.
-    if (required && !ownProcessChild) return;
+    if (required) return;
     const current = readSpawnPolicy();
     if (current?.pid === process.pid && process.env[SPAWN_POLICY_ENV] !== published) foreign = current;
     const shared = strictestMode(childMode, foreign?.mode)!;
@@ -546,7 +546,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     }
     refusal = refusingRule(handed, childAgentName);
     lookups.clear();
-    if (!required || ownProcessChild) publishChildPolicy(); // else once it starts an agent
+    if (!required) publishChildPolicy(); // the guard: once it starts an agent
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
