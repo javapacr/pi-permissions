@@ -22,8 +22,8 @@ How modes, rules and the safety floor reach a subagent, whatever started it. Wha
 `requireInChildren` (`required.ts`) registers `guard.ts` for the session with pi-subagents. pi-subagents snapshots that list per launch, passes it on to nested and resumed children, and refuses a start when the file fails to load or its `session_start` throws.
 
 - pi-subagents is found by the files that registered its tools and commands, and the function is resolved from that package. A bare import does not resolve between two git installs.
-- **Start:** pi runs `session_start` handlers in load order and waits for each. Listed first, pi-subagents would resume workflows before this extension's turn. It emits `subagents:rpc:v1:ready` with the session's id from its own handler, and the extension registers, loads the rules and publishes at that event.
-- **End:** the registration is disposed when the next session in the process starts (`releaseLater`), and the policy is dropped by a publish at least a minute later (`endSessionPolicy`).
+- **Start:** pi runs `session_start` handlers in load order and waits for each. Listed first, pi-subagents would resume workflows before this extension's turn. It emits two events from there: `subagents:rpc:v1:ready` with the session, where the rules load and the policy is published, and `subagent:async-started` before a workflow's first child, where the guard is registered. Registering at the first would take the one registration from an extension listed between the two.
+- **End:** pi-subagents may stop its workflows only after this extension's `session_shutdown`. A top-level session's registration and policy therefore stay until the next one in the process starts (`releaseEndedSessions`, `dropEndedPolicies`).
 - `requireForAllRunners` is not set. It would refuse external runners and children placed with `machine`. That decision is open in [#29](https://github.com/javapacr/pi-permissions/issues/29); the one place to set it is the `register` call in `required.ts`.
 - A failed registration becomes `Requirement.problem`. `unguarded` turns it into a block for starts that can run in the foreground.
 
@@ -87,7 +87,7 @@ The child knows only its real name, and the call may have used another. `agentNa
 - No start is looser than before.
 - A failure to register blocks foreground starts and is reported. It never passes silently.
 - The guard, the rules and the mode are in place before pi-subagents resumes a workflow, in either load order. An old pi-subagents without the ready event gets a warning instead (`lateWarning`).
-- A session's registration and policy outlive its `session_shutdown`, because pi-subagents may stop its workflows only after that handler.
+- A child that starts while its session ends is guarded. A child resumed later follows the session that resumes it, not the ended one.
 - A foreground child does not change what its parent's other children get.
 
 **Decisions**

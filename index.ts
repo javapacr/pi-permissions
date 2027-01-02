@@ -91,6 +91,8 @@ import {
   refusingRule,
   sessionPolicy,
   setSessionPolicy,
+  dropEndedPolicies,
+  dropSessionPolicy,
   endSessionPolicy,
   strictestPolicy,
   mergeNames,
@@ -107,7 +109,7 @@ import {
   type SessionRef,
   type SpawnPolicy,
 } from "./spawn.ts";
-import { isRunning, lateWarning, markRunning, releaseEndedSessions, releaseLater, requireInChildren, unguardedReason, unguardedWarning, unmarkRunning, type Requirement } from "./required.ts";
+import { isRunning, lateWarning, markRunning, releaseEndedSessions, releaseLater, prepareRequirement, unguardedReason, unguardedWarning, unmarkRunning, type Requirement } from "./required.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 
 /** `from`: the directory of the session that starts the agent; `cwd`: the one the agent runs in. */
@@ -129,6 +131,7 @@ const FREE_PI_TOOLS = new Set(["todo", "ask_user_question"]);
 
 /** pi-subagents' announcement that it has bound a session (its docs, "In-process event-bus RPC"). */
 const SUBAGENTS_READY = "subagents:rpc:v1:ready";
+const SUBAGENTS_STARTED = "subagent:async-started";
 const ACTIVE_AGENTS = /<active_agent name="[^"]*"\/>/g;
 /** Opens pi-subagents' editor first and runs in the foreground. */
 const clarifies = (input: Record<string, unknown> | undefined) =>
@@ -487,34 +490,46 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     }
   };
 
-  /** Ready for children before anything else starts one. */
   const registerGuard = async (id: string) => {
+    const register = await prepareRequirement(pi);
     releaseEndedSessions();
-    requirement.registration?.dispose(); // pi can send session_start twice for one session
-    requirement = {};
-    requirement = await requireInChildren(pi, id);
+    dropEndedPolicies();
+    if (requirement.registration && registeredFor === id) return; // also when pi sends session_start twice
+    requirement.registration?.dispose();
+    requirement = register(id);
+    registeredFor = id;
   };
+  let registeredFor: string | undefined;
   /**
    * pi-subagents resumes interrupted workflows soon after its own session_start,
    * which comes before this one when it is listed first. It announces the
-   * session then, so the rules and the guard are in place in time.
+   * session then, and each workflow before its first child: the rules load at
+   * the former and the guard registers at the latter. Not sooner, because
+   * another extension's session_start may be about to register its own.
    */
-  let early: { id: string; done: Promise<void> } | undefined;
+  let announced: { id: string; loaded: Promise<unknown>; register: Promise<(id: string) => Requirement> } | undefined;
   if (!isChild) {
     pi.events?.on(SUBAGENTS_READY, (data) => {
       const at = (data as { session?: { cwd?: unknown; sessionId?: unknown; sessionFile?: unknown } } | undefined)?.session;
       if (isChild || typeof at?.sessionId !== "string" || typeof at.cwd !== "string" || self.id === at.sessionId) return;
       const ref = { id: at.sessionId, ...(typeof at.sessionFile === "string" ? { file: at.sessionFile } : {}) };
       const cwd = resolve(at.cwd);
-      const done = (async () => {
-        const registered = registerGuard(ref.id);
+      const load = async () => {
         resolveStartupMode(await reloadState(cwd), () => {});
+        if (announced?.id !== ref.id) return; // session_start has done this
         self = ref;
         publishParentPolicy();
-        await registered;
-      })();
-      done.catch(() => {}); // session_start reports it
-      early = { id: ref.id, done };
+      };
+      announced = { id: ref.id, loaded: load(), register: prepareRequirement(pi) };
+      for (const promise of [announced.loaded, announced.register]) promise.catch(() => {}); // session_start runs into the same
+    });
+    pi.events?.on(SUBAGENTS_STARTED, async () => {
+      const at = announced;
+      if (!at) return;
+      const register = await at.register;
+      if (announced !== at || registeredFor === at.id) return;
+      requirement = register(at.id);
+      registeredFor = at.id;
     });
   }
 
@@ -524,9 +539,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     let onTime = false;
     if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(systemPrompt)) isChild = true;
     if (!isChild) {
-      onTime = early?.id === sessionId(ctx);
-      await (onTime ? early!.done : registerGuard(sessionId(ctx)));
-      early = undefined;
+      onTime = announced?.id === sessionId(ctx);
+      await announced?.loaded.catch(() => {}); // or it would publish after this
+      await registerGuard(sessionId(ctx));
+      announced = undefined;
     }
     const loaded = await reloadState(cwd);
     cache.clear();
@@ -588,8 +604,9 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   pi.on("session_shutdown", async (_event, ctx) => {
     watcher.stop();
     unmarkRunning(required ? "guard" : "index", sessionId(ctx));
-    // pi-subagents may stop its workflows only after this handler, so what their children need stays for a while.
-    if (!standsBy(ctx)) endSessionPolicy(self);
+    // pi-subagents may stop its workflows only after this handler, so what their children need stays until the next session.
+    if (!isChild) endSessionPolicy(self);
+    else if (!standsBy(ctx)) dropSessionPolicy(self);
     if (requirement.registration) releaseLater(requirement.registration);
     if (session) (isChild ? withdrawSpawnPolicy : clearSpawnPolicy)(session);
   });

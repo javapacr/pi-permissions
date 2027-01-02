@@ -190,34 +190,40 @@ function sessionPolicies(): Record<string, Handed> {
 export type SessionRef = { id: string; file?: string | undefined };
 
 const nameOf = ({ id, file }: SessionRef) => file ?? FILELESS + id;
-/** When sessions of this process ended, by the same names. */
-const ended = (): Map<string, number> => {
-  const store = globalThis as { [key: symbol]: Map<string, number> | undefined };
-  return store[Symbol.for("pi-permissions.ended-sessions")] ??= new Map();
+/** The top-level sessions of this process that ended, by the same names. */
+const ended = (): Set<string> => {
+  const store = globalThis as { [key: symbol]: Set<string> | undefined };
+  return store[Symbol.for("pi-permissions.ended-sessions")] ??= new Set();
 };
-/** pi-subagents gives the children of an ending session five seconds; other extensions' shutdown comes on top. */
-const KEEP_MS = 60_000;
+
+function publishSessionPolicies(): void {
+  const all = sessionPolicies();
+  if (Object.keys(all).length > 0) process.env[SESSION_POLICIES_ENV] = JSON.stringify(all);
+  else delete process.env[SESSION_POLICIES_ENV];
+}
 
 export function setSessionPolicy(session: SessionRef, policy: Handed): void {
-  const all = sessionPolicies();
-  const name = nameOf(session);
-  ended().delete(name);
-  for (const [old, at] of ended()) {
-    if (Date.now() - at < KEEP_MS) continue;
-    ended().delete(old);
-    delete all[old];
-  }
-  all[name] = policy;
-  process.env[SESSION_POLICIES_ENV] = JSON.stringify(all);
+  ended().delete(nameOf(session));
+  sessionPolicies()[nameOf(session)] = policy;
+  publishSessionPolicies();
 }
 
-/** The session ends. A child it is still starting finds its policy for a while; a later publish removes it. */
-export function endSessionPolicy(session: SessionRef): void {
-  const name = nameOf(session);
-  if (Object.hasOwn(sessionPolicies(), name) && !ended().has(name)) ended().set(name, Date.now());
+export function dropSessionPolicy(session: SessionRef): void {
+  delete sessionPolicies()[nameOf(session)];
+  publishSessionPolicies();
 }
 
-/** The policy of the session with this file; without a file the strictest of the sessions that have none, with the approvals of all. */
+/** A top-level session ends: a child it is still starting finds its policy until the next session starts. */
+export const endSessionPolicy = (session: SessionRef) => void ended().add(nameOf(session));
+
+/** The next top-level session starts: a child of an ended one that it resumes gets the new session's policy. */
+export function dropEndedPolicies(): void {
+  for (const name of ended()) delete sessionPolicies()[name];
+  ended().clear();
+  publishSessionPolicies();
+}
+
+/** The policy of the session with this file; without a file the strictest of the sessions that have none, with the approvals of the first, the top-level one. */
 export function sessionPolicy(file: string | undefined): Handed | undefined {
   const all = sessionPolicies();
   if (file) return all[file];
@@ -225,11 +231,8 @@ export function sessionPolicy(file: string | undefined): Handed | undefined {
   const running = fileless.filter((name) => !ended().has(name));
   return (running.length > 0 ? running : fileless).map((name) => all[name]!).reduce<Handed | undefined>((strictest, policy) => (strictest ? {
     ...strictestPolicy(strictest, policy),
-    ...answeredOf({
-      answered: [...new Set([...(strictest.answered ?? []), ...(policy.answered ?? [])])],
-      answeredUntraced: strictest.answeredUntraced || policy.answeredUntraced,
-      answeredWorkflow: strictest.answeredWorkflow || policy.answeredWorkflow,
-    }),
+    answered: undefined, answeredUntraced: undefined, answeredWorkflow: undefined,
+    ...answeredOf(strictest),
   } : policy), undefined);
 }
 

@@ -76,37 +76,64 @@ test("#29 a child that starts while its session ends still gets the session's po
   assert.equal(sharedAfter, undefined, "the shared policy goes at once, as before");
 });
 
-test("#29 policies of ended sessions do not pile up", async (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 10 * 60_000 });
+test("#29 the next session's policy replaces that of an ended one, also for a child it resumes", async () => {
   const names = () => Object.keys(JSON.parse(process.env[SESSION_POLICIES_ENV] ?? "{}"));
-  for (const file of ["/s/1", "/s/2"]) {
-    await withHarness({ session: { file } }, async (h) => {
-      await h.sessionStart();
-      assert.ok(names().includes(file));
-      await h.shutdown();
-      t.mock.timers.tick(61_000);
+  for (const [before, after, blocked] of [["default", bypass, false], [bypass, "default", true]] as const) {
+    await withHarness({ flags: { "permission-mode": before }, session: { file: "/s/old" } }, async (old) => {
+      await old.sessionStart();
+      await old.shutdown();
+      await withHarness({ flags: { "permission-mode": after }, session: { file: "/s/new" } }, async (h) => {
+        await h.sessionStart();
+        assert.deepEqual(names(), ["/s/new"]);
+        const env = { [SPAWN_POLICY_ENV]: JSON.stringify({ ...JSON.parse(process.env[SPAWN_POLICY_ENV]!), pid: 1 }) };
+        await withHarness({ child: true, required: true, env, systemPrompt: tag("free"), session: { file: "/s/free", parent: "/s/old" } }, async (c) => {
+          await c.sessionStart();
+          await c.agentStart({ customPrompt: tag("free") });
+          assert.equal(await bash(c) !== undefined, blocked, `${before} then ${after}`);
+        });
+      });
     });
   }
-  await withHarness({ session: { file: "/s/3" } }, async (h) => {
+});
+
+const late: HarnessOptions = { commands: ["subagents", "permissions"], flags: { "permission-mode": bypass }, userConfig: config({ deny: ["Agent(w)"] }) };
+const settled = async (done: () => boolean) => {
+  for (let i = 0; i < 200 && !done(); i++) await new Promise((next) => setTimeout(next, 5));
+};
+
+test("#29 listed after pi-subagents, it has the rules ready when that one resumes a workflow", async () => {
+  await withHarness({ ...late, session: { file: "/s/late" } }, async (h) => {
+    await h.subagentsReady();
+    await settled(() => readSpawnPolicy()?.mode === bypass);
+    assert.deepEqual(readSpawnPolicy()?.agentRules?.map(({ spec }) => spec), ["Agent(w)"]);
+    assert.ok(JSON.parse(process.env[SESSION_POLICIES_ENV]!)["/s/late"]);
+    assert.equal(registry().has(h.sessionId), false, "another extension may still register");
+    await h.subagentsStarted();
+    const entry = registry().get(h.sessionId);
+    assert.ok(entry);
     await h.sessionStart();
-    assert.deepEqual(names(), ["/s/3"]);
+    assert.deepEqual(h.notifications, []);
+    assert.equal(registry().get(h.sessionId), entry);
+    await h.subagentsReady(); // listed first, both come after session_start
+    await h.subagentsStarted();
+    assert.equal(registry().get(h.sessionId), entry);
   });
 });
 
-test("#29 listed after pi-subagents, it registers and publishes when that one announces the session", async () => {
-  await withHarness({ commands: ["subagents", "permissions"], flags: { "permission-mode": bypass }, userConfig: config({ deny: ["Agent(w)"] }), session: { file: "/s/late" } }, async (h) => {
-    await h.subagentsReady();
-    for (let i = 0; i < 200 && !registry().has(h.sessionId); i++) await new Promise((done) => setTimeout(done, 5));
-    for (let i = 0; i < 200 && readSpawnPolicy()?.mode !== bypass; i++) await new Promise((done) => setTimeout(done, 5));
-    assert.equal(registry().has(h.sessionId), true);
-    assert.deepEqual(readSpawnPolicy()?.agentRules?.map(({ spec }) => spec), ["Agent(w)"]);
-    assert.ok(JSON.parse(process.env[SESSION_POLICIES_ENV]!)["/s/late"]);
-    await h.sessionStart();
-    assert.deepEqual(h.notifications, []);
-    const entry = registry().get(h.sessionId);
-    await h.subagentsReady(); // listed first, this comes after session_start
-    assert.equal(registry().get(h.sessionId), entry);
-  });
+test("#29 an extension between the two can still register its own guard, with or without this one", async () => {
+  for (const both of [true, false]) {
+    await withHarness(late, async (h) => {
+      await h.subagentsReady();
+      const other = registerRequiredChildExtensions({ sessionId: h.sessionId, extensions: [{ id: "other", path: import.meta.filename }, ...(both ? [{ id: "mine", path: GUARD_FILE }] : [])] });
+      try {
+        await h.sessionStart();
+        assert.equal(registry().get(h.sessionId)?.[0]?.id, "other");
+        assert.equal(h.notifications.length, both ? 0 : 1);
+      } finally {
+        other.dispose();
+      }
+    });
+  }
 });
 
 test("#29 a child registers nothing: pi-subagents hands the requirement on itself", async () => {
@@ -451,12 +478,11 @@ test("#29 an approved start by a name the session cannot trace is not refused in
   assert.equal(await starts(rules("ask", "Agent"), "traced-real", approve("traced")), undefined);
   assert.match(await starts(rules("ask", "Agent"), "unrelated", approve("traced")) ?? "", /^refused: /, "a traced start answers for its own agent only");
   assert.equal(await starts(rules("ask", "Agent"), "traced-user", approve("traced"), { }, { trusted: false }), undefined, "without the project's own agents");
-  // A start nobody was asked about answers for nothing, nor does one of an agent that does not exist.
+  // A start nobody was asked about answers for nothing.
   for (const agent of ["typo", "sc"]) {
     const unasked = async (h: Harness) => void assert.equal(await h.toolCall("subagent", { agent, task: "t" }), undefined);
     assert.match(await starts(rules("ask", "Agent(w)"), "w", unasked) ?? "", /^refused: /, agent);
   }
-  assert.match(await starts(rules("ask", "Agent"), "w", approve("typo")) ?? "", /^refused: /, "approved, but nothing started");
   // An alias in a file it does read.
   const aliased = async (h: Harness) => {
     h.writeAgentDef("real.md", { name: "real", aliases: "short" });

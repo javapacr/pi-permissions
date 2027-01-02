@@ -29,7 +29,7 @@ export type Requirement = {
   agentNamed?: (agent: string, cwd: string, projectTrusted: boolean | undefined) => Promise<string | undefined>;
 };
 type Preflight = {
-  resolveSubagentLaunchContract?: (input: { agent: string; cwd: string; projectTrusted?: boolean }) => Promise<{ ok: boolean; code?: string; contract?: { agent?: { name?: unknown } } }>;
+  resolveSubagentLaunchContract?: (input: { agent: string; cwd: string; projectTrusted?: boolean }) => Promise<{ ok: boolean; contract?: { agent?: { name?: unknown } } }>;
 };
 
 /** Whether the registration another extension made for this session names this extension too. */
@@ -54,18 +54,17 @@ function findSubagents(pi: ExtensionAPI): { dir?: string; copied?: boolean } {
   return { copied: tools.some(({ name }) => name === LAUNCH_TOOL || name === WORKFLOW_TOOL) || commands.some(({ name }) => name === "subagents-doctor") };
 }
 
-/** Empty when pi-subagents is not installed: then there are no children. */
-export async function requireInChildren(pi: ExtensionAPI, sessionId: string): Promise<Requirement> {
+/** Loads pi-subagents' registration; the function it returns registers at once. The result is empty without pi-subagents: then there are no children. */
+export async function prepareRequirement(pi: ExtensionAPI): Promise<(sessionId: string) => Requirement> {
   const { dir, copied } = findSubagents(pi);
   // Another extension's `subagent` tool is not this one's business; a renamed copy of pi-subagents is.
-  if (!dir) return copied ? { problem: "its tools do not come from a package named pi-subagents" } : {};
+  if (!dir) return () => (copied ? { problem: "its tools do not come from a package named pi-subagents" } : {});
   // Resolved from its own package: a bare import finds nothing from another git install.
   const load = async (name: string) => await import(pathToFileURL(createRequire(join(dir, "package.json")).resolve(`pi-subagents/${name}`)).href) as unknown;
   const agentNamed: Requirement["agentNamed"] = async (agent, cwd, projectTrusted) => {
     try {
       // pi-subagents leaves out the agents of a project that is not trusted.
       const result = await (await load("preflight") as Preflight).resolveSubagentLaunchContract?.({ agent, cwd, ...(projectTrusted === undefined ? {} : { projectTrusted }) });
-      if (result?.code === "missing_agent") return agent; // nothing starts
       const name = result?.contract?.agent?.name;
       return typeof name === "string" ? name : undefined;
     } catch {
@@ -77,18 +76,21 @@ export async function requireInChildren(pi: ExtensionAPI, sessionId: string): Pr
     register = (await load("required-child-extensions") as RequiredExtensions).registerRequiredChildExtensions;
     if (typeof register !== "function") throw new Error("registerRequiredChildExtensions is missing");
   } catch (error) {
-    return { problem: `the pi-subagents in ${dir} cannot load it there (${messageOf(error)}); update pi-subagents and restart pi` };
+    const problem = `the pi-subagents in ${dir} cannot load it there (${messageOf(error)}); update pi-subagents and restart pi`;
+    return () => ({ problem });
   }
-  try {
-    return { agentNamed, registration: register({ sessionId, extensions: [{ id: ID, path: GUARD_FILE }] }) };
-  } catch (error) {
-    if (heldByAnother(sessionId)) return { agentNamed };
-    return {
-      agentNamed,
-      problem: `it could not be registered for them (${messageOf(error)}). If another extension registers required child extensions, `
-        + `add ${GUARD_FILE} to its list, load it before pi-permissions, and restart pi`,
-    };
-  }
+  return (sessionId) => {
+    try {
+      return { agentNamed, registration: register({ sessionId, extensions: [{ id: ID, path: GUARD_FILE }] }) };
+    } catch (error) {
+      if (heldByAnother(sessionId)) return { agentNamed };
+      return {
+        agentNamed,
+        problem: `it could not be registered for them (${messageOf(error)}). If another extension registers required child extensions, `
+          + `add ${GUARD_FILE} to its list, load it before pi-permissions, and restart pi`,
+      };
+    }
+  };
 }
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n")[0];
