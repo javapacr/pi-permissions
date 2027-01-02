@@ -54,12 +54,12 @@ export function wordForms(command: string): string[] | undefined {
 
 /**
  * `command` without the `rtk ` that RTK's pi extension puts before the commands
- * in it, so rules that spell more than one command or the words before `rtk`
+ * in it, and without `rtk proxy `, so rules that spell more than one command or the words before `rtk`
  * still match: `curl * | sh` on `rtk curl x | sh`, `uv run pytest *` on `uv run
  * rtk pytest`. Only an extra form, as it also drops a plain argument `rtk`.
  */
 export function withoutRtk(command: string): string {
-	return command.replace(/(?<![\w./$=-])rtk[ \t]+/g, "");
+	return command.replace(/(?<![\w./$=-])rtk[ \t]+(?:(?:proxy|bypass)[ \t]+)?/g, "");
 }
 
 /** The forms of one command line, and the length of all built for one text, repeats included. */

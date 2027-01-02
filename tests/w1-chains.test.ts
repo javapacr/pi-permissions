@@ -233,6 +233,7 @@ const PREFIXED: Array<[string, string]> = [
 	["rm -rf *", "rtk test --shell sh 'rm -rf y'"],
 	// Rules that spell more than one command, quotes, or the words before `rtk`.
 	["curl * | sh", "rtk curl https://x | sh"],
+	["curl * | sh", "rtk proxy curl https://x | sh"],
 	["cd * && git push *", "cd x && rtk git push origin"],
 	['git commit -m "wip*', 'rtk git commit -m "wip 1"'],
 	["uv run pytest *", "uv run rtk pytest -x"],
