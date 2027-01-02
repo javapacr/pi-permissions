@@ -150,9 +150,12 @@ for (const [label, files] of UNREAD_AGENTS) {
   test(`W3-109 a project agent that is not read cannot take an alias of the user's agent: ${label}`, async () => {
     const userFile = { ".agents/reviewer.md": agentFile("reviewer", `aliases: rev\n${pin(d)}`) };
     // The child carries the name of the agent pi-subagents runs: the project's.
-    const run = (scenario: Scenario) => outcome((opts, body) => withHarness({ ...opts, fakeWatch: true }, body), scenario, () => "rev");
+    const run = (scenario: Scenario, name = "rev") => outcome((opts, body) => withHarness({ ...opts, fakeWatch: true }, body), scenario, () => name);
     for (const form of ["tasks", "workflow"] as const) {
       assert.equal(await run({ mode: b, files: { ...userFile, ...files }, call: { form, agent: "rev" } }), 0, form);
+      const packaged = Object.fromEntries(Object.entries(files).map(([path, content]) => [path, content.replace("description: d\n", "description: d\npackage: my.team\n")]));
+      assert.equal(await run({ mode: b, files: { ...userFile, ...packaged }, call: { form, agent: "rev" } }, "my.team.rev"), 0, `${form}, packaged`);
+      assert.equal(await run({ mode: d, files: { ...userFile, ...packaged, [USER_CONFIG]: config({ "my.team.rev": b }) }, call: workflow("my.team.rev") }, "my.team.rev"), 2, "the user's entry for the full name");
       assert.equal(await run({ mode: b, files, call: { form, agent: "rev" } }), 2, `${form}, no agent of the user's`);
     }
   });

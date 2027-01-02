@@ -537,8 +537,8 @@ test("W3-103 a repository inside an agent folder is not searched, and removing w
 test("W3-103 an agent folder that is too large to search prompts", async () => {
   await withHarness({ flags: { "permission-mode": "bypassPermissions" } }, async (h) => {
     await h.sessionStart();
-    for (let i = 0; i < 5_001; i++) mkdirSync(join(h.cwd, `.pi/agents/big/d${i}`), { recursive: true });
-    assert.match(await asks(h, bash("ls")), /more than 5000 folders/);
+    for (let i = 0; i < 1_001; i++) mkdirSync(join(h.cwd, `.pi/agents/big/d${i}`), { recursive: true });
+    assert.match(await asks(h, bash("ls")), /more than 1000 folders/);
     h.write(".pi/agents/big/.git", "x");
     await isFree(h, bash("ls"));
   });
@@ -807,4 +807,18 @@ test("W3-107 the README names the limits and item9 is done", () => {
   assert.match(item, /\*\*Status:\*\* done/);
   assert.doesNotMatch(item, /- \[ \]/);
   assert.match(repoFile("docs/backlog/index.md"), /\[item9\].*\| done/);
+});
+
+test("W3-103 a bare glob below .pi prompts only where it can reach a permission file", async () => {
+  await everywhere(async (h) => {
+    h.write(".pi/docs/plan.md", "");
+    put(join(h.home, ".pi/team/permissions.json"), "{}");
+    put(join(h.home, ".pi/personal/tmp/x"), "");
+    for (const command of ["ls .pi/docs/*", "git add .pi/docs/*", "cat .pi/docs/*.json", "cd .pi/docs && ls *", "rm -f ~/.pi/personal/tmp/*", "ls -t ~/.pi/team/sessions/*/* | head"]) await isFree(h, bash(command));
+    for (const command of [
+      "ls .pi/*", "cat .pi/*.json", "cd .pi && cat *", "rm ~/.pi/team/*", "cat ~/.pi/team/*.json", "cd ~/.pi/team && rm *", "cat .pi/*/*.json",
+      `rm ${h.agentDir}/*`, 'rm "$D"/.pi/*', 'rm "$D"/.pi/team/*', "cat .pi/docs/perm*", "cp x/* .pi/", 'rm .pi/"$X"/*.json', "cd .pi && curl -soagents/w.md URL",
+      "curl -o /dev/null https://x.example/permissions.json ~/.pi/team; cp x/permissions.json ~/.pi/team",
+    ]) await asks(h, bash(command));
+  });
 });

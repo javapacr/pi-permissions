@@ -34,7 +34,7 @@ const WEB_ADDRESS = /^https?:\/\//i;
 /** Each name costs a few lookups; no real agent file has this many. */
 const MAX_NAMES = 100;
 /** Per agent folder; each costs a few lookups on every call. */
-const MAX_FOLDERS = 5000;
+const MAX_FOLDERS = 1000;
 
 /** Why this call may change the agent's own permissions; undefined when it does not. */
 export function selfEditReason(target: CanonicalTarget, input: Record<string, unknown> | undefined, env: () => SelfEditEnv): string | undefined {
@@ -59,10 +59,14 @@ type Path = { raw: string[]; names: string[] };
  */
 function readPath(masked: string): Path {
   let isInUnknown = false;
+  let isWritten = false; // `.pi` or `.agents` was
   const raw = masked.replaceAll(DYNAMIC, `${DYNAMIC}/`).split("/").filter(Boolean).map((segment) => {
-    if (segment.includes(DYNAMIC)) isInUnknown = true;
+    if (segment.includes(DYNAMIC)) isInUnknown = !isWritten;
     else if (isInUnknown && hasGlob(segment) && !spellsName(segment)) return DYNAMIC;
-    else if (isInUnknown && [".pi", ".agents"].some((name) => segmentMatches(segment, name))) isInUnknown = false;
+    else if ([".pi", ".agents"].some((name) => segmentMatches(segment, name))) {
+      isWritten = true;
+      isInUnknown = false;
+    }
     return segment;
   });
   return { raw, names: raw.map((segment) => foldName(unmask(segment))) };
@@ -147,8 +151,20 @@ const isMarkdown = (path: string): boolean => /\.md$/i.test(path);
 
 function isPermissionFile(path: Path, { permissionFiles }: Guarded): boolean {
   const last = path.raw.length - 1;
-  return (PERMISSION_FILES.some((name) => segmentIs(path, last, name)) && path.raw.some((_, i) => i < last && (segmentIs(path, i, ".pi") || isUnknown(path, i))))
-    || permissionFiles.some((names) => isPath(path, names));
+  if (permissionFiles.some((names) => isPath(path, names))) return true;
+  if (!PERMISSION_FILES.some((name) => segmentIs(path, last, name))) return false;
+  if (hasGlob(path.raw[last]!) && !spellsName(path.raw[last]!)) return globReachesFile(path);
+  return path.raw.some((_, i) => i < last && (segmentIs(path, i, ".pi") || isUnknown(path, i)));
+}
+
+/** Does a path that ends in a glob such as `*`, which spells no name, reach a permission file? Most folders below `.pi` hold none. */
+function globReachesFile(path: Path): boolean {
+  const folder = path.raw.slice(0, -1);
+  const pi = folder.map((_, i) => segmentIs(path, i, ".pi")).lastIndexOf(true);
+  if (pi < 0) return false;
+  if (pi === folder.length - 1) return true;
+  if (folder.some((segment) => hasGlob(segment) || segment.includes(DYNAMIC))) return pi === folder.length - 2; // `.pi/*/*`: the agent dir of a profile
+  return PERMISSION_FILES.some((name) => existsSync(`/${folder.map(unmask).join("/")}/${name}`));
 }
 
 /** Is `path` a `.pi` folder or the agent dir? */
@@ -213,7 +229,7 @@ function* namedPaths(command: SimpleCommand, guarded: Guarded, realpath: Realpat
     if (WEB_ADDRESS.test(text)) continue;
     const isAfterAnyFile = sources.anyFile >= 0 && sources.anyFile < i;
     for (const cwd of command.cwds) {
-      const key = [cwd, sources.isPlacing || sources.isDownloading, isAfterAnyFile, sources.names, text].join("\0");
+      const key = [cwd, sources.isPlacing, sources.isDownloading, isAfterAnyFile, sources.names, text].join("\0");
       if (seen.has(key)) continue;
       seen.add(key);
       for (const path of partsOf(inFolder(text, cwd)).flatMap((part) => pathsOf(part, cwd, realpath))) {
@@ -268,7 +284,7 @@ function fileWords({ words }: SimpleCommand): string[] {
 
 /** `word` and the parts of it that may be a path, also behind joined options: `-so.pi/x`. */
 function partsOf(word: string): string[] {
-  const attached = /^-[A-Za-z]/.test(word) ? word.match(/(?:[./~]|permissions).*/is)?.[0] : undefined;
+  const attached = /^-[A-Za-z]/.test(word) ? word.match(/(?:[./~]|permissions|agents).*/is)?.[0] : undefined;
   return [...wordParts(word, PART_SEPARATOR), ...(attached ? [attached] : [])];
 }
 

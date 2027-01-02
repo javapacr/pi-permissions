@@ -5,6 +5,7 @@ type: domain
 related:
   - safety-floor-path-checks
   - bash-rule-matching
+  - permission-self-edits
 last-reviewed: 2027-01-02
 ---
 
@@ -72,7 +73,7 @@ The user-facing lists of what is and is not covered are in [README: How the floo
 
 ### Only safe to restrict
 
-`readShell` is an approximation. It assumes `cd` worked, hides values behind `DYNAMIC`, and does not see code in scripts or in other programs' arguments. Use it for deny or ask decisions only. **Never use it to widen an allow.** The floor uses it, and so do ask and deny bash rules ([bash-rule-matching](bash-rule-matching.md)). Allow rules do not.
+`readShell` is an approximation. It assumes `cd` worked, hides values behind `DYNAMIC`, and does not see code in scripts or in other programs' arguments. Use it for deny or ask decisions only. **Never use it to widen an allow.** The floor uses it, and so do ask and deny bash rules ([bash-rule-matching](bash-rule-matching.md)) and the self-edit check ([permission-self-edits](permission-self-edits.md), which also uses `wordRoles`). Allow rules do not.
 
 ### When a word is text (`wordRoles`)
 
@@ -116,7 +117,7 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 
 - **New shell syntax:** teach `Reader` to consume it. Check it against real bash: generate harmless commands that print `$PWD`, run them, and compare with `cwds`. Hand-picked cases missed a bypass in three review rounds; the comparison found them at once. A reader that falls out of step with bash hides the rest of the command.
 - **New command that takes code:** add it to `SHELLS`. Ask and deny rules also treat it as a wrapper, try every later word as a command start, and match any such command with more than 64 later words. Update the wrapper list in the README's "Match limits" too.
-- **Any reader change** also changes which commands ask and deny rules match, and when `TooComplexError` makes every such rule match.
+- **Any reader change** also changes which commands ask and deny rules match, when `TooComplexError` makes every such rule match, and which commands the self-edit check asks about.
 - **False block:** give the word a role in `wordRoles`, only if the command cannot open it. Add both the pass case and the nearest case that must still block.
 - **New expansion:** resolve it only if the value is certain without running anything. Else leave `DYNAMIC`.
 - **Less reading:** a word role or a flow that ends (`stay([])`) can open a bypass. Ask when the shell or the tool does something else: a failed redirect skips `return`, so only an allowlisted form may end a flow. Two attempts to list the redirects that cannot fail were both bypassed. And an option before the skip option may take it as a value.
@@ -128,6 +129,7 @@ A floor block cannot be overridden by rules or mode. A false block leaves the us
 
 - [safety-floor-path-checks](safety-floor-path-checks.md): the path-tool side; shares the alias, link and case-fold helpers
 - [bash-rule-matching](bash-rule-matching.md): how ask and deny rules use the same reader
+- [permission-self-edits](permission-self-edits.md): prompts for commands that name permission or agent files
 - [README: How the floor reads a bash command](../../README.md#how-the-floor-reads-a-bash-command): covered and uncovered forms
 - [backlog item11](../backlog/item11.md): parked matcher gaps
 

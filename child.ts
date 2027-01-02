@@ -442,21 +442,35 @@ export function lookUpMode(input: ResolveModeInput, definition = agentDefinition
 /**
  * The mode with the user's own settings alone. A project file that answers to
  * the name of one of the user's agents gets that agent's mode too: a child
- * cannot tell by which of its names it was started. Without a file, the name
- * may be a short name or alias of the user's that a project agent not read here took.
+ * cannot tell by which of its names it was started.
  */
 function userMode(input: ResolveModeInput): PermissionMode {
   const startedAs = input.startedAs ?? (input.recorded && input.agentName ? [input.agentName] : []);
   const user = userOnly({ ...input, startedAs });
   const file = agentDefinition(input);
-  if (!file) return lookUpMode({ ...user, fullNameOnly: false });
-  if (file.filePath === agentDefinition(user)?.filePath) return lookUpMode(user);
   const configured = configAgentModes(user.children);
+  if (!file) return unreadAgentMode(user, configured);
+  if (file.filePath === agentDefinition(user)?.filePath) return lookUpMode(user);
   return strictestMode(...file.names.map((agentName) => {
     const definition = agentDefinition({ ...user, agentName, fullNameOnly: false });
     const isUsersAgent = definition !== undefined || Object.hasOwn(configured, agentName);
     return isUsersAgent || agentName === input.agentName ? lookUpMode({ ...user, agentName }, definition) : undefined;
   }))!;
+}
+
+/**
+ * userMode for an agent whose file is not found: it may be a project's that
+ * only pi-subagents reads. Its name may be one of the user's short names or
+ * aliases, and so may what follows a package in it, unless the user set a mode
+ * for the full name.
+ */
+function unreadAgentMode(user: ResolveModeInput, configured: Record<string, PermissionMode>): PermissionMode {
+  const modeOf = (agentName: string | undefined) => lookUpMode({ ...user, agentName, fullNameOnly: false });
+  const { agentName = "" } = user;
+  const parts = agentName.split(".");
+  const shortNames = Object.hasOwn(configured, agentName) ? [] : parts.slice(1).map((_, i) => parts.slice(i + 1).join("."));
+  const isUsersAgent = (name: string) => Object.hasOwn(configured, name) || agentDefinition({ ...user, agentName: name, fullNameOnly: false }) !== undefined;
+  return strictestMode(modeOf(user.agentName), ...shortNames.filter(isUsersAgent).map(modeOf))!;
 }
 
 /** lookUpMode, held to what the user's own settings alone give: a project can only tighten (#40). */
