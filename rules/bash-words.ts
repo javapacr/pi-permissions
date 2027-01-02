@@ -63,7 +63,7 @@ function addSimpleCommand(forms: Forms, words: ShellWord[]): boolean {
 /**
  * True when the `prefix` that `commandIndex` skipped holds `command -v` or
  * `command -V`, which print what a name stands for and run nothing. Another
- * skipped wrapper before it may own the options (`time -o command -v rm`).
+ * skipped wrapper before it may own the options (`A=1 time -o command -v rm`).
  */
 function isLookup(prefix: ShellWord[]): boolean {
 	const texts = prefix.filter((w) => w.redirect === undefined).map((w) => w.text);
