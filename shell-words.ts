@@ -191,8 +191,9 @@ type JumpCount = { all: number; unsure: number; ofLoop: number };
 const noJumps = (): JumpCount => ({ all: 0, unsure: 0, ofLoop: 0 });
 
 /** `isCode` when it feeds a shell, which may show only after its `body` was passed.
- * `copied` when it is given to one of {@link COPIERS}. */
-type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds; isCode: boolean; copied?: boolean; body?: string };
+ * `copied` when it is given to one of {@link COPIERS}; `before` is what the word around its
+ * substitution holds so far. */
+type Heredoc = { delimiter: string; quoted: boolean; stripTabs: boolean; cwds: Cwds; isCode: boolean; copied?: boolean; before?: string; body?: string };
 
 class Reader {
   private i = 0;
@@ -1054,7 +1055,9 @@ class Reader {
     const next = s[this.i + 1];
     if (next === "(") {
       this.i += 2;
+      const from = this.heredocs.length;
       this.substitution(cwds, s[this.i] === "(");
+      for (const doc of this.heredocs.slice(from)) doc.before = this.word;
       this.append(DYNAMIC);
     } else if (next === "{" && this.ignoreParameters) {
       this.i += 2;
@@ -1222,6 +1225,7 @@ class Reader {
       if (redirect !== undefined) continue;
       if (values > 0) values--;
       else if (/^[-+][A-Za-z]+$/.test(text)) {
+        if (name !== "su" && text.includes("s")) return undefined; // `dash -sc x` reads its input too
         dashC ||= /^-.*c/.test(text);
         if (name !== "su") values = text.replace(/[^oO]/g, "").length;
       } else if (dashC && text !== "--") return word;
@@ -1231,11 +1235,14 @@ class Reader {
     return undefined;
   }
 
-  /** A shell runs what the substitutions of `word` print. */
+  /** A shell runs what the substitutions of `word` print. In quotes within that code it is
+   * an argument: `bash -c "git commit -m '$(cat <<EOF …)'"`. */
   private readCopied(word: ShellWord): void {
     for (const doc of this.inWord.get(word) ?? []) {
+      const before = doc.before ?? "";
+      this.budget.steps -= before.length >> 5;
       this.step();
-      if (doc.copied) this.readHeredoc(doc, true);
+      if (doc.copied && !endsInQuotes(before)) this.readHeredoc(doc, true);
     }
   }
 
@@ -1248,9 +1255,9 @@ class Reader {
     let at = start;
     let beforeParen: number | undefined;
     // In a substitution, `EOF)` ends the heredoc, also when a later line holds the delimiter
-    // alone. So does `EOF | sort)`: bash 3.2 ends the substitution there, and bash 5 any
-    // heredoc whose delimiter starts a line with a `)`.
-    const endsAtParen = (line: string): boolean => this.substitutions > 0 && line.startsWith(doc.delimiter) && /^[^()]*\)/.test(line.slice(doc.delimiter.length));
+    // alone. So does `EOF | sort)`: bash 3.2 ends the substitution at the `)`, and bash 5 the
+    // heredoc at any such line with a `)` in it.
+    const endsAtParen = (line: string): boolean => this.substitutions > 0 && line.startsWith(doc.delimiter) && line.includes(")", doc.delimiter.length);
     while (at < s.length) {
       this.step();
       const newline = s.indexOf("\n", at);
@@ -1351,6 +1358,18 @@ class Reader {
       return before + (who === "+" ? HERE : DYNAMIC);
     });
   }
+}
+
+/** Does this piece of shell code stop inside quotes? */
+function endsInQuotes(code: string): boolean {
+  let quote = "";
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (c === "\\" && quote !== "'") i++;
+    else if (quote !== "") quote = c === quote ? "" : quote;
+    else if (c === "'" || c === '"') quote = c;
+  }
+  return quote !== "";
 }
 
 /** `xargs` and `parallel` turn their input into arguments. */
