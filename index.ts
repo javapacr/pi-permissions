@@ -513,7 +513,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         if (!ctx.hasUI) console.error(warning);
       }
     }
-    markRunning(required ? "guard" : "index", sessionId(ctx));
+    // A copy that took this child for a session of its own must not stand in for the guard.
+    if (isChild) markRunning(required ? "guard" : "index", sessionId(ctx));
   });
 
   // The agent's name comes with the prompt, so this runs before any tool call.
