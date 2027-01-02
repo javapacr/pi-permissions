@@ -18,12 +18,13 @@
  * persist options the rule also reaches the live set directly via
  * the onPersist callback, covering the very next call regardless.
  *
- * Semantics: events only mark the watcher DIRTY — the actual reload happens
- * lazily on the NEXT tool call (index.ts). No timers, no reload storms: an
+ * Semantics: events mark the watcher DIRTY — the actual reload happens
+ * lazily on the NEXT tool call (index.ts). No reload storms: an
  * editor writing a file in three syscalls coalesces into one dirty flag, and
  * a transient mid-write state (invalid JSON) is usually gone by the time the
  * next call reads the file (the loader treats an unparsable file as an
- * absent scope — documented behavior, never a crash).
+ * absent scope — documented behavior, never a crash). `onDirty` also tells
+ * index.ts at once, which then refreshes what starts without a tool call read.
  *
  * WatchListener arity note: node calls the listener as
  * (eventType, filename) — the adapter must take BOTH arguments or `filename`
@@ -78,6 +79,9 @@ export class ConfigWatcher {
   private dirtyFlag = false;
   private changeCount = 0;
   private stopped = false;
+
+  /** Called on every relevant event. */
+  onDirty: (() => void) | undefined;
 
   private readonly watchFn: WatchFn;
   private readonly existsFn: ExistsFn;
@@ -183,6 +187,7 @@ export class ConfigWatcher {
     if (relevant) {
       this.dirtyFlag = true;
       this.changeCount += 1;
+      this.onDirty?.();
     }
   }
 
@@ -197,5 +202,6 @@ export class ConfigWatcher {
     // reloads (and index.ts re-syncs, reopening the watcher if the
     // directory came back).
     this.dirtyFlag = true;
+    this.onDirty?.();
   }
 }

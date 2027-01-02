@@ -6,6 +6,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import permissionExtension from "./index.ts";
+import permissionExtension, { type ExtensionDeps } from "./index.ts";
 
-export default (pi: ExtensionAPI) => permissionExtension(pi, { required: true });
+/** pi passes the first argument only; tests pass fakes in the second. */
+export default (pi: ExtensionAPI, deps: ExtensionDeps = {}) => permissionExtension(pi, { ...deps, required: true });

@@ -99,11 +99,14 @@ export function refusingRule(policy: Handed | undefined, agent: string | undefin
 }
 
 export function refusedReason(rule: HandedRule, agent: string | undefined): string {
-  const who = agent === undefined ? "this agent, whose name is unknown," : `agent ${agent}`;
-  return `Blocked by child permission policy: ${rule.action} rule ${rule.spec} (from ${rule.source}) keeps ${who} from running. `
+  if (agent === undefined) {
+    return `Blocked by child permission policy: ${rule.action} rule ${rule.spec} (from ${rule.source}) may apply to this subagent. `
+      + "pi-subagents did not say which agent it is, so a rule on any agent keeps it from running. Change the rule to run it.";
+  }
+  return `Blocked by child permission policy: ${rule.action} rule ${rule.spec} (from ${rule.source}) keeps agent ${agent} from running. `
     + (rule.action === "deny" ? "Use another agent, or change the rule."
       : "This start could not ask (a resume, schedule, command or RPC start, or a workflow inside a subagent). "
-        + `Start it once${agent === undefined ? "" : ` as ${agent}`} with the subagent tool and approve it; later starts in the same session then work.`);
+        + `Start it once as ${agent} with the subagent tool and approve it; later starts then work until the mode or an ask or deny rule changes, or the session is reloaded or reopened.`);
 }
 
 function validHanded(raw: Partial<Handed> | null | undefined): Handed | undefined {
@@ -223,25 +226,36 @@ export function dropEndedPolicies(): void {
   publishSessionPolicies();
 }
 
-/** The policy of the session with this file; without a file the strictest of the sessions that have none, with the approvals of the first, the top-level one. */
-export function sessionPolicy(file: string | undefined): Handed | undefined {
+/** The policy of the session with this file; without a file those of all sessions that have none, the top-level one first. */
+export function policiesOf(file: string | undefined): Handed[] {
   const all = sessionPolicies();
-  if (file) return all[file];
+  if (file) return all[file] ? [all[file]] : [];
   const fileless = Object.keys(all).filter((name) => name.startsWith(FILELESS));
   const running = fileless.filter((name) => !ended().has(name));
-  return (running.length > 0 ? running : fileless).map((name) => all[name]!).reduce<Handed | undefined>((strictest, policy) => (strictest ? {
-    ...strictestPolicy(strictest, policy),
+  return (running.length > 0 ? running : fileless).map((name) => all[name]!);
+}
+
+/** Several policies as the one a child hands on, with the approvals of the first. */
+export function mergedPolicy(policies: Handed[]): Handed | undefined {
+  return policies.reduce<Handed | undefined>((merged, policy) => (merged ? {
+    ...strictestPolicy(merged, policy),
     answered: undefined, answeredUntraced: undefined, answeredWorkflow: undefined,
-    ...answeredOf(strictest),
+    ...answeredOf(merged),
   } : policy), undefined);
 }
 
-/** Two policies for one child: whatever is stricter in either. Approvals are `b`'s, its own parent's. */
+/**
+ * Two policies for one child: `a` with whatever is stricter in `b`. An agent
+ * mode that only `b` has and that is looser than `a`'s own mode is left out: it
+ * would loosen what an agent gets under `a`. Approvals are `b`'s, its own parent's.
+ */
 export function strictestPolicy(a: Handed, b: Handed): Handed {
+  const tightening = (own: Handed["agentModes"] = {}, other: Handed["agentModes"] = {}) =>
+    Object.fromEntries(Object.entries(other).filter(([name, mode]) => Object.hasOwn(own, name) || strictestMode(mode, a.mode) === mode));
   return {
     mode: strictestMode(a.mode, b.mode)!,
-    agentModes: strictestModes(a.agentModes, b.agentModes),
-    spawnedModes: strictestModes(a.spawnedModes, b.spawnedModes),
+    agentModes: strictestModes(a.agentModes, tightening(a.agentModes, b.agentModes)),
+    spawnedModes: strictestModes(a.spawnedModes, tightening(a.spawnedModes, b.spawnedModes)),
     startedAs: mergeNames(a.startedAs, b.startedAs),
     agentRules: mergeRules(a.agentRules, b.agentRules),
     ...answeredOf(b),
@@ -332,8 +346,8 @@ export function agentRules(rules: ParsedRule[], call: CanonicalTarget): ParsedRu
 }
 
 /**
- * Whether pi-subagents runs this launch inside the calling process, where it
- * loads no permission extension: never from the top level with
+ * Whether pi-subagents runs this launch inside the calling process, where the
+ * child has only guard.ts (required.ts): never from the top level with
  * `forceTopLevelAsync`, otherwise the call's `async`, else the agent file's,
  * else `asyncByDefault`.
  */

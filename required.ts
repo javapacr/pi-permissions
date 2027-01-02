@@ -9,7 +9,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getPiAgentDirSafe, subagentsPackage } from "./child.ts";
 import { LAUNCH_TOOL, WORKFLOW_TOOL } from "./spawn.ts";
@@ -17,7 +17,7 @@ import { LAUNCH_TOOL, WORKFLOW_TOOL } from "./spawn.ts";
 export const GUARD_FILE = fileURLToPath(new URL("./guard.ts", import.meta.url));
 const ID = "pi-permissions";
 
-type Registration = { dispose(): void };
+export type Registration = { dispose(): void };
 type RequiredExtensions = {
   registerRequiredChildExtensions?: (input: { sessionId: string; extensions: Array<{ id: string; path: string }>; requireForAllRunners?: boolean }) => Registration;
 };
@@ -32,11 +32,49 @@ type Preflight = {
   resolveSubagentLaunchContract?: (input: { agent: string; cwd: string; projectTrusted?: boolean }) => Promise<{ ok: boolean; contract?: { agent?: { name?: unknown } } }>;
 };
 
+/** Where pi-subagents keeps the registrations, by session id; undefined when this version keeps them otherwise. */
+function registrations(): Map<unknown, unknown> | undefined {
+  const store = globalThis as { [key: symbol]: { version?: unknown; bySession?: unknown } | undefined };
+  const registry = store[Symbol.for("pi-subagents.required-child-extensions.v1")] ??= { version: 1, bySession: new Map() };
+  return registry.version === 1 && registry.bySession instanceof Map ? registry.bySession : undefined;
+}
+
 /** Whether the registration another extension made for this session names this extension too. */
 function heldByAnother(sessionId: string): boolean {
-  const registry = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-subagents.required-child-extensions.v1")] as { bySession?: unknown } | undefined;
-  const entries = registry?.bySession instanceof Map ? registry.bySession.get(sessionId) : undefined;
+  const entries = registrations()?.get(sessionId);
   return Array.isArray(entries) && entries.some((entry: { path?: unknown } | null) => entry?.path === realpathSync(GUARD_FILE));
+}
+
+/**
+ * Registers at once, for a start that is already on its way: pi-subagents'
+ * own function has to be loaded first, and the child would not wait for that.
+ * The caller replaces this entry through that function as soon as it is there.
+ */
+export function claimSession(sessionId: string): Registration | undefined {
+  const bySession = registrations();
+  if (!bySession || bySession.has(sessionId)) return undefined;
+  const entries = Object.freeze([Object.freeze({ id: ID, path: realpathSync(GUARD_FILE) })]);
+  bySession.set(sessionId, entries);
+  return { dispose: () => void (bySession.get(sessionId) === entries && bySession.delete(sessionId)) };
+}
+
+/**
+ * The pi-subagents that is emitting the event this is called from, by the files
+ * on the call stack. It finds the package where its tools and commands are all
+ * hidden, and only names code that is running already.
+ */
+export function emittingPackage(): string | undefined {
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 50;
+  const stack = new Error().stack ?? "";
+  Error.stackTraceLimit = limit;
+  const files = stack.split("\n").flatMap((line) => line.match(/(file:\/\/\S+|(?:\/|[A-Za-z]:\\).*):\d+:\d+\)?$/)?.[1] ?? [])
+    .map((file) => (file.startsWith("file:") ? fileURLToPath(file) : file));
+  for (const dir of new Set(files.map((file) => dirname(file)))) {
+    const found = dir === dirname(GUARD_FILE) ? undefined : subagentsPackage(join(dir, "x"));
+    if (found) return found;
+  }
+  return undefined;
 }
 
 /** The installed pi-subagents, by the files that registered its tools and commands; a `--tools` list can hide the tools. */
@@ -50,21 +88,41 @@ function findSubagents(pi: ExtensionAPI): { dir?: string; copied?: boolean } {
     const dir = subagentsPackage(path);
     if (dir) return { dir };
   }
-  // Its tools can be hidden by `--tools`, its commands cannot.
+  // `--tools` can hide its tools and `enableSlashCommands: false` its commands; where both do, its events show it (emittingPackage).
   return { copied: tools.some(({ name }) => name === LAUNCH_TOOL || name === WORKFLOW_TOOL) || commands.some(({ name }) => name === "subagents-doctor") };
 }
 
-/** Loads pi-subagents' registration; the function it returns registers at once. The result is empty without pi-subagents: then there are no children. */
-export async function prepareRequirement(pi: ExtensionAPI): Promise<(sessionId: string) => Requirement> {
-  const { dir, copied } = findSubagents(pi);
+const modules = new Map<string, Promise<unknown>>();
+/**
+ * A file pi-subagents exports, resolved from its own package: a bare import
+ * finds nothing from another git install. Loaded once, because pi's module
+ * loader gives the second of two imports under way at the same time nothing.
+ */
+function subagentsModule(dir: string, name: string): Promise<unknown> {
+  const key = JSON.stringify([dir, name]);
+  const load = async () => await import(pathToFileURL(createRequire(join(dir, "package.json")).resolve(`pi-subagents/${name}`)).href) as unknown;
+  if (!modules.has(key)) {
+    const loading = load();
+    modules.set(key, loading);
+    loading.catch(() => modules.delete(key));
+  }
+  return modules.get(key)!;
+}
+
+/**
+ * Loads pi-subagents' registration; the function it returns registers at once.
+ * The result is empty without pi-subagents: then there are no children.
+ * `announced`: pi-subagents said it is there, from this package if that is known.
+ */
+export async function prepareRequirement(pi: ExtensionAPI, announced?: { dir: string | undefined }): Promise<(sessionId: string) => Requirement> {
+  const found = findSubagents(pi);
+  const dir = found.dir ?? announced?.dir;
   // Another extension's `subagent` tool is not this one's business; a renamed copy of pi-subagents is.
-  if (!dir) return () => (copied ? { problem: "its tools do not come from a package named pi-subagents" } : {});
-  // Resolved from its own package: a bare import finds nothing from another git install.
-  const load = async (name: string) => await import(pathToFileURL(createRequire(join(dir, "package.json")).resolve(`pi-subagents/${name}`)).href) as unknown;
+  if (!dir) return () => (found.copied || announced ? { problem: "pi-subagents runs here, but not from a package named pi-subagents, so this extension cannot find its files" } : {});
   const agentNamed: Requirement["agentNamed"] = async (agent, cwd, projectTrusted) => {
     try {
       // pi-subagents leaves out the agents of a project that is not trusted.
-      const result = await (await load("preflight") as Preflight).resolveSubagentLaunchContract?.({ agent, cwd, ...(projectTrusted === undefined ? {} : { projectTrusted }) });
+      const result = await (await subagentsModule(dir, "preflight") as Preflight).resolveSubagentLaunchContract?.({ agent, cwd, ...(projectTrusted === undefined ? {} : { projectTrusted }) });
       const name = result?.contract?.agent?.name;
       return typeof name === "string" ? name : undefined;
     } catch {
@@ -73,7 +131,7 @@ export async function prepareRequirement(pi: ExtensionAPI): Promise<(sessionId: 
   };
   let register: RequiredExtensions["registerRequiredChildExtensions"];
   try {
-    register = (await load("required-child-extensions") as RequiredExtensions).registerRequiredChildExtensions;
+    register = (await subagentsModule(dir, "required-child-extensions") as RequiredExtensions).registerRequiredChildExtensions;
     if (typeof register !== "function") throw new Error("registerRequiredChildExtensions is missing");
   } catch (error) {
     const problem = `the pi-subagents in ${dir} cannot load it there (${messageOf(error)}); update pi-subagents and restart pi`;
@@ -95,15 +153,19 @@ export async function prepareRequirement(pi: ExtensionAPI): Promise<(sessionId: 
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n")[0];
 
-/** Registrations of sessions that ended, disposed when the next one in this process starts. */
-function endedRegistrations(): Registration[] {
-  const store = globalThis as { [key: symbol]: Registration[] | undefined };
+/** A top-level session after this extension's `session_shutdown`. `over`: pi has run the other extensions' handlers as well. */
+type EndedSession = { registration?: Registration | undefined; over: () => boolean };
+/** Those whose registration still stands, for the children they are still starting. */
+function endedSessions(): EndedSession[] {
+  const store = globalThis as { [key: symbol]: EndedSession[] | undefined };
   return store[Symbol.for("pi-permissions.ended-registrations")] ??= [];
 }
-export const releaseLater = (registration: Registration) => void endedRegistrations().push(registration);
+export const releaseLater = (session: EndedSession) => void endedSessions().push(session);
 export function releaseEndedSessions(): void {
-  for (const registration of endedRegistrations().splice(0)) registration.dispose();
+  for (const { registration } of endedSessions().splice(0)) registration?.dispose();
 }
+/** Whether a session of this process is still shutting down, so that an extension loading now may belong to one of its children. */
+export const sessionEnding = (): boolean => endedSessions().some(({ over }) => !over());
 
 /** Session ids in which a copy of this extension runs, by copy. On globalThis: every session loads its own copy of this module. */
 function running(copy: "index" | "guard"): Set<string> {

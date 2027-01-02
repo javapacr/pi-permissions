@@ -5,9 +5,11 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { GUARD_FILE } from "../required.ts";
-import { SESSION_POLICIES_ENV, SPAWN_POLICY_ENV, readSpawnPolicy } from "../spawn.ts";
+import { GUARD_FILE, isRunning } from "../required.ts";
+import { SESSION_POLICIES_ENV, SPAWN_POLICY_ENV, dropSessionPolicy, readSpawnPolicy, setSessionPolicy } from "../spawn.ts";
+import { emit } from "./fixtures/pi-subagents/emit.ts";
 import { registerRequiredChildExtensions, registry } from "./fixtures/pi-subagents/required-child-extensions.ts";
+import { leadOutcome, leadScenarios } from "./fix-29-scenarios.ts";
 import { withHarness, type Harness, type HarnessOptions } from "./harness.ts";
 
 const tag = (name: string) => `<active_agent name="${name}"/>\n\nAgent body.`;
@@ -104,9 +106,9 @@ const settled = async (done: () => boolean) => {
 test("#29 listed after pi-subagents, it has the rules ready when that one resumes a workflow", async () => {
   await withHarness({ ...late, session: { file: "/s/late" } }, async (h) => {
     await h.subagentsReady();
-    await settled(() => readSpawnPolicy()?.mode === bypass);
+    assert.equal(readSpawnPolicy()?.mode, "default", "children with their own copy stay strict until session_start");
     assert.deepEqual(readSpawnPolicy()?.agentRules?.map(({ spec }) => spec), ["Agent(w)"]);
-    assert.ok(JSON.parse(process.env[SESSION_POLICIES_ENV]!)["/s/late"]);
+    assert.equal(JSON.parse(process.env[SESSION_POLICIES_ENV]!)["/s/late"].mode, bypass, "the guard goes by the session's own mode");
     assert.equal(registry().has(h.sessionId), false, "another extension may still register");
     await h.subagentsStarted();
     const entry = registry().get(h.sessionId);
@@ -249,7 +251,7 @@ test("#29 another extension's subagent tool is left alone, a renamed copy of pi-
 test("#29 a renamed copy whose tools are hidden shows by its commands, and a project's prompts are no pi-subagents", async () => {
   await withHarness({ tools: ["subagent"], toolsPath: "/nowhere/index.ts", commands: ["subagents-doctor"] }, async (h) => {
     await h.sessionStart();
-    assert.match(h.notifications[0]?.message ?? "", /not come from a package named pi-subagents/);
+    assert.match(h.notifications[0]?.message ?? "", /not from a package named pi-subagents/);
   });
   await withHarness({ tools: ["bash"], toolsPath: "/nowhere/index.ts", commands: ["prompt:subagents"] }, async (h) => {
     await h.sessionStart();
@@ -272,7 +274,7 @@ test("#29 another extension's registration that includes the guard is enough", a
 });
 
 test("#29 a child started without the guard blocks its own foreground starts", async () => {
-  await withHarness({ child: true, unguarded: true }, async (h) => {
+  await withHarness({ child: true, guarded: false }, async (h) => {
     h.writeAgentDef("free.md", { name: "free" });
     h.writeAgentDef("fgfile.md", { name: "fgfile", async: "false" });
     await h.sessionStart();
@@ -628,4 +630,338 @@ test("#29 subagent_refine is checked as a start of reviewer", async () => {
     assert.equal(await h.toolCall("subagent_refine", { ...refine }), undefined);
     assert.deepEqual(readSpawnPolicy()?.spawnedModes, { reviewer: "default" });
   });
+});
+
+// ------------------------------------------------------------ council round 1 on PR #58
+
+const fakeLead = { required: true, systemPrompt: tag("lead"), session: { file: "/s/lead", parent: "/s/parent" } };
+
+test("#29 an RPC start or resume sent right after the announcement finds the guard registered (RC-afb1daf1a2c2)", async () => {
+  for (const method of ["spawn", "resume"]) {
+    for (const requestFirst of [false, true]) { // listed before this extension, the other one hears the announcement first
+      await withHarness({ ...late, session: { file: "/s/rpc" } }, async (h) => {
+        const events = [() => h.subagentsReady(), () => h.subagentsRequest(method)];
+        if (requestFirst) events.reverse();
+        await h.boot();
+        const pending = events.map((send) => send());
+        await Promise.resolve(); // what pi-subagents gives it at least
+        assert.deepEqual(registry().get(h.sessionId), [{ id: "pi-permissions", path: realpathSync(GUARD_FILE) }]);
+        assert.equal(JSON.parse(process.env[SESSION_POLICIES_ENV]!)["/s/rpc"].mode, bypass);
+        await Promise.all(pending);
+        assert.ok(registry().has(h.sessionId));
+        await h.sessionStart();
+        assert.deepEqual(h.notifications, []);
+        assert.equal(registry().get(h.sessionId)?.length, 1);
+      });
+    }
+  }
+  await withHarness(late, async (h) => {
+    await h.subagentsReady();
+    await h.subagentsRequest("ping");
+    assert.equal(registry().has(h.sessionId), false, "no start: another extension may still register");
+  });
+  await withOldPackage(async (toolsPath) => {
+    await withHarness({ toolsPath, flags: { "permission-mode": bypass } }, async (h) => {
+      await h.subagentsReady();
+      await h.subagentsRequest("spawn");
+      assert.equal(registry().has(h.sessionId), false, "what was held for it goes when the function is missing");
+      await h.sessionStart();
+      assert.match(h.notifications[0]?.message ?? "", /update pi-subagents/);
+    });
+  });
+});
+
+test("#29 a background child of a looser foreground lead is held as without the guard (RC-c08bc541f7b0)", async () => {
+  const userConfig = config({ allow: ["Agent", "subagent_workflow"] }, { children: { agentModes: { lead: bypass } } });
+  const child = async (start: Record<string, unknown> | undefined, session: { file?: string; parent?: string }, own: HarnessOptions = {}) => {
+    let reason: string | undefined;
+    await withHarness({ userConfig, flags: { "permission-mode": "default" }, session: { file: "/s/parent" } }, async (top) => {
+      await top.sessionStart();
+      // `x` is set in the lead's own project only.
+      await withHarness({ ...fakeLead, userConfig, projectConfig: config({}, { children: { agentModes: { x: bypass } } }), env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! } }, async (lead) => {
+        await lead.sessionStart();
+        await lead.agentStart({ customPrompt: tag("lead") });
+        assert.equal(await bash(lead), undefined);
+        const input = { ...start };
+        assert.equal(await lead.toolCall(start ? "subagent" : "subagent_workflow", start ? input : { script: "x" }), undefined);
+        const env = {
+          [SPAWN_POLICY_ENV]: JSON.stringify({ ...JSON.parse(process.env[SPAWN_POLICY_ENV]!), pid: 1 }),
+          ...(input["extensionBindings"] ? { PI_SUBAGENT_EXTENSION_BINDINGS: JSON.stringify(input["extensionBindings"]) } : {}),
+        };
+        await withHarness({ child: true, userConfig, env, session, ...own }, async (w) => {
+          await w.sessionStart();
+          await w.agentStart({ customPrompt: tag("w") });
+          reason = await bash(w);
+          // What it hands on is no looser either.
+          assert.equal(readSpawnPolicy()?.mode === bypass, reason === undefined);
+          assert.equal(readSpawnPolicy()?.agentModes?.x, undefined);
+          if (!own.userConfig) assert.deepEqual([readSpawnPolicy()?.agentModes?.w, readSpawnPolicy()?.spawnedModes?.w], [undefined, undefined]);
+        });
+      });
+    });
+    return reason;
+  };
+  assert.match(await child({ agent: "w", task: "t" }, { file: "/s/w", parent: "/s/lead" }) ?? "", /Default mode/, "single start");
+  assert.match(await child(undefined, { file: "/s/w", parent: "/s/lead" }) ?? "", /Default mode/, "workflow");
+  // An entry of its own still counts, as before.
+  const pinned = config({}, { children: { agentModes: { w: bypass } } });
+  assert.equal(await child(undefined, { file: "/s/w", parent: "/s/lead" }, { userConfig: pinned }), undefined);
+});
+
+test("#29 a child keeps to a stricter lead even where the top session recorded it looser", async () => {
+  const handed = (mode: string, spawnedModes: Record<string, string>) => ({ mode, agentModes: {}, spawnedModes });
+  await withHarness({ child: true, session: { file: "/s/w", parent: "/s/strictlead" }, env: {
+    [SPAWN_POLICY_ENV]: JSON.stringify({ pid: 1, ...handed(bypass, { w: bypass }) }),
+  } }, async (w) => {
+    setSessionPolicy({ id: "x", file: "/s/strictlead" }, handed("default", {}) as never);
+    try {
+      await w.sessionStart();
+      await w.agentStart({ customPrompt: tag("w") });
+      assert.match(await bash(w) ?? "", /Default mode/);
+    } finally {
+      dropSessionPolicy({ id: "x", file: "/s/strictlead" });
+    }
+  });
+});
+
+test("#29 pi-subagents with its tools and commands hidden is found when it announces itself (RC-086773de4807)", async () => {
+  const hidden = { tools: ["bash"], toolsPath: "/nowhere/index.ts", flags: { "permission-mode": bypass } };
+  const ready = (h: Harness) => ({ session: { cwd: h.cwd, sessionId: h.sessionId } });
+  for (const first of ["pi-subagents", "pi-permissions"]) {
+    await withHarness(hidden, async (h) => {
+      await h.boot();
+      if (first === "pi-permissions") await h.sessionStart();
+      emit(h.listener("subagents:rpc:v1:ready"), ready(h));
+      if (first === "pi-permissions") assert.ok(registry().has(h.sessionId), "at once: the next listener may start a child");
+      else await h.sessionStart();
+      await settled(() => registry().has(h.sessionId));
+      assert.equal(registry().get(h.sessionId)?.[0]?.path, realpathSync(GUARD_FILE));
+      assert.deepEqual(h.notifications, [], first);
+    });
+    // Announced by code that no pi-subagents package holds: it cannot be guarded, so the user hears.
+    await withHarness(hidden, async (h) => {
+      await h.boot();
+      if (first === "pi-permissions") await h.sessionStart();
+      await h.subagentsReady();
+      if (first === "pi-subagents") await h.sessionStart();
+      await settled(() => h.notifications.length > 0);
+      assert.match(h.notifications[0]?.message ?? "", /not loaded into the subagents of this session.*not from a package named pi-subagents/);
+      assert.equal(registry().has(h.sessionId), false);
+    });
+  }
+  // An older one that announces no session: its first start shows it.
+  await withHarness(hidden, async (h) => {
+    await h.sessionStart();
+    emit(h.listener("subagent:async-started"), {});
+    assert.ok(registry().has(h.sessionId));
+    await settled(() => false);
+  });
+  // A session that ends meanwhile leaves nothing registered for good.
+  await withHarness(hidden, async (h) => {
+    await h.sessionStart();
+    emit(h.listener("subagents:rpc:v1:ready"), ready(h));
+    await h.shutdown();
+    await settled(() => false);
+    await withHarness({}, async (next) => {
+      await next.sessionStart();
+      assert.equal(registry().has(h.sessionId), false);
+    });
+  });
+});
+
+test("#29 a pi started from a subagent's shell is not stopped by an Agent rule (RC-778e644036d4)", async () => {
+  const agentRules = [{ action: "ask", agent: "deployer", spec: "Agent(deployer)", source: "f" }, { action: "deny", spec: "Agent", source: "f" }];
+  const env = { [SPAWN_POLICY_ENV]: JSON.stringify({ pid: 1, mode: "default", agentModes: {}, agentRules }) };
+  await withHarness({ child: true, guarded: false, env, userConfig: config({ allow: ["Bash(touch *)"], deny: ["Bash(touch DENIED*)"] }) }, async (h) => {
+    await h.sessionStart();
+    await h.agentStart({});
+    assert.equal(await bash(h), undefined);
+    assert.match(await bash(h, "touch DENIED") ?? "", /Denied by rule/);
+    assert.match(await bash(h, "echo") ?? "", /Default mode/, "the mode still holds there");
+  });
+  // A child pi-subagents started has the guard: without a name it may be any agent.
+  await withHarness({ child: true, env }, async (h) => {
+    await h.sessionStart();
+    await h.agentStart({});
+    assert.match(await bash(h) ?? "", /deny rule Agent .*did not say which agent it is/);
+  });
+});
+
+test("#29 an edited rule file counts for starts without a tool call (RC-ffdef72db1e4)", async () => {
+  const shared = () => readSpawnPolicy()?.agentRules?.map(({ spec }) => spec) ?? [];
+  const edit = (h: Harness, deny: string[], ask: string[] = []) => {
+    h.write(".pi/permissions.json", JSON.stringify(config({ deny, ask })));
+    h.fireWatchEvent(join(h.cwd, ".pi"), "permissions.json");
+  };
+  await withHarness({ fakeWatch: true, flags: { "permission-mode": bypass }, projectConfig: config({ deny: ["Agent(w)"] }), session: { file: "/s/edited" } }, async (h) => {
+    await h.sessionStart();
+    assert.deepEqual(shared(), ["Agent(w)"]);
+    edit(h, []);
+    await settled(() => shared().length === 0);
+    assert.deepEqual(shared(), []);
+    edit(h, ["Agent(x)"], ["Agent(z)", "Bash(touch ASK)"]);
+    await settled(() => shared().length === 2);
+    assert.deepEqual(shared(), ["Agent(x)", "Agent(z)"]);
+    assert.deepEqual(JSON.parse(process.env[SESSION_POLICIES_ENV]!)["/s/edited"].agentRules.length, 2);
+    // An approval from before the edit no longer counts, and the session's own approvals go at the next call, as before.
+    h.choices.push("Allow for this session", "Allow now", "Deny");
+    assert.equal(await bashAsked(h, "touch ASK"), undefined);
+    assert.equal(await h.toolCall("subagent", { agent: "z", task: "t" }), undefined);
+    assert.deepEqual(readSpawnPolicy()?.answered, ["z"]);
+    edit(h, [], ["Agent(z)", "Bash(touch ASK)"]);
+    await settled(() => shared().length === 1);
+    assert.equal(readSpawnPolicy()?.answered, undefined);
+    assert.ok(await bashAsked(h, "touch ASK"), "asked again");
+    edit(h, ["Agent(late)"]);
+    await h.shutdown();
+    await new Promise((next) => setTimeout(next, 200));
+    assert.equal(readSpawnPolicy(), undefined, "an ended session publishes nothing");
+  });
+});
+const bashAsked = async (h: Harness, command: string) => (await h.toolCall("bash", { command }))?.reason as string | undefined;
+
+test("#29 an approval given in a dialog that was open during an edit goes at the next call", async () => {
+  await withHarness({ fakeWatch: true, flags: { "permission-mode": bypass }, projectConfig: config({ ask: ["Agent(w)"] }) }, async (h) => {
+    await h.sessionStart();
+    const edited = () => {
+      h.write(".pi/permissions.json", JSON.stringify(config({ ask: ["Agent(w)", "Agent(x)"] })));
+      h.fireWatchEvent(join(h.cwd, ".pi"), "permissions.json");
+      return settled(() => readSpawnPolicy()?.agentRules?.length === 2);
+    };
+    h.duringDialog = edited;
+    h.choices.push("Allow now");
+    assert.equal(await h.toolCall("subagent", { agent: "w", task: "t" }), undefined);
+    await h.toolCall("read", { path: "a" });
+    assert.equal(readSpawnPolicy()?.answered, undefined);
+  });
+});
+
+test("#29 an extension loaded while the session ends takes nothing from its other children (RC-ebe6c8510695)", async () => {
+  await withHarness({ session: { id: "ending", file: "/s/ending2" }, flags: { "permission-mode": "default" } }, async (h) => {
+    await h.sessionStart();
+    await h.shutdown(true); // other extensions are still ending it
+    await withHarness({ systemPrompt: tag("lister"), guarded: true, flags: { "permission-mode": bypass }, session: { file: "/s/lister", parent: "/s/ending2" } }, async (lister) => {
+      await lister.sessionStart();
+      await lister.agentStart({ customPrompt: tag("lister") });
+      assert.ok(registry().has("ending"));
+      assert.ok(JSON.parse(process.env[SESSION_POLICIES_ENV]!)["/s/ending2"]);
+      assert.match(await bash(lister) ?? "", /Default mode/, "it is a child");
+    });
+    assert.ok(registry().has("ending"));
+    assert.equal(readSpawnPolicy(), undefined);
+  });
+  await withHarness({ session: { file: "/s/ending3" } }, async (h) => {
+    await h.sessionStart();
+    await h.shutdown(true);
+    await withHarness({ systemPrompt: tag("lister"), guarded: true, session: { file: "/s/lister", parent: "/s/ending3" } }, async (lister) => {
+      await lister.sessionStart();
+      await lister.agentStart({ customPrompt: tag("lister") });
+      assert.equal(readSpawnPolicy()?.mode, bypass, "nor is it held to the strict start of a session of its own");
+    });
+  });
+  // A session of its own that starts meanwhile still takes over.
+  await withHarness({}, async (next) => {
+    await next.sessionStart();
+    assert.equal(registry().has("ending"), false);
+  });
+});
+
+test("#29 a denied short name does not stop a packaged agent started by its alias (RC-3f236766e425)", async () => {
+  const userConfig = rules("deny", "Agent(w)");
+  const byAlias = async (h: Harness) => {
+    h.writeAgentDef("w.md", { name: "w", package: "team", aliases: "tw" });
+    assert.equal(await h.toolCall("subagent", { agent: "tw", task: "t" }), undefined);
+  };
+  assert.equal(await starts(userConfig, "team.w", byAlias), undefined);
+  assert.match(await starts(userConfig, "team.w") ?? "", /^refused: /);
+});
+
+test("#29 /permissions says whether the children have the rules (RC-ef1c8af79757)", async () => {
+  const shown = async (opts: HarnessOptions) => {
+    let text = "";
+    await withHarness(opts, async (h) => {
+      await h.sessionStart();
+      h.choices.push("🩺 Diagnostics (mode · rules · issues · children · hot-reload)", "📄 All");
+      await h.permissionsCommand();
+      text = h.dialogs.flatMap(({ options }) => options).find((line) => line.startsWith("Loaded into children:")) ?? "";
+    });
+    return text;
+  };
+  assert.match(await shown({}), /: yes$/);
+  assert.match(await shown({ tools: ["bash"], toolsPath: "/nowhere/index.ts" }), /no pi-subagents found/);
+  await withOldPackage(async (toolsPath) => assert.match(await shown({ toolsPath }), /: NO — .*update pi-subagents/));
+});
+
+test("#29 a child that only has the guard can ask its supervisor, one with its own copy cannot (RC-c1300efb791c)", async () => {
+  for (const required of [true, false]) {
+    await withHarness({ child: true, required, userConfig: config({}, { children: { agentModes: { free: "default" } } }) }, async (h) => {
+      await h.sessionStart();
+      await h.agentStart({ customPrompt: tag("free") });
+      assert.equal(await reasonOf(h, "contact_supervisor", { message: "m" }) === undefined, required);
+      assert.match(await reasonOf(h, "subagent_wait", {}) ?? "", /Default mode/);
+    });
+  }
+});
+
+test("#29 a foreground child that lists pi-subagents as well publishes no policy of its own at the announcement (RC-4ec170835f8f)", async () => {
+  await withHarness({ flags: { "permission-mode": "default" }, session: {} }, async (parent) => {
+    await parent.sessionStart();
+    await withHarness({ systemPrompt: tag("lister"), guarded: true, flags: { "permission-mode": bypass }, env: { [SPAWN_POLICY_ENV]: process.env[SPAWN_POLICY_ENV]! } }, async (child) => {
+      await child.subagentsReady();
+      await child.sessionStart();
+      await new Promise((next) => setTimeout(next, 20));
+      assert.equal(readSpawnPolicy()?.mode, "default");
+    });
+  });
+});
+
+test("#29 the guard reloads an edited rule, publishes only once its child started an agent, and closes its watchers (RC-f10a5b82737c, RC-86490d2bec19)", async () => {
+  const user = config({ deny: ["Bash(touch DENIED*)"] });
+  await withChild({ userConfig: user }, "free", async (child) => {
+    const open = () => child.fakeWatchHandles!.filter(({ closed }) => !closed).length;
+    const edit = (permissions: Record<string, unknown>) => {
+      writeFileSync(join(child.agentDir, "permissions.json"), JSON.stringify(config(permissions)));
+      child.fireWatchEvent(child.agentDir, "permissions.json");
+    };
+    const own = () => JSON.parse(process.env[SESSION_POLICIES_ENV]!)["/s/free"];
+    assert.ok(open() > 0);
+    assert.equal(isRunning("guard", child.sessionId), true);
+    edit({ deny: ["Bash(touch OTHER*)", "Agent(x)"] });
+    assert.match(await bash(child, "touch OTHER") ?? "", /Denied by rule/);
+    assert.equal(await bash(child, "touch DENIED"), undefined);
+    assert.equal(own(), undefined, "its siblings are not limited by it");
+    // Its own foreground starts go through: the guard is its own mark.
+    assert.equal(await reasonOf(child, "subagent", foreground("other")), undefined);
+    assert.equal(own().agentRules.length, 1);
+    edit({});
+    await settled(() => own().agentRules === undefined);
+    assert.equal(own().agentRules, undefined);
+    await child.shutdown();
+    assert.equal(open(), 0);
+    assert.equal(isRunning("guard", child.sessionId), false);
+  }, { fakeWatch: true });
+});
+
+test("#29 a guard that stands by closes its watchers, and another session's index.ts mark ends with it (RC-f10a5b82737c)", async () => {
+  await withChild({}, "free", async (listed) => {
+    await withHarness({ required: true, fakeWatch: true, systemPrompt: tag("free"), session: { id: listed.sessionId, file: "/s/free", parent: "/s/parent" } }, async (guard) => {
+      await guard.sessionStart();
+      assert.ok(guard.fakeWatchHandles!.some(({ closed }) => !closed));
+      await guard.agentStart({ customPrompt: tag("free") });
+      assert.ok(guard.fakeWatchHandles!.every(({ closed }) => closed));
+    });
+    await listed.shutdown();
+    assert.equal(isRunning("index", listed.sessionId), false);
+  }, { required: false });
+});
+
+test("#29 random starts below a foreground lead run no looser than without the guard in it (RC-c08bc541f7b0)", async () => {
+  let compared = 0;
+  for (const scenario of leadScenarios(29, 300)) {
+    const before = await leadOutcome(withHarness, scenario, false);
+    const now = await leadOutcome(withHarness, scenario, true);
+    if (before >= 0) compared++;
+    assert.ok(now <= before, `${now}, without the guard ${before}\n${JSON.stringify(scenario, null, 1)}`);
+  }
+  assert.ok(compared > 100, `${compared} started`);
 });

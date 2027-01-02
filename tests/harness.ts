@@ -13,6 +13,7 @@ import type { FSWatcher, WatchListener } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import guard from "../guard.ts";
 import extension from "../index.ts";
 import { markRunning, unmarkRunning } from "../required.ts";
 
@@ -45,8 +46,8 @@ export type HarnessOptions = {
   commands?: string[];
   /** Boot the copy pi-subagents loads into every child (guard.ts). */
   required?: boolean;
-  /** A child whose parent did not have this extension loaded into it. */
-  unguarded?: boolean;
+  /** Whether guard.ts runs in this session besides; default: in a background child (`child`). */
+  guarded?: boolean;
   /** ctx.isProjectTrusted() result. */
   trusted?: boolean;
   /** ctx.sessionManager: the session's id and file, and the file of the session that started it. */
@@ -116,6 +117,7 @@ export function boot(opts: HarnessOptions = {}) {
   const ui = {
     select: async (title: string, options: string[]): Promise<string | undefined> => {
       dialogs.push({ title, options });
+      await harness.duringDialog?.();
       const choice = choices.shift();
       return typeof choice === "string" ? choice : undefined;
     },
@@ -131,7 +133,10 @@ export function boot(opts: HarnessOptions = {}) {
     registerFlag: (name: string, _def: unknown) => {
       registrations.flags.push(name);
     },
-    getFlag: (name: string) => opts.flags?.[name],
+    getFlag: (name: string) => {
+      if (over) throw new Error("This extension ctx is stale");
+      return opts.flags?.[name];
+    },
     getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name, sourceInfo: { path: opts.toolsPath ?? SUBAGENTS } })),
     getCommands: () => (opts.commands ?? []).map((name) => ({ name, source: name.startsWith("prompt:") ? "prompt" : "extension", sourceInfo: { path: name.endsWith("subagents") ? SUBAGENTS : "/other/index.ts" } })),
     events: { on: (event: string, handler: (data: unknown) => void) => void listeners.set(event, handler) },
@@ -156,13 +161,16 @@ export function boot(opts: HarnessOptions = {}) {
     getHeader: () => (opts.session?.parent ? { parentSession: opts.session.parent } : {}),
   };
   const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager, ...(opts.trusted === undefined ? {} : { isProjectTrusted: () => opts.trusted }), getSystemPrompt: () => opts.systemPrompt ?? "" });
-  if (!opts.unguarded) markRunning("guard", id);
+  if (opts.guarded ?? (opts.child && !opts.required)) markRunning("guard", id);
 
   let booted: Promise<void> | undefined;
-  const ensureBooted = () => (booted ??= extension(stubPi as never, { ...(fakeWatch ? { watchFn: fakeWatch.fn } : {}), ...(opts.required ? { required: true } : {}) }));
+  const ensureBooted = () => (booted ??= (opts.required ? guard : extension)(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));
 
   let seq = 0;
-  return {
+  let over = false;
+  const harness = {
+    /** Runs while a dialog is open. */
+    duringDialog: undefined as (() => Promise<void>) | undefined,
     home,
     sessionId: id,
     agentDir,
@@ -188,8 +196,17 @@ export function boot(opts: HarnessOptions = {}) {
       await ensureBooted();
       await listeners.get(event)!({});
     },
-    shutdown: async () => {
+    /** Another extension asks pi-subagents for something over its RPC. */
+    subagentsRequest: async (method: string) => {
+      await ensureBooted();
+      await listeners.get("subagents:rpc:v1:request")!({ version: 1, requestId: "r", method });
+    },
+    /** The handler that was registered for an event on the shared bus. */
+    listener: (event: string) => listeners.get(event)!,
+    /** The session ends; `ending`: other extensions are still handling that. */
+    shutdown: async (ending = false) => {
       await handlers.get("session_shutdown")!({}, makeCtx(false));
+      over = !ending;
     },
     /** Fire before_agent_start with the prompt parts pi-subagents launched the child with. */
     agentStart: async (systemPromptOptions: { customPrompt?: string; appendSystemPrompt?: string }) => {
@@ -232,6 +249,7 @@ export function boot(opts: HarnessOptions = {}) {
 
     dispose: () => {
       handlers.get("session_shutdown")?.({}, makeCtx(false));
+      over = true;
       unmarkRunning("guard", id);
       for (const [key, value] of Object.entries(savedEnv)) {
         if (value !== undefined) process.env[key] = value;
@@ -242,6 +260,7 @@ export function boot(opts: HarnessOptions = {}) {
       rmSync(cwd, { recursive: true, force: true });
     },
   };
+  return harness;
 }
 
 export type Harness = ReturnType<typeof boot>;

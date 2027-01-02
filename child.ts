@@ -11,6 +11,9 @@
  *
  * The parent's spawn policy (#23, `PI_PERMISSIONS_SPAWN_POLICY`, see spawn.ts)
  * is the second channel: it reaches children whose start carries no binding.
+ * It is one per process, so the policy of the session that started the child
+ * (`PI_PERMISSIONS_SESSION_POLICIES`) is the third, and the only one for the
+ * guard (guard.ts). The strictest of what each gives the child counts.
  *
  * Per-agent overrides (D8): `permissionMode` in the spawning agent's
  * definition-file frontmatter, or `children.agentModes` in pi-permissions
@@ -19,7 +22,7 @@
  * extension. A binding is an upper limit: no override makes the child looser
  * than its `mode`, or than the mode it names for the child's agent.
  *
- * Only when both channels are missing or undecodable does a child without an
+ * Only when all of them are missing or undecodable does a child without an
  * override get the rules-on-bypass floor (the FS2 baseline).
  */
 

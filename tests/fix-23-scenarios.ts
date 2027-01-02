@@ -9,8 +9,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import type { Harness, HarnessOptions } from "./harness.ts";
 
-type WithHarness = (opts: HarnessOptions, fn: (h: Harness) => Promise<void>) => Promise<void>;
-type Call = { form: "single" | "tasks" | "chain" | "workflow"; agent: string; cwd?: string; async?: boolean };
+export type WithHarness = (opts: HarnessOptions, fn: (h: Harness) => Promise<void>) => Promise<void>;
+export type Call = { form: "single" | "tasks" | "chain" | "workflow"; agent: string; cwd?: string; async?: boolean };
 export type Scenario = {
   /** --permission-mode of the session. */
   mode?: string;
@@ -27,9 +27,9 @@ export type Scenario = {
 export type Outcome = -1 | 0 | 1 | 2;
 
 const POLICY = "PI_PERMISSIONS_SPAWN_POLICY";
-const tag = (name: string) => `<active_agent name="${name}"/>\n\nAgent body.`;
+export const tag = (name: string) => `<active_agent name="${name}"/>\n\nAgent body.`;
 
-function put(h: Harness, files: Record<string, string>): void {
+export function put(h: Harness, files: Record<string, string>): void {
   for (const [path, content] of Object.entries(files)) {
     const target = path.startsWith("A:") ? join(h.agentDir, path.slice(2)) : join(h.home, path);
     mkdirSync(dirname(target), { recursive: true });
@@ -37,17 +37,17 @@ function put(h: Harness, files: Record<string, string>): void {
   }
 }
 
-async function agentStart(h: Harness, name: string): Promise<void> {
+export async function agentStart(h: Harness, name: string): Promise<void> {
   if (h.registrations.events.includes("before_agent_start")) await h.agentStart({ customPrompt: tag(name) });
 }
 
-async function modeOf(h: Harness): Promise<Outcome> {
+export async function modeOf(h: Harness): Promise<Outcome> {
   if (!(await h.toolCall("bash", { command: "touch x" }, false))?.block) return 2;
   return (await h.toolCall("write", { path: "a", content: "" }, false))?.block ? 0 : 1;
 }
 
 /** Make the call and the launch offer pi-subagents makes for its child; undefined when one is blocked. */
-async function start(h: Harness, call: Call): Promise<{ cwdInHome: string; env: Record<string, string> } | undefined> {
+export async function start(h: Harness, call: Call): Promise<{ cwdInHome: string; env: Record<string, string> } | undefined> {
   const child = { agent: call.agent, task: "t", ...(call.cwd ? { cwd: call.cwd } : {}) };
   const input: Record<string, unknown> = call.form === "single" ? { ...child, ...(call.async === undefined ? {} : { async: call.async }) }
     : call.form === "tasks" ? { tasks: [child] }
