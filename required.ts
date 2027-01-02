@@ -1,0 +1,90 @@
+/**
+ * Loads this extension into every local child (#29). pi-subagents loads no
+ * extension of the parent into a foreground child, nor into an agent whose
+ * `extensions` list leaves it out. What a host registers with
+ * `registerRequiredChildExtensions` it does load there, and it refuses the start
+ * when that fails.
+ */
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { subagentsPackage } from "./child.ts";
+
+export const GUARD_FILE = fileURLToPath(new URL("./guard.ts", import.meta.url));
+const ID = "pi-permissions";
+
+type Registration = { dispose(): void };
+type RequiredExtensions = {
+  registerRequiredChildExtensions?: (input: { sessionId: string; extensions: Array<{ id: string; path: string }>; requireForAllRunners?: boolean }) => Registration;
+};
+/** `problem`: why children of this session may run without this extension. */
+export type Requirement = { registration?: Registration; problem?: string };
+
+/** Whether the registration another extension made for this session names this extension too. */
+function heldByAnother(sessionId: string): boolean {
+  const registry = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-subagents.required-child-extensions.v1")] as { bySession?: unknown } | undefined;
+  const entries = registry?.bySession instanceof Map ? registry.bySession.get(sessionId) : undefined;
+  return Array.isArray(entries) && entries.some((entry: { path?: unknown } | null) => entry?.path === realpathSync(GUARD_FILE));
+}
+
+/** The installed pi-subagents, by the files that registered its tools and commands; a `--tools` list can hide the tools. */
+function findSubagents(pi: ExtensionAPI): { dir: string | undefined; tool: boolean } {
+  const tools = pi.getAllTools?.() ?? [];
+  const tool = tools.find(({ name }) => name === "subagent");
+  const sources = [tool, ...tools, ...(pi.getCommands?.() ?? [])].map((each) => each?.sourceInfo?.path);
+  for (const path of new Set(sources)) {
+    const dir = subagentsPackage(path);
+    if (dir) return { dir, tool: tool !== undefined };
+  }
+  return { dir: undefined, tool: tool !== undefined };
+}
+
+/** Empty when pi-subagents is not installed: then there are no children. */
+export async function requireInChildren(pi: ExtensionAPI, sessionId: string): Promise<Requirement> {
+  const { dir, tool } = findSubagents(pi);
+  if (!dir) return tool ? { problem: "the subagent tool does not come from a pi-subagents package it can find" } : {};
+  let register: RequiredExtensions["registerRequiredChildExtensions"];
+  try {
+    // Resolved from its own package: a bare import finds nothing from another git install.
+    const file = createRequire(join(dir, "package.json")).resolve("pi-subagents/required-child-extensions");
+    register = (await import(pathToFileURL(file).href) as RequiredExtensions).registerRequiredChildExtensions;
+    if (typeof register !== "function") throw new Error("registerRequiredChildExtensions is missing");
+  } catch (error) {
+    return { problem: `the pi-subagents in ${dir} cannot load it there (${messageOf(error)}); update pi-subagents and restart pi` };
+  }
+  try {
+    return { registration: register({ sessionId, extensions: [{ id: ID, path: GUARD_FILE }] }) };
+  } catch (error) {
+    if (heldByAnother(sessionId)) return {};
+    return {
+      problem: `it could not be registered for them (${messageOf(error)}). If another extension registers required child extensions, `
+        + `add ${GUARD_FILE} to its list, load it before pi-permissions, and restart pi`,
+    };
+  }
+}
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n")[0];
+
+/** Session ids in which a copy of this extension runs, by copy. On globalThis: every session loads its own copy of this module. */
+function running(copy: "index" | "guard"): Set<string> {
+  const store = globalThis as { [key: symbol]: Set<string> | undefined };
+  return store[Symbol.for(`pi-permissions.running-${copy}`)] ??= new Set();
+}
+export const markRunning = (copy: "index" | "guard", sessionId: string) => void running(copy).add(sessionId);
+export const unmarkRunning = (copy: "index" | "guard", sessionId: string) => void running(copy).delete(sessionId);
+export const isRunning = (copy: "index" | "guard", sessionId: string) => running(copy).has(sessionId);
+
+/** Session start warning for a {@link Requirement} with a problem. */
+export function unguardedWarning(problem: string): string {
+  return `pi-permissions is not loaded into the subagents of this session: ${problem}. Until then, starts that run in the foreground, `
+    + `or can, are blocked (not those of /run and other commands), and background agents with an extensions list of their own run without its rules.`;
+}
+
+export function unguardedReason(spec: string, problem: string): string {
+  return `Blocked by child permission policy: ${spec} can run a subagent in the foreground, where pi-permissions is not loaded, `
+    + `so no rule would apply to it: ${problem}. `
+    + `Until then, start the agent in the background with subagent: omit async or pass async: true (an agent file with async: false needs async: true).`;
+}

@@ -82,6 +82,14 @@ import {
   clearSpawnPolicy,
   foregroundReason,
   handedPolicy,
+  handedRules,
+  mergeRules,
+  refinesAgent,
+  refusedReason,
+  refusingRule,
+  sessionPolicy,
+  setSessionPolicy,
+  strictestPolicy,
   mergeNames,
   mentionsActiveAgent,
   namedAgentRule,
@@ -91,8 +99,11 @@ import {
   spawnTargets,
   unseenAgentsReason,
   withdrawSpawnPolicy,
+  type Handed,
+  type HandedRule,
   type SpawnPolicy,
 } from "./spawn.ts";
+import { isRunning, markRunning, requireInChildren, unguardedReason, unguardedWarning, unmarkRunning, type Requirement } from "./required.ts";
 import { parseRuleSpec } from "./rules/parse.ts";
 
 /** `from`: the directory of the session that starts the agent; `cwd`: the one the agent runs in. */
@@ -102,43 +113,58 @@ type UiContext = {
   ui: any;
   hasUI?: boolean;
   cwd?: string;
+  sessionManager?: {
+    getSessionId?: () => string;
+    getSessionFile?: () => string | undefined;
+    getHeader?: () => { parentSession?: string } | null;
+  };
 };
 
 /** Free by nature in every non-bypass baseline (no side effects to gate). */
 const FREE_PI_TOOLS = new Set(["todo", "ask_user_question"]);
 
+const ACTIVE_AGENTS = /<active_agent name="[^"]*"\/>/g;
+/** Opens pi-subagents' editor first and runs in the foreground. */
+const clarifies = (input: Record<string, unknown> | undefined) =>
+  input?.clarify === true || (input?.options as { clarify?: unknown } | undefined)?.clarify === true;
+
 /** Optional production-identical injection points (tests pass fakes). */
 export type ExtensionDeps = {
   /** fs.watch replacement — hermetic tests drive events deterministically. */
   watchFn?: WatchFn;
+  /** This copy is the one pi-subagents loads into every child (guard.ts). */
+  required?: boolean;
 };
 
 export default async function permissionExtension(pi: ExtensionAPI, deps: ExtensionDeps = {}) {
-  pi.registerFlag("permission-mode", {
-    description: "Permission mode (default, acceptEdits, bypassPermissions)",
-    type: "string",
-    default: "",
-  });
-  pi.registerFlag("dangerously-skip-permissions", {
-    description: "Bypass permission prompts (deny/ask rules and the safety floor still apply)",
-    type: "boolean",
-    default: false,
-  });
+  const required = deps.required === true;
+  if (!required) {
+    pi.registerFlag("permission-mode", {
+      description: "Permission mode (default, acceptEdits, bypassPermissions)",
+      type: "string",
+      default: "",
+    });
+    pi.registerFlag("dangerously-skip-permissions", {
+      description: "Bypass permission prompts (deny/ask rules and the safety floor still apply)",
+      type: "boolean",
+      default: false,
+    });
+  }
 
   const home = homedir();
   // A foreground child that loads this extension itself is found at session_start:
   // it runs in the parent's process, without the env marker.
   const ownProcessChild = process.env.PI_SUBAGENT_CHILD === "1";
-  let isChild = ownProcessChild;
+  let isChild = ownProcessChild || required;
 
   // FS4 child-side inheritance inputs, read once at load (snapshot at child
   // startup — never live-tracked): the parent's binding on this spawn, which a
   // workflow script can also write, and the parent's spawn policy, which it
   // cannot. The stricter one counts, and nothing in the child loosens the binding.
   const spawnPolicy = readSpawnPolicy();
-  const handed = handedPolicy(spawnPolicy);
+  let handed = handedPolicy(spawnPolicy);
   const bindingMode = readInheritedMode();
-  const inheritedMode = strictestMode(bindingMode, handed?.mode);
+  let inheritedMode = strictestMode(bindingMode, handed?.mode);
   const boundModes = readBoundModes();
   /** Identifies this session among those publishing a policy in this process; a child's own process has no parent to restore. */
   const session = ownProcessChild ? undefined : Symbol("session");
@@ -153,6 +179,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    */
   let startupLimit: PermissionMode | undefined;
   let startupWarning: string | undefined;
+  /** The parent's `Agent` rule that keeps this child from running (refusingRule). */
+  let refusal: HandedRule | undefined;
+  /** Loads this extension into the children of this session (required.ts); set at session_start, never in a child. */
+  let requirement: Requirement = {};
   let childMode: PermissionMode = "bypassPermissions"; // floor until resolved
   let childModeWarning: string | undefined; // children have no UI: added to block reasons
 
@@ -183,6 +213,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
    * the mode any offer of that agent is held to it in the foreground check.
    */
   const batchLimits = new Map<string, PermissionMode>();
+  /** Agents whose start passed every `Agent` rule here, for children started later without a tool call to ask at. */
+  const answered = new Set<string>();
   const launchKey = (agent: unknown, task: unknown) => JSON.stringify([agent, task]);
 
   /** Agent files read so far: emptied for each tool call and whenever they may have changed since. */
@@ -260,8 +292,42 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       ...(Object.keys(startedAs).length > 0 ? { startedAs } : {}),
     };
   };
+  const sessionId = (ctx: UiContext) => ctx.sessionManager?.getSessionId?.() ?? "";
+  /** Set at session_start: children in this process find this session's policy by it. */
+  let sessionFile: string | undefined;
+  const agentPolicy = (shared?: SpawnPolicy) => {
+    const agentRules = mergeRules(handedRules(rules), handed?.agentRules, shared?.agentRules);
+    const names = new Set([...answered, ...(handed?.answered ?? []), ...(shared?.answered ?? [])]);
+    return { ...(agentRules.length > 0 ? { agentRules } : {}), ...(names.size > 0 && agentRules.length > 0 ? { answered: [...names] } : {}) };
+  };
   const publishParentPolicy = () => {
-    publishSpawnPolicy({ mode, agentModes: configAgentModes(childrenKeys), ...startedAgents() }, session);
+    const policy = { mode, agentModes: configAgentModes(childrenKeys), ...startedAgents(), ...agentPolicy() };
+    publishSpawnPolicy(policy, session);
+    setSessionPolicy(sessionFile, policy);
+  };
+
+  /**
+   * A foreground child runs in its parent's process, and the environment there
+   * may hold the policy of another session. The child's own parent is known by
+   * its session file; without one (`--no-session`) any of them may be it.
+   */
+  const findParentPolicy = (ctx: UiContext) => {
+    const parentFile = ctx.sessionManager?.getHeader?.()?.parentSession;
+    const own = sessionPolicy(parentFile);
+    const shared = !parentFile && required && spawnPolicy?.pid === process.pid ? spawnPolicy : undefined;
+    const parent: Handed | undefined = own ?? shared;
+    if (!parent) return;
+    handed = handed && !(required && own) ? strictestPolicy(handed, parent) : parent;
+    inheritedMode = strictestMode(bindingMode, handed.mode);
+  };
+
+  /** An agent that lists the extension itself, and a background child, run index.ts too: that copy acts. */
+  const standsBy = (ctx: UiContext) => required && isRunning("index", sessionId(ctx));
+
+  /** Why the children of this session may run without this extension; undefined when they cannot. */
+  const unguarded = (ctx: UiContext): string | undefined => {
+    if (!isChild) return requirement.problem;
+    return required || isRunning("guard", sessionId(ctx)) ? undefined : "the session that started this subagent did not load it there";
   };
 
   /**
@@ -319,11 +385,13 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     const started = startedAgents();
     const recorded = strictestModes(started.spawnedModes, foreign?.spawnedModes);
     const startedAs = mergeNames(started.startedAs, foreign?.startedAs);
+    setSessionPolicy(sessionFile, { mode: childMode, agentModes: strictestModes(configAgentModes(childrenKeys), handed?.agentModes), ...started, ...agentPolicy() });
     publishSpawnPolicy({
       mode: shared,
       agentModes: foreign ? capped(agentModes) : agentModes,
       spawnedModes: foreign ? capped(recorded) : recorded,
       ...(Object.keys(startedAs).length > 0 ? { startedAs } : {}),
+      ...agentPolicy(foreign),
       upstream: handed ?? null,
     }, session);
     published = process.env[SPAWN_POLICY_ENV];
@@ -361,6 +429,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     cache.clear();
     agentCache.clear();
     approvedLaunches.clear();
+    answered.clear();
     batchLimits.clear();
     lookups.clear();
     publishParentPolicy();
@@ -369,14 +438,23 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     updateStatus(ctx);
   };
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx: UiContext & { getSystemPrompt?: () => string }) => {
     const cwd = resolve(ctx.cwd ?? process.cwd());
+    const systemPrompt = ctx.getSystemPrompt?.();
+    if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(systemPrompt)) isChild = true;
+    if (!isChild) {
+      // First of all: pi-subagents may already be resuming a workflow. Pi can also send this event twice.
+      requirement.registration?.dispose();
+      requirement = {};
+      requirement = await requireInChildren(pi, sessionId(ctx));
+    }
     const loaded = await reloadState(cwd);
     cache.clear();
     agentCache.clear();
+    sessionFile = ctx.sessionManager?.getSessionFile?.();
+    if (isChild) findParentPolicy(ctx);
 
-    if (!isChild && spawnPolicy?.pid === process.pid && mentionsActiveAgent(ctx.getSystemPrompt?.())) isChild = true;
-    if (!ownProcessChild) {
+    if (!ownProcessChild && !required) {
       // Flags/config resolve the startup mode (no persistence across
       // restarts; D4 hard default bypassPermissions, defaultMode honored).
       if (pi.getFlag("dangerously-skip-permissions") === true) {
@@ -413,8 +491,12 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       };
       startupLimit = ownProcessChild
         ? earlierPin({ agentName: envAgentName, cwd, children: childrenKeys, home, agentDir: getPiAgentDir(), onRemoved })
-        : mode;
+        : required ? undefined : mode;
       setChildMode(cwd);
+      // Here it still stops the start. A prompt that names several agents is settled in before_agent_start.
+      const named = new Set([...(systemPrompt ?? "").matchAll(ACTIVE_AGENTS)].map(([tag]) => activeAgentName({ customPrompt: tag })));
+      const rule = required && named.size === 1 ? refusingRule(handed, [...named][0]) : undefined;
+      if (rule) throw new Error(refusedReason(rule, [...named][0]));
     }
 
     // FS5: watch the three pi rule/config scopes + the MCP registry inputs;
@@ -425,23 +507,38 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       notifyWarnings(ctx);
       updateStatus(ctx);
       publishParentPolicy();
+      if (requirement.problem) {
+        const warning = unguardedWarning(requirement.problem);
+        ctx.ui.notify(warning, "warning");
+        if (!ctx.hasUI) console.error(warning);
+      }
     }
+    markRunning(required ? "guard" : "index", sessionId(ctx));
   });
 
   // The agent's name comes with the prompt, so this runs before any tool call.
   pi.on("before_agent_start", async (event, ctx) => {
     if (!isChild) return;
+    if (standsBy(ctx)) {
+      watcher.stop();
+      return;
+    }
     const agentName = activeAgentName(event.systemPromptOptions) ?? childAgentName;
     if (agentName !== childAgentName) {
       childAgentName = agentName;
       setChildMode(resolve(ctx.cwd ?? process.cwd()));
     }
+    refusal = refusingRule(handed, childAgentName);
     lookups.clear();
     publishChildPolicy();
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
     watcher.stop();
+    requirement.registration?.dispose();
+    requirement = {};
+    unmarkRunning(required ? "guard" : "index", sessionId(ctx));
+    if (!standsBy(ctx)) setSessionPolicy(sessionFile, undefined);
     if (session) (isChild ? withdrawSpawnPolicy : clearSpawnPolicy)(session);
   });
 
@@ -575,12 +672,20 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   ): string | undefined => {
     if (toolName !== WORKFLOW_TOOL && !targets.some((target) => target.family === "agent")) return undefined;
     const offered = launchesOffered();
+    const problem = unguarded(ctx);
+    // A workflow script can start a foreground child in ways its launch offer does not show.
+    if (problem && (toolName === WORKFLOW_TOOL || refinesAgent(toolName, input))) return unguardedReason(toolName, problem);
     const resumed = toolName === LAUNCH_TOOL && typeof input?.resume === "string";
     if ((toolName === WORKFLOW_TOOL && !offered) || (resumed && !input?.agent)) {
       const rule = namedAgentRule(rules);
       if (rule) return unseenAgentsReason(rule);
     }
     if (toolName === WORKFLOW_TOOL) return undefined;
+    if (refinesAgent(toolName, input)) {
+      // Always in the foreground, where the child keeps to its own mode.
+      starts.push({ agentName: targets[0]!.agent!, cwd, from: cwd });
+      return undefined;
+    }
 
     // The children of a batch take no `async` from the call; where they are offered, the offer decides.
     const batch = toolName === "subagent" ? batchAgents(input) : [];
@@ -597,10 +702,11 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
         : toolName === LAUNCH_TOOL ? strictestMode(own, batchLimits.get(start.agentName))!
         : limitedMode(start, batch.length > 0);
       // A resumed child always runs in the background.
-      if (childSpawnMode === "bypassPermissions" || resumed || (batch.length > 0 && offered)) continue;
-      if (runsForeground(spawn.async, agent, agent.agentDir, !isChild)) {
-        return foregroundReason(targets.find((target) => target.agent === spawn.agent) ?? targets[0]!, getModeMeta(childSpawnMode).label);
-      }
+      if ((childSpawnMode === "bypassPermissions" && !problem) || resumed || (batch.length > 0 && offered)) continue;
+      const target = targets.find((each) => each.agent === spawn.agent) ?? targets[0]!;
+      const foreground = runsForeground(spawn.async, agent, agent.agentDir, !isChild);
+      if (foreground && childSpawnMode !== "bypassPermissions") return foregroundReason(target, getModeMeta(childSpawnMode).label);
+      if (problem && (foreground || clarifies(input))) return unguardedReason(target.spec, problem);
     }
     return undefined;
   };
@@ -656,6 +762,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       return askDecision(target, verdict.matchedRule, ctx, approvals);
     }
     if (verdict.action === "allow") return undefined;
+    // How a foreground child returns its result; main asked for no approval there either.
+    if (required && !ownProcessChild && target.piTool === "structured_output") return undefined;
 
     // No rule matched — the mode baseline decides.
     if (effective === "bypassPermissions") return undefined;
@@ -666,6 +774,8 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
   };
 
   pi.on("tool_call", async (event, ctx) => {
+    if (standsBy(ctx)) return undefined;
+    if (refusal) return { block: true as const, reason: refusedReason(refusal, childAgentName) };
     const cwd = resolve(ctx.cwd ?? process.cwd());
     if (!rulesLoaded) await reloadState(cwd); // defensive: call before session_start
     lookups.clear();
@@ -682,7 +792,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       cache.clear();
       agentCache.clear();
       // An allow rule saved from a dialog also lands here; it takes no answer back.
-      if (askedSpecs() !== before) approvedLaunches.clear();
+      if (askedSpecs() !== before) {
+        approvedLaunches.clear();
+        answered.clear();
+      }
       watcher.sync(watchedConfigFiles(cwd));
       if (isChild) publishChildPolicy(); // a foreground child; its own mode stays fixed
       else {
@@ -712,7 +825,10 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
     }
     const blocked = await settle(call, verdict, ctx);
     if (blocked) return blocked;
-    for (const start of starts) spawned.set(JSON.stringify([start.agentName, start.cwd]), start);
+    for (const start of starts) {
+      spawned.set(JSON.stringify([start.agentName, start.cwd]), start);
+      answered.add(start.agentName).add(fullName(start));
+    }
     if (isChild) {
       // Also for a workflow: another session in this process may have published since.
       if (starts.length > 0 || event.toolName === WORKFLOW_TOOL) publishChildPolicy();

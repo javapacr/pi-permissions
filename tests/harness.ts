@@ -12,7 +12,13 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import type { FSWatcher, WatchListener } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import extension from "../index.ts";
+import { markRunning, unmarkRunning } from "../required.ts";
+
+/** A stand-in for an installed pi-subagents that can load extensions into children. */
+const SUBAGENTS = fileURLToPath(new URL("./fixtures/pi-subagents/index.ts", import.meta.url));
+let sessions = 0;
 
 export type Dialog = { title: string; options: string[] };
 export type Notification = { message: string; type?: string };
@@ -33,8 +39,14 @@ export type HarnessOptions = {
   env?: Record<string, string>;
   /** Tools pi.getAllTools() reports; default: pi-subagents' launch offer is registered. */
   tools?: string[];
-  /** File pi reports as the source of those tools: the pi-subagents extension that registered them. */
+  /** File pi reports as the source of those tools; default: a stand-in for pi-subagents. */
   toolsPath?: string;
+  /** Boot the copy pi-subagents loads into every child (guard.ts). */
+  required?: boolean;
+  /** A child whose parent did not have this extension loaded into it. */
+  unguarded?: boolean;
+  /** ctx.sessionManager: the session's id and file, and the file of the session that started it. */
+  session?: { id?: string; file?: string; parent?: string };
   /** ctx.getSystemPrompt() result. */
   systemPrompt?: string;
   /** Session directory relative to the home directory; default: a separate temp dir. */
@@ -114,7 +126,7 @@ export function boot(opts: HarnessOptions = {}) {
       registrations.flags.push(name);
     },
     getFlag: (name: string) => opts.flags?.[name],
-    getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name, ...(opts.toolsPath ? { sourceInfo: { path: opts.toolsPath } } : {}) })),
+    getAllTools: () => (opts.tools ?? ["subagent", "subagent_workflow", "subagent_launch"]).map((name) => ({ name, sourceInfo: { path: opts.toolsPath ?? SUBAGENTS } })),
     registerCommand: (name: string, def: { handler: (args: any, ctx: any) => Promise<void> }) => {
       registrations.commands.push(name);
       commandHandlers.set(name, def.handler);
@@ -129,14 +141,22 @@ export function boot(opts: HarnessOptions = {}) {
     },
   };
 
-  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, getSystemPrompt: () => opts.systemPrompt ?? "" });
+  const id = opts.session?.id ?? `s${++sessions}`;
+  const sessionManager = {
+    getSessionId: () => id,
+    getSessionFile: () => opts.session?.file,
+    getHeader: () => (opts.session?.parent ? { parentSession: opts.session.parent } : {}),
+  };
+  const makeCtx = (hasUI: boolean) => ({ ui, hasUI, cwd, sessionManager, getSystemPrompt: () => opts.systemPrompt ?? "" });
+  if (!opts.unguarded) markRunning("guard", id);
 
   let booted: Promise<void> | undefined;
-  const ensureBooted = () => (booted ??= extension(stubPi as never, fakeWatch ? { watchFn: fakeWatch.fn } : {}));
+  const ensureBooted = () => (booted ??= extension(stubPi as never, { ...(fakeWatch ? { watchFn: fakeWatch.fn } : {}), ...(opts.required ? { required: true } : {}) }));
 
   let seq = 0;
   return {
     home,
+    sessionId: id,
     agentDir,
     cwd,
     dialogs,
@@ -193,7 +213,8 @@ export function boot(opts: HarnessOptions = {}) {
     fakeWatchHandles: fakeWatch?.handles,
 
     dispose: () => {
-      handlers.get("session_shutdown")?.({}, { ui, hasUI: false, cwd });
+      handlers.get("session_shutdown")?.({}, makeCtx(false));
+      unmarkRunning("guard", id);
       for (const [key, value] of Object.entries(savedEnv)) {
         if (value !== undefined) process.env[key] = value;
         else delete process.env[key];

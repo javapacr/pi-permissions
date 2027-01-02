@@ -115,17 +115,23 @@ export function readDefinition(filePath: string, lookups: Lookups | undefined): 
   });
 }
 
-/** The agents folder of the pi-subagents package that the file which registered the `subagent` tool belongs to. */
-export function packageAgentsDir(toolPath: string | undefined): string | undefined {
-  for (let dir = dirname(toolPath ?? ""); dirname(dir) !== dir; dir = dirname(dir)) {
+/** The directory of the pi-subagents package that this file belongs to. */
+export function subagentsPackage(file: string | undefined): string | undefined {
+  for (let dir = dirname(file ?? ""); dirname(dir) !== dir; dir = dirname(dir)) {
     try {
       const { name } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { name?: unknown };
-      if (name === "pi-subagents") return join(dir, "agents");
+      if (name === "pi-subagents") return dir;
     } catch {
       // no package.json here
     }
   }
   return undefined;
+}
+
+/** The agents folder of the pi-subagents package that the file which registered the `subagent` tool belongs to. */
+export function packageAgentsDir(toolPath: string | undefined): string | undefined {
+  const dir = subagentsPackage(toolPath);
+  return dir && join(dir, "agents");
 }
 
 /** Loosest last; the removed mode ranks with its fallback. */
