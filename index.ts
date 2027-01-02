@@ -522,7 +522,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
       const cwd = resolve(at.cwd);
       const load = async () => {
         resolveStartupMode(await reloadState(cwd), () => {});
-        if (announced?.id !== ref.id) return; // session_start has done this
+        if (announced?.id !== ref.id) return; // session_start has done this, or the session is over
         self = ref;
         publishParentPolicy();
       };
@@ -610,6 +610,7 @@ export default async function permissionExtension(pi: ExtensionAPI, deps: Extens
 
   pi.on("session_shutdown", async (_event, ctx) => {
     watcher.stop();
+    announced = undefined; // whatever still loads for it publishes nothing
     unmarkRunning(required ? "guard" : "index", sessionId(ctx));
     // pi-subagents may stop its workflows only after this handler, so what their children need stays until the next session.
     if (!isChild) endSessionPolicy(self);
